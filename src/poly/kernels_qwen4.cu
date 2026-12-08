@@ -332,8 +332,7 @@ __global__ void qwen4_attend_sparse_group_kernel(const float* __restrict__ q, co
                                                  const int8_t* __restrict__ kcodes = nullptr,
                                                  const uint16_t* __restrict__ kscales = nullptr,
                                                  const int8_t* __restrict__ vcodes = nullptr,
-                                                 const uint16_t* __restrict__ vscales = nullptr,
-                                                 const int32_t* __restrict__ sel_count = nullptr) {
+                                                 const uint16_t* __restrict__ vscales = nullptr) {
     __shared__ float s_part[G][8];
     const int g = blockIdx.x / n_splits;
     const int sp = blockIdx.x % n_splits;
@@ -343,7 +342,7 @@ __global__ void qwen4_attend_sparse_group_kernel(const float* __restrict__ q, co
     const int wid = d / kWarp;
     const int warps = dim / kWarp;
     const long long p = (at_dev ? *at_dev : pos) + t;
-    const int n_sel = sel_count ? sel_count[t] : (n_top * kpool + static_cast<int>((p + 1) % kpool));
+    const int n_sel = n_top * kpool + static_cast<int>((p + 1) % kpool);
     const int j0 = (n_sel * sp) / n_splits;
     const int j1 = (n_sel * (sp + 1)) / n_splits;
 
@@ -447,15 +446,14 @@ __global__ void qwen4_attend_sparse_kernel(const float* __restrict__ q, const ha
                                            const int8_t* __restrict__ kcodes = nullptr,
                                            const uint16_t* __restrict__ kscales = nullptr,
                                            const int8_t* __restrict__ vcodes = nullptr,
-                                           const uint16_t* __restrict__ vscales = nullptr,
-                                           const int32_t* __restrict__ sel_count = nullptr) {
+                                           const uint16_t* __restrict__ vscales = nullptr) {
     __shared__ float part[8];
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;
     const int g = h / (n_head / kv_heads);
     const long long p = (at_dev ? *at_dev : pos) + t;
-    const int n_sel = sel_count ? sel_count[t] : (n_top * kpool + static_cast<int>((p + 1) % kpool));
+    const int n_sel = n_top * kpool + static_cast<int>((p + 1) % kpool);
     const int32_t* srow = sel + size_t(t) * size_t(sel_stride);
     const float qd = q[(size_t(t) * size_t(n_head) + size_t(h)) * size_t(dim) + size_t(d)];
     const size_t kv_stride = size_t(kv_heads) * size_t(dim);
@@ -600,8 +598,7 @@ size_t qwen4_sparse_work_floats(int n_head, int dim) {
 
 void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* out, int dim, int n_head,
-                         int kv_heads, float scale, void* stream, float* tmp, const long long* at, Kvq8 kq, Kvq8 vq,
-                         const int32_t* sel_count) {
+                         int kv_heads, float scale, void* stream, float* tmp, const long long* at, Kvq8 kq, Kvq8 vq) {
     if (rows <= 0) return;
     if (dim <= 0 || dim > 256 || dim % kWarp != 0)
         throw std::invalid_argument("qwen4_attend_sparse: dim must be a multiple of 32 up to 256");
@@ -618,7 +615,7 @@ void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t*
             constexpr int G = decltype(g_tag)::value;
             qwen4_attend_sparse_group_kernel<G, F><<<dim3(kv_heads * n_splits, rows), dim, 0, cs(stream)>>>(
                 q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, tmp, dim, n_head, kv_heads, n_splits,
-                scale, at, kq.codes, kq.scales, vq.codes, vq.scales, sel_count);
+                scale, at, kq.codes, kq.scales, vq.codes, vq.scales);
             if (n_splits > 1) {
                 qwen4_attend_sparse_reduce_kernel<<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
                     tmp, out, dim, n_head, n_splits);
@@ -630,7 +627,7 @@ void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t*
         if (per == 1) { launch(std::integral_constant<int, 1>{}); return; }
         qwen4_attend_sparse_kernel<F><<<dim3(n_head, rows), dim, 0, cs(stream)>>>(
             q, kc, vc, sel, sel_stride, n_top, kpool, (long long) pos, out, dim, n_head, kv_heads, scale, at,
-            kq.codes, kq.scales, vq.codes, vq.scales, sel_count);
+            kq.codes, kq.scales, vq.codes, vq.scales);
     };
     switch (kq_fmt) {
     case 0: dispatch_fmt(std::integral_constant<int, 0>{}); break;

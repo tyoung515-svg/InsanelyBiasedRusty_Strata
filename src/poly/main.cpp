@@ -1104,12 +1104,6 @@ void usage() {
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
                  "  --loop-count N         for looped architectures (bailingmoe3_loop): override loop.count\n"
                  "                         (0 = use file's; 1 = single-pass ablation)\n"
-                 "  --self-draft           enable in-model DiffLing block-diffusion self-drafter (Qwen4)\n"
-                 "  --draft-adapter FILE   .safetensors or .gguf DiffLing adapter (implies --self-draft)\n"
-                 "  --self-draft-block N   [MASK] draft slots per block (2..16, default 8)\n"
-                 "  --self-draft-start L   first layer for [MASK] slots (default 4 = skip L0..3 prelude)\n"
-                 "  --self-draft-mode M    block_coherent (default) or shared_only\n"
-                 "  --no-self-draft-hints  disable prompt-lookup hint mixer even when present in adapter\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -1135,7 +1129,7 @@ int main(int argc, char** argv) {
     Options o;
     CacheFlags cache;
     Sampling s;
-    bool want_serve = false, window_set = false;
+    bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     std::string images;
@@ -1171,16 +1165,10 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
-        else if (a == "--window") { o.window = std::atoi(val()); window_set = true; }
+        else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
-        else if (a == "--self-draft") o.self_draft = true;
-        else if (a == "--draft-adapter") { o.draft_adapter = val(); o.self_draft = true; }
-        else if (a == "--self-draft-block") o.self_draft_block = std::clamp(std::atoi(val()), 2, 16);
-        else if (a == "--self-draft-start") o.self_draft_start = std::atoi(val());
-        else if (a == "--self-draft-mode") o.self_draft_mode = val();
-        else if (a == "--no-self-draft-hints") o.self_draft_hints = false;
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--loop-count") o.loop_count = std::atoi(val());
@@ -1240,9 +1228,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --batch takes 0 to 8, and --check-batch at most --batch prompts, each "
                              "with tokens left of --tokens\n");
         return 2;
-    }
-    if (o.self_draft && !window_set && o.draft) {
-        o.window = std::max(o.window, std::min(o.self_draft_block + 1, strata::spec::DraftPolicy::kMaxT));
     }
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);

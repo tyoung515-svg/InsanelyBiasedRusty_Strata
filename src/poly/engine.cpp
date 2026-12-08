@@ -642,7 +642,7 @@ void Engine::take_bound(int s) {
     ahead_pos_ = q.ahead_pos;
     ahead_tok_ = q.ahead_tok;
     state_ = q.state;
-    if (needs_draft_rows()) hn_ = state_ + rec_n_;
+    if (draft_) hn_ = state_ + rec_n_;
     kv_ = std::exchange(q.kv, {});
     bufs_ = std::exchange(q.bufs, {});
     images_ = std::exchange(q.images, {});
@@ -1835,13 +1835,14 @@ void Engine::alloc() {
     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
-    const bool d_rows = needs_draft_rows();
-    const size_t dh = d_rows ? draft_hidden_floats() : 0;
-    state_n_ = rec_n_ + dh;
-    const size_t state_floats = state_n_ + (d_rows ? (size_t) rows_ * dh : 0);
+    const size_t dh = draft_hidden_floats();
+    state_n_ = rec_n_ + (draft_ ? dh : 0);
+    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * dh : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
-    if (d_rows) hn_ = state_ + rec_n_;
-    if (draft_) h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
+    if (draft_) {
+        hn_ = state_ + rec_n_;
+        h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
+    }
     // window(): the state after tokens of it, for keep(), and every token's logits
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     if (snap_places_ > 0)
@@ -1860,7 +1861,7 @@ void Engine::alloc() {
         ahead_pos_ = -1;
         state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
         ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
-        if (needs_draft_rows()) hn_ = state_ + rec_n_;
+        if (draft_) hn_ = state_ + rec_n_;
         alloc_caches();
         cover(1);
     }
@@ -2023,7 +2024,7 @@ void Engine::save_state(uint8_t* dst) {
 // What the state has that is no layer's: the model's output for the last token, which the draft block pairs the
 // next one with.  It lies behind the layers' state.
 void Engine::save_last(uint8_t* dst) {
-    if (!needs_draft_rows()) return;
+    if (!draft_) return;
     ck(cudaMemcpy(dst + rec_n_ * sizeof(float), hn_, draft_hidden_floats() * sizeof(float), cudaMemcpyDeviceToHost),
        "save state");
 }
@@ -3257,12 +3258,11 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         return;
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
-    const bool d_rows = needs_draft_rows();
-    if (want_logits || d_rows) {
+    if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump;
-        const int m = d_rows ? n : 1;
-        const bool wide_dh = d_rows && draft_hidden_floats() != (size_t) n_embd_;
-        float* h = (d_rows && !wide_dh) ? hn_ + n_embd_ : xn_;
+        const int m = draft_ ? n : 1;
+        const bool wide_dh = draft_ && draft_hidden_floats() != (size_t) n_embd_;
+    float* h = (draft_ && !wide_dh) ? hn_ + n_embd_ : xn_;
         const auto tail = [&] {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
@@ -3428,7 +3428,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         fetch(1);
     }
     // a turn for each layer, and one for the model's output, which the draft block keeps a row of
-    const int turns = hi_ - lo_ + (needs_draft_rows() ? 1 : 0);
+    const int turns = hi_ - lo_ + (draft_ ? 1 : 0);
     shared_ahead_ = true;
     try {
         for (int k = 0; k < turns; ++k) {
@@ -3559,9 +3559,8 @@ void Engine::window(const int32_t* tokens, int t) {
         next_->window(tokens, t);
         return;
     }
-    const bool d_rows = needs_draft_rows();
-    const bool wide_dh = d_rows && draft_hidden_floats() != (size_t) n_embd_;
-    float* h = (d_rows && !wide_dh) ? hn_ + n_embd_ : xn_;
+    const bool wide_dh = draft_ && draft_hidden_floats() != (size_t) n_embd_;
+    float* h = (draft_ && !wide_dh) ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);

@@ -113,31 +113,4 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
-// ---- 5. DiffLing In-Model Self-Drafting & Draft-Only Shared Expert Kernels ----
-
-/// Broadcast mask_embed [src_dim] (either hc_dim or n_embd tiled across hc) into `rows` rows of [hc_dim].
-void q4_fill_mask_embed(float* dst, const float* mask_embed, int hc_dim, int src_dim, int rows, void* stream);
-
-/// Weightless per-row RMS normalization: y[t, i] = x[t, i] * rsqrt(mean(x[t]^2) + eps).
-void q4_rms_weightless(const float* x, float* y, int dim, int rows, float eps, void* stream);
-
-/// Exact DiffLing zero-gated RMS-matched Mixer:
-///   for each row t where valid == nullptr || valid[t] != 0:
-///     x[t, c, i] += tanh(g[g_i]) * (y[t, i] * rsqrt(mean(y[t]^2) + eps) * sqrt(mean(x[t, c]^2)))
-/// Supports x_dim == y_dim (hc_dim) or x_dim == hc * y_dim (y_dim == n_embd applied per HC stream).
-void q4_diff_mixer_apply(float* x, const float* y, const float* g, const uint8_t* valid,
-                         int x_dim, int y_dim, int rows, float eps, void* stream);
-
-/// FP32 LoRA residual add via cuBLAS: y[rows, out_f] += scale * (x[rows, in_f] @ A^T) @ B^T,
-/// where A is [rank, in_f] row-major, B is [out_f, rank] row-major, tmp has >= rows * rank floats.
-void q4_lora_add(void* blas, const float* x, const float* A, const float* B, float* tmp, float* y,
-                 int in_f, int rank, int out_f, int rows, float scale, void* stream);
-
-/// Copy row 0's n_used routed expert IDs & weights to rows 1..rows-1 (block_coherent routing).
-void q4_broadcast_route(int32_t* ids, float* w, int n_used, int rows, void* stream);
-
-/// Append contiguous block positions [block_start .. block_start + block_len - 1] to each row's sel_ids/sel_count.
-void q4_qsa_append_block(int32_t* sel_ids, int32_t* sel_count, int sel_stride,
-                         int32_t block_start, int block_len, int rows, void* stream);
-
 }  // namespace strata::poly

@@ -2,9 +2,7 @@
 // Reference math: llama.cpp src/models/qwen4exp.cpp and qwen4exp-loop.cpp.
 #include "qwen4exp.hpp"
 
-#include "cpu_experts.hpp"
 #include "draft_head_q4.hpp"
-#include "qwen4_diffling.hpp"
 #include "qwen4_fused.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -77,21 +75,6 @@ void Qwen4Exp::load_geometry() {
             draft_ = block_ != nullptr;
             block_layer_ = draft_;
         }
-    }
-
-    // DiffLing in-model self-drafting (takes precedence over external MTP when explicitly requested or adapter present)
-    const bool want_self_draft =
-        opt_.self_draft || !opt_.draft_adapter.empty() ||
-        gg_->find("blk." + std::to_string(std::max(0, opt_.self_draft_start)) + ".diffloop_mask_embed.weight") != nullptr ||
-        gg_->find("diffloop_mask_embed.weight") != nullptr;
-    if (want_self_draft && opt_.draft && opt_.window != 1) {
-        self_draft_ = true;
-        draft_ = true;
-        block_layer_ = false;
-        block_ = nullptr;
-        sd_block_ = std::clamp(opt_.self_draft_block, 1, 16);
-        sd_start_ = std::clamp(opt_.self_draft_start, 0, n_layer_ - 1);
-        sd_shared_only_ = (opt_.self_draft_mode == "shared_only");
     }
 
     hc_ = shape_i("hyper_connection.count");
@@ -283,17 +266,12 @@ void Qwen4Exp::load_head() {
 }
 
 void Qwen4Exp::check_draft_block() {
-    if (self_draft_) return;
     if (blocks_[static_cast<size_t>(n_layer_)].gdn) {
         throw std::runtime_error("qwen4exp: MTP draft block must be a QSA full-attention layer");
     }
 }
 
 void Qwen4Exp::load_drafter() {
-    if (self_draft_) {
-        load_self_draft_adapter();
-        return;
-    }
     check_draft_block();
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
@@ -500,7 +478,7 @@ void Qwen4Exp::alloc_caches() {
         idx_score_stride_ = opt_.max_context / kpool_ + 1;
         idx_score_rows_ = static_cast<int>(std::clamp<size_t>(
             kIdxScoreBytes / (static_cast<size_t>(idx_score_stride_) * sizeof(float)), 1, static_cast<size_t>(rows_)));
-        sel_stride_ = idx_top_k_ + kpool_ + (self_draft_ ? sd_block_ + 2 : 0);
+        sel_stride_ = idx_top_k_ + kpool_;
         if (!sel_) {
             sel_ = static_cast<int32_t*>(
                 dmalloc(static_cast<size_t>(rows_) * static_cast<size_t>(sel_stride_) * sizeof(int32_t), "QSA sel"));
@@ -511,8 +489,8 @@ void Qwen4Exp::alloc_caches() {
         }
     }
 
-    if (ple_n_heads_ > 0 || self_draft_) {
-        if (ple_n_heads_ > 0 && !h_ple_emb_) {
+    if (ple_n_heads_ > 0) {
+        if (!h_ple_emb_) {
             h_ple_emb_ = static_cast<float*>(
                 hmalloc(static_cast<size_t>(rows_) * static_cast<size_t>(n_embd_) * sizeof(float), "PLE host emb"));
         }
@@ -571,7 +549,7 @@ void Qwen4Exp::setup_draft_head_q4() {
 
     draft_q4_rows_ = draft_vocab_dev_ ? static_cast<int>(vocab_ids.size()) : Engine::draft_rows();
     const size_t q4_bytes = q4_draft_head_bytes(n_embd_, draft_q4_rows_);
-    const size_t act_bytes = q4_draft_head_act_bytes(n_embd_, self_draft_ ? sd_block_ : 1);
+    const size_t act_bytes = q4_draft_head_act_bytes(n_embd_, 1);
     draft_head_q4_ = dmalloc(q4_bytes, "Q4 draft head");
     draft_head_act_ = dmalloc(act_bytes, "Q4 draft head act");
     q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, draft_vocab_dev_, draft_q4_rows_, draft_head_q4_, st_);
@@ -661,38 +639,16 @@ void Qwen4Exp::assign_scratch() {
     }
 
     // MTP draft block scratch (chunked at max rows_ / hc_ tokens so lin(d_proj_) stays <= rows_ rows)
-    if (draft_ && !self_draft_) {
+    if (draft_) {
         const size_t chunk_m = std::max<size_t>(1, n / static_cast<size_t>(hc_));
         mtp_en_ = fbuf(chunk_m * static_cast<size_t>(n_embd_));
         mtp_hn_ = fbuf(chunk_m * static_cast<size_t>(hc_dim_));
         mtp_cat_ = fbuf(chunk_m * static_cast<size_t>(hc_) * 2 * static_cast<size_t>(n_embd_));
         mtp_r_ = fbuf(chunk_m * static_cast<size_t>(hc_dim_));
     }
-
-    // DiffLing in-model self-draft scratch (reused across all layers -> ~2.5 MiB total)
-    if (self_draft_) {
-        sd_gdn_s_ = fbuf(static_cast<size_t>(v_heads_) * static_cast<size_t>(s_dim_) * static_cast<size_t>(s_dim_));
-        sd_gdn_past_ = fbuf(static_cast<size_t>(kConv - 1) * static_cast<size_t>(conv_dim_));
-        if (ple_n_heads_ > 0 && ple_hist_ > 0) {
-            sd_ple_past_ = fbuf(static_cast<size_t>(ple_hist_) * static_cast<size_t>(hc_dim_));
-        }
-        const int max_r = std::max(256, sd_max_lora_rank_);
-        sd_lora_tmp_ = fbuf(static_cast<size_t>(sd_block_ + 1) * static_cast<size_t>(max_r));
-        if (sd_hint_v_.p) {
-            sd_hint_emb_ = fbuf(static_cast<size_t>(sd_block_) * static_cast<size_t>(n_embd_));
-            sd_hint_norm_ = fbuf(static_cast<size_t>(sd_block_) * static_cast<size_t>(n_embd_));
-            sd_hint_r_ = fbuf(static_cast<size_t>(sd_block_) * static_cast<size_t>(std::max(1, sd_hint_rank_)));
-            sd_hint_y_ = fbuf(static_cast<size_t>(sd_block_) * static_cast<size_t>(std::max(1, sd_hint_out_dim_)));
-            sd_hint_valid_ = reinterpret_cast<uint8_t*>(fbuf((static_cast<size_t>(sd_block_) + 3) / 4));
-        }
-        if (!sd_h_guesses_ && scratch_) {
-            sd_h_guesses_ = static_cast<Likeliest*>(hmalloc(32 * sizeof(Likeliest), "self-draft guesses"));
-        }
-    }
 }
 
 void Qwen4Exp::on_reset() {
-    sd_cached_n_ = 0;
     if (!seq_toks_.empty()) {
         auto& h = seq_toks_[static_cast<size_t>(bound_)];
         std::fill(h.begin(), h.end(), -1);
@@ -722,14 +678,7 @@ void Qwen4Exp::on_read_layer_call(int il, const int32_t* tokens, int64_t pos, in
 }
 
 void Qwen4Exp::on_run_tokens(const int32_t* tokens, int64_t pos, int n) {
-    if (n <= 0) return;
-    if (ple_n_heads_ <= 0) {
-        if (self_draft_ && !seq_toks_.empty()) {
-            auto& hist = seq_toks_[static_cast<size_t>(bound_)];
-            for (int i = 0; i < n; ++i) hist[static_cast<size_t>(pos + i)] = tokens[i];
-        }
-        return;
-    }
+    if (ple_n_heads_ <= 0 || n <= 0) return;
     if (n >= kStageRows) ck(cudaStreamSynchronize(cs(st_)), "PLE host sync");
     auto& hist = seq_toks_[static_cast<size_t>(bound_)];
     const int32_t img_tok = ple_image_tok_ != 0 ? ple_image_tok_ : ple_eos_;
@@ -1369,7 +1318,7 @@ void Qwen4Exp::shift_rows(ptrdiff_t by) {
 
 void Qwen4Exp::output_rows(int first, int rows, float* h) {
     const float* r_src = r_ + static_cast<size_t>(first) * static_cast<size_t>(hc_dim_);
-    if (draft_ && !self_draft_) {
+    if (draft_) {
         // Save the pre-head 4-stream residual for MTP drafting (hn_[1..rows])
         copy2(r_src, hn_ + static_cast<size_t>(hc_dim_), rows * hc_dim_, nullptr, nullptr, 0, st_);
     }
@@ -1402,11 +1351,6 @@ void Qwen4Exp::mtp_project(const int32_t* tokens, int64_t pos, const float* h_in
 }
 
 void Qwen4Exp::draft_rows(const int32_t* tokens, int first, int n) {
-    if (self_draft_) {
-        sd_cached_n_ = 0;
-        ahead_pos_ = -1;
-        return;
-    }
     if (block_layer_ && first < n) {
         Block& B = blocks_[static_cast<size_t>(n_layer_)];
         const int max_m = std::max(1, rows_ / hc_);
@@ -1574,603 +1518,6 @@ void Qwen4Exp::moe_shared(const Layer& L, int il, int n) {
     if (!defer_moe_combine(L, n)) {
         mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
     }
-}
-
-// =================================================================================================
-// DiffLing In-Model Block-Diffusion Self-Drafter & Draft-Only Shared Experts (DraftExpert)
-// =================================================================================================
-
-void Qwen4Exp::load_self_draft_adapter() {
-    auto ends_with = [](const std::string& s, const char* suf) {
-        const size_t n = std::strlen(suf);
-        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
-    };
-
-    std::unique_ptr<SafetensorsFile> sf;
-    std::unique_ptr<Shards> ag;
-    const bool has_file = !opt_.draft_adapter.empty();
-    if (has_file) {
-        if (ends_with(opt_.draft_adapter, ".safetensors")) {
-            sf = std::make_unique<SafetensorsFile>(opt_.draft_adapter);
-        } else {
-            ag = std::make_unique<Shards>(opt_.draft_adapter);
-        }
-    }
-
-    auto meta_str = [&](const char* key) -> std::string {
-        if (sf) return sf->meta(key);
-        const Shards* g = ag ? ag.get() : gg_.get();
-        if (const MetaValue* mv = g->get(key); mv && mv->type == MetaType::STRING) return mv->s;
-        return {};
-    };
-
-    // Honor adapter metadata defaults if present (CLI flags still take effect if explicitly changed)
-    if (const std::string ms = meta_str("diffloop.start_layer"); !ms.empty() && opt_.self_draft_start == 4) {
-        sd_start_ = std::clamp(std::atoi(ms.c_str()), 0, n_layer_ - 1);
-    }
-    if (const std::string mb = meta_str("diffloop.block_size"); !mb.empty() && opt_.self_draft_block == 8) {
-        sd_block_ = std::clamp(std::atoi(mb.c_str()), 1, 16);
-    }
-    if (const std::string mm = meta_str("diffloop.pass0_mode"); !mm.empty() && opt_.self_draft_mode == "block_coherent") {
-        sd_shared_only_ = (mm == "shared_only");
-    }
-    float lora_alpha = -1.f;
-    if (const std::string ma = meta_str("diffloop.p0_lora_alpha"); !ma.empty()) {
-        lora_alpha = std::strtof(ma.c_str(), nullptr);
-    }
-
-    auto has_t = [&](const std::string& name) -> bool {
-        if (sf) return sf->has(name);
-        const Shards* g = ag ? ag.get() : gg_.get();
-        return g->find(name) != nullptr;
-    };
-
-    auto upload_f32_vec = [&](const std::string& name, int64_t n_in, int64_t n_out) -> Dev {
-        if (sf) {
-            std::vector<float> buf;
-            sf->read_f32(name, buf);
-            if (static_cast<int64_t>(buf.size()) != n_in * n_out) {
-                throw std::runtime_error("draft-adapter: shape mismatch for " + name);
-            }
-            void* p = dmalloc(buf.size() * sizeof(float), "diffling f32");
-            h2d(p, buf.data(), buf.size() * sizeof(float));
-            return Dev{p, kTypeF32, static_cast<int>(n_in), static_cast<int>(n_out)};
-        }
-        Shards* g = ag ? ag.get() : gg_.get();
-        const TensorInfo* ti = g->find(name);
-        if (!ti) return Dev{};
-        return upload(ti, name, n_in, n_out, kF32);
-    };
-
-    auto upload_bf16_mat = [&](const std::string& name, int64_t n_in, int64_t n_out) -> Dev {
-        if (sf) {
-            std::vector<uint16_t> buf;
-            sf->read_bf16(name, buf);
-            if (static_cast<int64_t>(buf.size()) != n_in * n_out) {
-                throw std::runtime_error("draft-adapter: shape mismatch for " + name);
-            }
-            void* p = dmalloc(buf.size() * sizeof(uint16_t), "diffling draft_expert");
-            h2d(p, buf.data(), buf.size() * sizeof(uint16_t));
-            return Dev{p, kTypeBF16, static_cast<int>(n_in), static_cast<int>(n_out)};
-        }
-        Shards* g = ag ? ag.get() : gg_.get();
-        const TensorInfo* ti = g->find(name);
-        if (!ti) return Dev{};
-        return upload(ti, name, n_in, n_out, kAnyMat);
-    };
-
-    auto tensor_shape = [&](const std::string& name) -> std::vector<int64_t> {
-        if (sf) return sf->entry(name).shape;
-        const Shards* g = ag ? ag.get() : gg_.get();
-        const TensorInfo* ti = g->find(name);
-        if (!ti) return {};
-        // GGUF stores [n_in, n_out]; return PyTorch [out, in] order for 2D
-        if (ti->shape.size() == 2) return {static_cast<int64_t>(ti->shape[1]), static_cast<int64_t>(ti->shape[0])};
-        return {static_cast<int64_t>(ti->elements())};
-    };
-
-    // 1. Learned [MASK] embedding
-    const std::string mask_k1 = "blk." + std::to_string(sd_start_) + ".diffloop_mask_embed.weight";
-    const std::string mask_k2 = "diffloop_mask_embed.weight";
-    const std::string mask_key = has_t(mask_k1) ? mask_k1 : (has_t(mask_k2) ? mask_k2 : "");
-    if (!mask_key.empty()) {
-        const auto sh = tensor_shape(mask_key);
-        int64_t nel = 1;
-        for (int64_t d : sh) nel *= d;
-        if (nel != hc_dim_ && nel != n_embd_) {
-            throw std::runtime_error("draft-adapter: mask_embed must have " + std::to_string(hc_dim_) + " or " +
-                                     std::to_string(n_embd_) + " elements");
-        }
-        sd_mask_dim_ = static_cast<int>(nel);
-        sd_mask_embed_ = upload_f32_vec(mask_key, sd_mask_dim_, 1);
-    }
-
-    // 2. Optional prompt-lookup hint mixer
-    const std::string hv_k = "blk." + std::to_string(sd_start_) + ".diffloop_hint_v.weight";
-    const std::string hu_k = "blk." + std::to_string(sd_start_) + ".diffloop_hint_u.weight";
-    const std::string hg_k = "blk." + std::to_string(sd_start_) + ".diffloop_hint_g.weight";
-    if (has_t(hv_k) && has_t(hu_k) && has_t(hg_k)) {
-        const auto sv = tensor_shape(hv_k);
-        const auto su = tensor_shape(hu_k);
-        if (sv.size() == 2 && su.size() == 2 && sv[1] == n_embd_ && su[1] == sv[0] &&
-            (su[0] == hc_dim_ || su[0] == n_embd_)) {
-            sd_hint_rank_ = static_cast<int>(sv[0]);
-            sd_hint_out_dim_ = static_cast<int>(su[0]);
-            sd_hint_v_ = upload_f32_vec(hv_k, n_embd_, sd_hint_rank_);
-            sd_hint_u_ = upload_f32_vec(hu_k, sd_hint_rank_, sd_hint_out_dim_);
-            sd_hint_g_ = upload_f32_vec(hg_k, sd_hint_out_dim_, 1);
-        }
-    }
-
-    // 3. Per-layer DraftExpert (draft-only shared expert copy) + separate draft LoRA (lora_p0)
-    int n_draft_exp = 0, n_lora = 0;
-    auto try_lora = [&](Block::LoraPair& dst, const std::string& base, int in_f, int out_f) {
-        const std::string ka = base + ".a";
-        const std::string kb = base + ".b";
-        if (!has_t(ka) || !has_t(kb)) return;
-        const auto sa = tensor_shape(ka);
-        const auto sb = tensor_shape(kb);
-        if (sa.size() != 2 || sb.size() != 2 || sa[1] != in_f || sb[0] != out_f || sa[0] != sb[1]) {
-            throw std::runtime_error("draft-adapter: bad LoRA shape for " + base);
-        }
-        const int r = static_cast<int>(sa[0]);
-        dst.a = upload_f32_vec(ka, in_f, r);
-        dst.b = upload_f32_vec(kb, r, out_f);
-        dst.rank = r;
-        dst.scale = (lora_alpha > 0.f) ? (lora_alpha / float(r)) : 1.0f;
-        sd_max_lora_rank_ = std::max(sd_max_lora_rank_, r);
-        ++n_lora;
-    };
-
-    for (int il = sd_start_; il < n_layer_; ++il) {
-        Block& B = blocks_[static_cast<size_t>(il)];
-        const std::string p = "blk." + std::to_string(il) + ".";
-
-        // DraftExpert (replaces shared expert on [MASK] slots only)
-        const std::string kg = has_t(p + "draft_expert.w_gate") ? (p + "draft_expert.w_gate")
-                                                                : (p + "draft_expert.w_gate.weight");
-        const std::string ku = has_t(p + "draft_expert.w_up") ? (p + "draft_expert.w_up")
-                                                              : (p + "draft_expert.w_up.weight");
-        const std::string kd = has_t(p + "draft_expert.w_down") ? (p + "draft_expert.w_down")
-                                                                : (p + "draft_expert.w_down.weight");
-        if (has_t(kg) && has_t(ku) && has_t(kd)) {
-            B.draft_sh_gate = upload_bf16_mat(kg, n_embd_, n_ff_shexp_);
-            B.draft_sh_up = upload_bf16_mat(ku, n_embd_, n_ff_shexp_);
-            B.draft_sh_down = upload_bf16_mat(kd, n_ff_shexp_, n_embd_);
-            B.has_draft_sh = true;
-            ++n_draft_exp;
-        }
-
-        // Separate draft LoRA (lora_p0, active on [MASK] slots only)
-        if (B.gdn) {
-            try_lora(B.lora_qkv, p + "lora_p0.attn.qkv_proj", n_embd_, conv_dim_);
-            try_lora(B.lora_z, p + "lora_p0.attn.z_proj", n_embd_, d_inner_);
-            try_lora(B.lora_o, p + "lora_p0.attn.o_proj", d_inner_, n_embd_);
-        } else {
-            try_lora(B.lora_q, p + "lora_p0.attn.q_proj", n_embd_, n_head_ * 2 * head_dim_);
-            try_lora(B.lora_k, p + "lora_p0.attn.k_proj", n_embd_, n_kv_ * head_dim_);
-            try_lora(B.lora_v, p + "lora_p0.attn.v_proj", n_embd_, n_kv_ * head_dim_);
-            try_lora(B.lora_o, p + "lora_p0.attn.o_proj", n_head_ * head_dim_, n_embd_);
-        }
-        try_lora(B.lora_sh_gate, p + "lora_p0.mlp.sh_gate", n_embd_, n_ff_shexp_);
-        try_lora(B.lora_sh_up, p + "lora_p0.mlp.sh_up", n_embd_, n_ff_shexp_);
-        try_lora(B.lora_sh_down, p + "lora_p0.mlp.sh_down", n_ff_shexp_, n_embd_);
-    }
-
-    std::fprintf(stderr,
-                 "strata-poly: qwen4exp: self-draft active (block=%d, start=L%d, mode=%s, mask=%s, "
-                 "draft_experts=%d, lora_p0=%d, hints=%s)\n",
-                 sd_block_, sd_start_, sd_shared_only_ ? "shared_only" : "block_coherent",
-                 sd_mask_embed_.p ? "learned" : "anchor_copy", n_draft_exp, n_lora,
-                 (sd_hint_v_.p && opt_.self_draft_hints) ? "on" : "off");
-}
-
-void Qwen4Exp::sd_apply_lora(const Block::LoraPair& lp, const float* x, float* y, int in_f, int out_f, int rows) {
-    if (!lp.a.p || !lp.b.p || lp.rank <= 0 || rows <= 0) return;
-    q4_lora_add(blas_, x, fp(lp.a), fp(lp.b), sd_lora_tmp_, y, in_f, lp.rank, out_f, rows, lp.scale, st_);
-}
-
-void Qwen4Exp::sd_run_gdn(Block& B, int n, bool has_mask) {
-    const size_t s_bytes =
-        static_cast<size_t>(v_heads_) * static_cast<size_t>(s_dim_) * static_cast<size_t>(s_dim_) * sizeof(float);
-    const size_t past_bytes = static_cast<size_t>(kConv - 1) * static_cast<size_t>(conv_dim_) * sizeof(float);
-    // Copy committed GDN state at pos_ - 1 into scratch so committed state is NEVER mutated.
-    ck(cudaMemcpyAsync(sd_gdn_s_, B.s[0], s_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "sd gdn s");
-    ck(cudaMemcpyAsync(sd_gdn_past_, B.past[0], past_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "sd gdn past");
-
-    if (B.wqkv_z.p) {
-        lin(B.wqkv_z, xn_, qkvz_, n, xq_);
-        qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
-    } else {
-        lin(B.wqkv, xn_, proj_, n, xq_);
-        lin(B.wz, xn_, z_, n, xq_);
-    }
-    if (has_mask && n > 1) {
-        const int m = n - 1;
-        sd_apply_lora(B.lora_qkv, xn_ + n_embd_, proj_ + conv_dim_, n_embd_, conv_dim_, m);
-        sd_apply_lora(B.lora_z, xn_ + n_embd_, z_ + d_inner_, n_embd_, d_inner_, m);
-    }
-    if (B.beta_alpha.p) {
-        lin(B.beta_alpha, xn_, ba_, n, xq_);
-        qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
-    } else {
-        lin(B.beta, xn_, beta_, n, xq_);
-        lin(B.alpha, xn_, alpha_, n, xq_);
-    }
-    conv4_silu(proj_, sd_gdn_past_, fp(B.conv), qkv_, conv_dim_, n, st_);
-    gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), sd_gdn_s_, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_,
-             n, rms_eps_, st_, nullptr, 0, 0, /*sigmoid_gate=*/true);
-    lin(B.wo, gated_, ao_, n);
-    if (has_mask && n > 1) {
-        sd_apply_lora(B.lora_o, gated_ + d_inner_, ao_ + n_embd_, d_inner_, n_embd_, n - 1);
-    }
-}
-
-void Qwen4Exp::sd_run_qsa(Block& B, int64_t pos, int n, bool has_mask) {
-    const bool qkv = kv_is_quant(opt_.kv_format);
-    const int kkind = kv_kind(opt_.kv_format);
-    const uint16_t* keys = qkv ? nullptr : B.keys[0];
-    const uint16_t* vals = qkv ? nullptr : B.vals[0];
-    const Kvq8 kq = qkv ? Kvq8{B.k_codes[0], B.k_scales[0], kkind} : Kvq8{};
-    const Kvq8 vq = qkv ? Kvq8{B.v_codes[0], B.v_scales[0], kkind} : Kvq8{};
-    int64_t first_rot = 0;
-    const int32_t* axes = turns(pos, n, &first_rot);
-
-    lin(B.wq, xn_, qg_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    lin(B.wv, xn_, v_, n, xq_);
-    if (has_mask && n > 1) {
-        const int m = n - 1;
-        sd_apply_lora(B.lora_q, xn_ + n_embd_, qg_ + static_cast<size_t>(n_head_) * 2 * head_dim_, n_embd_,
-                      n_head_ * 2 * head_dim_, m);
-        sd_apply_lora(B.lora_k, xn_ + n_embd_, kraw_ + static_cast<size_t>(n_kv_) * head_dim_, n_embd_,
-                      n_kv_ * head_dim_, m);
-        sd_apply_lora(B.lora_v, xn_ + n_embd_, v_ + static_cast<size_t>(n_kv_) * head_dim_, n_embd_,
-                      n_kv_ * head_dim_, m);
-    }
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
-                   rms_eps_, st_, nullptr, axes, sections_, nullptr);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first_rot, n, rms_eps_,
-                   st_, nullptr, axes, sections_, nullptr);
-
-    // Write K, V ONLY to ephemeral positions [pos .. pos + n - 1]; NEVER touch idx_ring or idx_pool!
-    if (qkv) {
-        store_kv_q(k_, B.k_codes[0], B.k_scales[0], n_kv_ * head_dim_, pos, n, kkind, st_);
-        store_kv_q(v_, B.v_codes[0], B.v_scales[0], n_kv_ * head_dim_, pos, n, kkind, st_);
-    } else {
-        store_f16(k_, B.keys[0], n_kv_ * head_dim_, pos, n, st_);
-        store_f16(v_, B.vals[0], n_kv_ * head_dim_, pos, n, st_);
-    }
-
-    const float scale = 1.f / std::sqrt(float(head_dim_));
-    const int64_t dense_thresh = static_cast<int64_t>(idx_top_k_ + kpool_ - 1);
-    const bool dense = !B.has_idx || (pos + n - 1 < dense_thresh);
-
-    if (dense) {
-        // Row 0 (anchor at pos): causal 0..pos
-        attend(q_, keys, vals, pos, 1, attn_score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false,
-               nullptr, 0, 0, kq, vq);
-        // Rows 1..n-1 ([MASK] slots at pos+1..pos+n-1): staircase bidirectional within draft block (0..pos+n-1)
-        if (n > 1) {
-            const size_t q_off = static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
-            attend(q_ + q_off, keys, vals, pos + 1, n - 1, attn_score_, chunk_, att_ + q_off, head_dim_, n_head_,
-                   n_kv_, scale, st_, 0, 0, /*whole=*/true, nullptr, 0, 0, kq, vq);
-        }
-    } else {
-        // Sparse QSA: select top-k committed blocks strictly from committed pools (< pos / kpool_),
-        // then append [pos] for row 0 and [pos .. pos + n - 1] for rows 1..n-1.
-        const int n_top = idx_top_k_ / kpool_;
-        float* pool = B.idx_pool[0];
-        lin(B.idx_q, xn_, iqr_, n, xq_);
-        head_norm_rope(iqr_, idx_dim_, fp(B.idx_q_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, first_rot, n,
-                       rms_eps_, st_, nullptr, axes, sections_, nullptr);
-
-        const int64_t cpos = pos - 1;  // last committed position
-        const int max_blocks = std::min(idx_score_stride_, static_cast<int>((pos + kpool_ - 1) / kpool_));
-        // Score all n queries against committed pools [0 .. cpos] by scoring each query at pos_arg = cpos
-        for (int t = 0; t < n; ++t) {
-            const float* qt = iq_ + static_cast<size_t>(t) * static_cast<size_t>(idx_heads_) * static_cast<size_t>(idx_dim_);
-            q4_qsa_score(qt, pool, idx_score_ + static_cast<size_t>(t) * static_cast<size_t>(idx_score_stride_),
-                         idx_score_stride_, max_blocks, idx_heads_, idx_dim_, kpool_, cpos, 1, st_);
-            q4_qsa_topk(idx_score_ + static_cast<size_t>(t) * static_cast<size_t>(idx_score_stride_), idx_score_stride_,
-                        sel_ + static_cast<size_t>(t) * static_cast<size_t>(sel_stride_), sel_stride_, sel_count_ + t,
-                        n_top, kpool_, cpos, 1, st_);
-        }
-        // Row 0 appends [pos]; rows 1..n-1 append [pos .. pos + n - 1]
-        q4_qsa_append_block(sel_, sel_count_, sel_stride_, static_cast<int32_t>(pos), 1, 1, st_);
-        if (n > 1) {
-            q4_qsa_append_block(sel_ + sel_stride_, sel_count_ + 1, sel_stride_, static_cast<int32_t>(pos), n, n - 1,
-                                st_);
-        }
-        if (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kQ8_0) {
-            q4_qsa_attend(q_, keys, vals, kq, vq, sel_, sel_stride_, sel_count_, att_, sparse_tmp_, sparse_tmp_floats_,
-                          head_dim_, n_head_, n_kv_, n, scale, 0, st_);
-        } else {
-            qwen4_attend_sparse(q_, keys, vals, sel_, sel_stride_, n_top, kpool_, pos, n, att_, head_dim_, n_head_,
-                                n_kv_, scale, st_, sparse_tmp_, nullptr, kq, vq, sel_count_);
-        }
-    }
-
-    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
-    lin(B.wo, att_, ao_, n);
-    if (has_mask && n > 1) {
-        sd_apply_lora(B.lora_o, att_ + static_cast<size_t>(n_head_) * head_dim_, ao_ + n_embd_, n_head_ * head_dim_,
-                      n_embd_, n - 1);
-    }
-}
-
-void Qwen4Exp::sd_run_moe(Layer& L, Block& B, int il, int n, bool has_mask) {
-    // 1. Shared expert (DraftExpert + optional lora_p0 on rows 1..n-1; untouched AR shared expert on row 0)
-    const bool saved_card = in_card_moe_;
-    in_card_moe_ = false;
-    const bool use_draft_sh =
-        has_mask && n > 1 && (B.has_draft_sh || B.lora_sh_gate.a.p || B.lora_sh_up.a.p || B.lora_sh_down.a.p);
-    if (!use_draft_sh) {
-        moe_shared(L, il, n);
-    } else {
-        const size_t q8_row = kernels::native_q8_1_bytes(n_embd_);
-        // Row 0: original frozen shared expert
-        lin(L.sh_gate, xn_, g_, 1, xq_);
-        lin(L.sh_up, xn_, u_, 1, xq_);
-        swiglu_clamp(g_, u_, h_, n_ff_shexp_, clamp_shexp_[static_cast<size_t>(il)], st_);
-        lin(L.sh_down, h_, fo_, 1);
-
-        // Rows 1..n-1: DraftExpert (if loaded, else original shared expert) + optional lora_p0
-        const int m = n - 1;
-        const float* xn_m = xn_ + n_embd_;
-        const void* xq_m = static_cast<const uint8_t*>(xq_) + q8_row;
-        const Dev& sg_w = B.has_draft_sh ? B.draft_sh_gate : L.sh_gate;
-        const Dev& su_w = B.has_draft_sh ? B.draft_sh_up : L.sh_up;
-        const Dev& sd_w = B.has_draft_sh ? B.draft_sh_down : L.sh_down;
-        lin(sg_w, xn_m, g_ + n_ff_shexp_, m, is_quant_mat(sg_w.type) ? xq_m : nullptr);
-        sd_apply_lora(B.lora_sh_gate, xn_m, g_ + n_ff_shexp_, n_embd_, n_ff_shexp_, m);
-        lin(su_w, xn_m, u_ + n_ff_shexp_, m, is_quant_mat(su_w.type) ? xq_m : nullptr);
-        sd_apply_lora(B.lora_sh_up, xn_m, u_ + n_ff_shexp_, n_embd_, n_ff_shexp_, m);
-        swiglu_clamp(g_ + n_ff_shexp_, u_ + n_ff_shexp_, h_ + n_ff_shexp_, m * n_ff_shexp_,
-                     clamp_shexp_[static_cast<size_t>(il)], st_);
-        lin(sd_w, h_ + n_ff_shexp_, fo_ + n_embd_, m);
-        sd_apply_lora(B.lora_sh_down, h_ + n_ff_shexp_, fo_ + n_embd_, n_ff_shexp_, n_embd_, m);
-
-        lin(B.sh_gate_inp, xn_, sg_, n);
-        mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
-    }
-    in_card_moe_ = saved_card;
-
-    // 2. Routed experts: route row 0 (boundary token) ONLY.
-    //    - block_coherent: all n rows share row 0's exact top-8 experts (reads only 8 experts total!).
-    //    - shared_only: only row 0 runs routed experts; [MASK] rows 1..n-1 use DraftExpert alone.
-    router_scores(L, 1);
-    ck(cudaMemcpyAsync(h_rl_, rl_, static_cast<size_t>(n_expert_) * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-       "sd route");
-    ck(cudaStreamSynchronize(cs(st_)), "sd route");
-    int bnd_ids[32] = {};
-    float bnd_w[32] = {};
-    route(il, h_rl_, -1, bnd_ids, bnd_w, route_tmp_.data());
-
-    const int r_rows = (has_mask && sd_shared_only_) ? 1 : n;
-    const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
-    const float limit = clamp_exp_[static_cast<size_t>(il)];
-
-    int cpu_idx[32] = {};
-    float cpu_w[32] = {};
-    int n_cpu = 0;
-
-    for (int k = 0; k < n_used_; ++k) {
-        const int e = bnd_ids[k];
-        const float wt = bnd_w[k];
-        uint8_t* slot_ptr = (!L.slot.empty()) ? L.slot[static_cast<size_t>(e)] : nullptr;
-        if (slot_ptr) {
-            for (int off = 0; off < r_rows; off += 8) {
-                const int m = std::min(8, r_rows - off);
-                const uint8_t* xm = static_cast<const uint8_t*>(xq_) + static_cast<size_t>(off) * xq_row;
-                kernels::native_mmvq(static_cast<int>(L.gu_type), slot_ptr, xm, g_, n_embd_, 2 * n_ff_exp_, m, st_);
-                swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, m, limit, st_);
-                kernels::native_mmvq(static_cast<int>(L.d_type), slot_ptr + 2 * L.gu_bytes, q8_, d_, n_ff_exp_,
-                                     n_embd_, m, st_);
-                axpy(d_, wt, fo_ + static_cast<size_t>(off) * n_embd_, m * n_embd_, /*add=*/true, st_);
-            }
-            stats_.gpu_experts += r_rows;
-        } else {
-            cpu_idx[n_cpu] = e;
-            cpu_w[n_cpu] = wt;
-            ++n_cpu;
-        }
-    }
-
-    if (n_cpu > 0) {
-        ck(cudaMemcpyAsync(h_x_, xn_, static_cast<size_t>(r_rows) * static_cast<size_t>(n_embd_) * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)),
-           "sd cpu x");
-        ck(cudaStreamSynchronize(cs(st_)), "sd cpu x");
-        std::vector<CpuExpert> host_exps;
-        host_exps.reserve(static_cast<size_t>(r_rows) * static_cast<size_t>(n_cpu));
-        for (int r = 0; r < r_rows; ++r) {
-            for (int c = 0; c < n_cpu; ++c) {
-                const size_t e = static_cast<size_t>(cpu_idx[c]);
-                host_exps.push_back(CpuExpert{
-                    L.exp_gate + e * L.gu_stride,
-                    L.exp_up + e * L.gu_stride,
-                    L.exp_down + e * L.d_bytes,
-                    cpu_w[c],
-                    r,
-                });
-            }
-        }
-        cpu_experts(*workers_, host_exps.data(), static_cast<int>(host_exps.size()), r_rows,
-                    static_cast<int>(L.gu_type), static_cast<int>(L.d_type), n_embd_, n_ff_exp_, h_x_, limit, gelu_,
-                    h_cpu_, nullptr);
-        axpy(h_cpu_, 1.f, fo_, r_rows * n_embd_, /*add=*/true, st_);
-        stats_.cpu_experts += r_rows * n_cpu;
-    }
-}
-
-void Qwen4Exp::sd_run_layer(int il, int n, bool has_mask) {
-    Layer& L = layers_[static_cast<size_t>(il)];
-    Block& B = blocks_[static_cast<size_t>(il)];
-
-    // PLE (only on prelude row 0; copy committed ple_past -> scratch so committed state is untouched)
-    if (B.is_ple && sd_ple_past_) {
-        const size_t ple_bytes = static_cast<size_t>(ple_hist_) * static_cast<size_t>(hc_dim_) * sizeof(float);
-        ck(cudaMemcpyAsync(sd_ple_past_, B.ple_past, ple_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "sd ple past");
-        lin(B.ple_key, d_ple_emb_, ple_k_, 1);
-        lin(B.ple_value, d_ple_emb_, ple_v_, 1);
-        qwen4_grouped_rms_norm(ple_k_, fp(B.ple_norm_key), ple_kn_, n_embd_, hc_, 1, rms_eps_, st_);
-        qwen4_grouped_rms_norm(r_, fp(B.ple_norm_query), ple_qn_, n_embd_, hc_, 1, rms_eps_, st_);
-        qwen4_ple_gate_value(ple_kn_, ple_qn_, ple_v_, ple_gated_, n_embd_, hc_, 1, st_);
-        qwen4_grouped_rms_norm(ple_gated_, fp(B.ple_norm_conv), ple_normed_, n_embd_, hc_, 1, rms_eps_, st_);
-        qwen4_ple_dilated_conv_silu_add(ple_normed_, sd_ple_past_, fp(B.ple_conv1d), ple_gated_, r_, hc_dim_,
-                                        ple_conv_k_, ple_ngram_, 1, st_);
-    }
-
-    // 1. Attention HC mix + Q8_1 quant
-    hc_mix(r_, B.hc_attn_norm, B.hc_attn_down_inject, B.hc_attn_down, B.hc_attn_up, B.hc_attn_inject, xn_, inj_attn_, n,
-           xq_);
-    if (B.gdn) sd_run_gdn(B, n, has_mask);
-    else sd_run_qsa(B, pos_, n, has_mask);
-
-    // 2. Fused attention scatter + FFN HC mix + Q8_1 quant
-    hc_mix(r_, B.hc_ffn_norm, B.hc_ffn_down_inject, B.hc_ffn_down, B.hc_ffn_up, B.hc_ffn_inject, xn_, inj_ffn_, n, xq_,
-           r_, ao_, inj_attn_);
-
-    // 3. MoE FFN + residual scatter write
-    if (L.moe) {
-        sd_run_moe(L, B, il, n, has_mask);
-        q4_gr_write(r_, fo_, inj_ffn_, n_embd_, hc_, n, st_);
-    }
-}
-
-void Qwen4Exp::sd_lookup_hints(int32_t anchor_tok, int B_mask, std::vector<int32_t>& out_ids) const {
-    out_ids.assign(static_cast<size_t>(B_mask), -1);
-    if (seq_toks_.empty() || pos_ <= 0) return;
-    const auto& hist = seq_toks_[static_cast<size_t>(bound_)];
-    // Sequence [0 .. pos_] where index pos_ is anchor_tok; search most recent earlier e < pos_ matching suffix n=4..1.
-    auto tok_at = [&](int64_t idx) -> int32_t { return (idx == pos_) ? anchor_tok : hist[static_cast<size_t>(idx)]; };
-    for (int ng = 4; ng >= 1; --ng) {
-        if (pos_ + 1 < ng) continue;
-        for (int64_t e = pos_ - 1; e >= ng - 1; --e) {
-            bool ok = true;
-            for (int k = 0; k < ng; ++k) {
-                if (tok_at(e - k) != tok_at(pos_ - k)) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                for (int j = 0; j < B_mask; ++j) {
-                    const int64_t src = e + 1 + j;
-                    if (src <= pos_) out_ids[static_cast<size_t>(j)] = tok_at(src);
-                }
-                return;
-            }
-        }
-    }
-}
-
-bool Qwen4Exp::draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) {
-    if (!self_draft_ || next_) return false;
-    if (i > 0 && i < sd_cached_n_) {
-        *out_tok = sd_h_guesses_[i].token;
-        *out_prob = sd_h_guesses_[i].prob;
-        return true;
-    }
-    ck(cudaStreamSynchronize(cs(st_)), "self-draft");
-    const int B = std::min<int>({sd_block_, std::max(0, opt_.window - 1),
-                                 static_cast<int>(std::max<int64_t>(0, opt_.max_context - pos_ - 1)), rows_ - 1, 31});
-    if (B <= 0) {
-        sd_cached_n_ = 0;
-        *out_tok = 0;
-        *out_prob = 0.f;
-        return true;
-    }
-    const int N = 1 + B;
-    cover(pos_ + N);
-
-    // Embed anchor token at pos_ into row 0 (tiled across hc_=4 streams)
-    input(token, pos_, h_r_);
-    for (int c = 1; c < hc_; ++c) {
-        std::memcpy(h_r_ + static_cast<size_t>(c) * n_embd_, h_r_, static_cast<size_t>(n_embd_) * sizeof(float));
-    }
-    copy2(h_r_, r_, hc_dim_, nullptr, nullptr, 0, st_);
-
-    // Compute PLE for anchor token at pos_ WITHOUT mutating committed seq_toks_[bound_]
-    if (ple_n_heads_ > 0) {
-        auto& hist = seq_toks_[static_cast<size_t>(bound_)];
-        const int32_t saved_tok = hist[static_cast<size_t>(pos_)];
-        on_run_tokens(&token, pos_, 1);
-        hist[static_cast<size_t>(pos_)] = saved_tok;
-    }
-
-    // 1. Prelude L0 .. sd_start_-1 on 1 row (anchor token at pos_)
-    for (int il = 0; il < sd_start_; ++il) {
-        sd_run_layer(il, 1, /*has_mask=*/false);
-    }
-
-    // 2. Initialize B [MASK] slots at r_ + hc_dim_ (rows 1 .. B)
-    if (sd_mask_embed_.p) {
-        q4_fill_mask_embed(r_ + hc_dim_, fp(sd_mask_embed_), hc_dim_, sd_mask_dim_, B, st_);
-    } else {
-        q4_fill_mask_embed(r_ + hc_dim_, r_, hc_dim_, hc_dim_, B, st_);
-    }
-
-    // Optional zero-gated prompt-lookup hint mixer
-    if (sd_hint_v_.p && opt_.self_draft_hints) {
-        std::vector<int32_t> h_ids;
-        sd_lookup_hints(token, B, h_ids);
-        std::vector<uint8_t> h_valid(static_cast<size_t>(B), 0);
-        bool any_hint = false;
-        for (int j = 0; j < B; ++j) {
-            float* dst = h_r_ + static_cast<size_t>(j) * n_embd_;
-            if (h_ids[static_cast<size_t>(j)] >= 0) {
-                input(h_ids[static_cast<size_t>(j)], pos_ + 1 + j, dst);
-                h_valid[static_cast<size_t>(j)] = 1;
-                any_hint = true;
-            } else {
-                std::memset(dst, 0, static_cast<size_t>(n_embd_) * sizeof(float));
-            }
-        }
-        if (any_hint) {
-            ck(cudaMemcpyAsync(sd_hint_emb_, h_r_, static_cast<size_t>(B) * n_embd_ * sizeof(float),
-                               cudaMemcpyHostToDevice, cs(st_)),
-               "sd hint emb");
-            ck(cudaMemcpyAsync(sd_hint_valid_, h_valid.data(), static_cast<size_t>(B), cudaMemcpyHostToDevice, cs(st_)),
-               "sd hint valid");
-            q4_rms_weightless(sd_hint_emb_, sd_hint_norm_, n_embd_, B, rms_eps_, st_);
-            lin(sd_hint_v_, sd_hint_norm_, sd_hint_r_, B);
-            lin(sd_hint_u_, sd_hint_r_, sd_hint_y_, B);
-            q4_diff_mixer_apply(r_ + hc_dim_, sd_hint_y_, fp(sd_hint_g_), sd_hint_valid_, hc_dim_, sd_hint_out_dim_, B,
-                                rms_eps_, st_);
-        }
-    }
-
-    // 3. Draft Core + Coda L_{sd_start_} .. L_{n_layer-1} on N = 1 + B rows
-    for (int il = sd_start_; il < n_layer_; ++il) {
-        sd_run_layer(il, N, /*has_mask=*/true);
-    }
-
-    // 4. Final HC head + batched LM head across all B [MASK] slots
-    hc_mix(r_ + hc_dim_, hc_head_norm_, Dev{}, hc_head_down_, hc_head_up_, Dev{}, xn_, nullptr, B);
-    if (draft_head_q4_) {
-        q4_draft_head_gemv(draft_head_q4_, xn_, draft_head_act_, wlogits_, n_embd_, draft_q4_rows_, B, 1.0f, st_);
-        finish_logits(wlogits_, B);
-        for (int k = 0; k < B; ++k) {
-            q4_likeliest_remap(wlogits_ + static_cast<size_t>(k) * draft_q4_rows_, draft_q4_rows_, draft_vocab_dev_,
-                               sd_h_guesses_ + k, st_);
-        }
-    } else {
-        Dev head = output_;
-        const int d_rows = Engine::draft_rows();
-        head.n_out = d_rows;
-        lin(head, xn_, wlogits_, B);
-        finish_logits(wlogits_, B);
-        for (int k = 0; k < B; ++k) {
-            likeliest(wlogits_ + static_cast<size_t>(k) * d_rows, d_rows, sd_h_guesses_ + k, st_);
-        }
-    }
-    ck(cudaStreamSynchronize(cs(st_)), "self-draft guesses");
-    sd_cached_n_ = B;
-    *out_tok = sd_h_guesses_[0].token;
-    *out_prob = sd_h_guesses_[0].prob;
-    return true;
 }
 
 }  // namespace strata::poly

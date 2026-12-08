@@ -1,11 +1,9 @@
 // src/poly/qwen4_test.cu - GPU unit tests for Qwen4Exp kernels against double-precision host reference.
 #include "draft_head_q4.hpp"
-#include "qwen4_diffling.hpp"
 #include "qwen4_fused.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
-#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -14,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <random>
 #include <vector>
 
@@ -1097,220 +1094,6 @@ static void test_fused_turbo() {
     cudaStreamDestroy(stream);
 }
 
-static void test_diffling_kernels() {
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "stream");
-    cublasHandle_t blas = nullptr;
-    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "cublasCreate failed\n");
-        std::exit(1);
-    }
-    std::mt19937 rng(777);
-    std::normal_distribution<float> nd(0.0f, 0.5f);
-
-    // 1. q4_fill_mask_embed (tiled n_embd -> hc_dim)
-    {
-        const int rows = 4, n_embd = 64, hc_dim = 256;
-        std::vector<float> me(n_embd);
-        for (auto& v : me) v = nd(rng);
-        std::vector<double> ref(rows * hc_dim);
-        for (int t = 0; t < rows; ++t)
-            for (int i = 0; i < hc_dim; ++i) ref[t * hc_dim + i] = me[i % n_embd];
-        float *d_me, *d_dst;
-        ck(cudaMalloc(&d_me, me.size() * 4), "m");
-        ck(cudaMalloc(&d_dst, ref.size() * 4), "m");
-        ck(cudaMemcpy(d_me, me.data(), me.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        q4_fill_mask_embed(d_dst, d_me, hc_dim, n_embd, rows, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        std::vector<float> got(ref.size());
-        ck(cudaMemcpy(got.data(), d_dst, got.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        check_close("q4_fill_mask_embed", got, ref, 0.0);
-        cudaFree(d_me); cudaFree(d_dst);
-    }
-
-    // 2. q4_rms_weightless + q4_diff_mixer_apply (zero-gate identity, valid=0 identity, active parity)
-    {
-        const int rows = 3, hc = 4, n_embd = 64, x_dim = hc * n_embd;
-        const float eps = 1e-6f;
-        std::vector<float> x(rows * x_dim), y(rows * n_embd), g(n_embd), g_zero(n_embd, 0.0f);
-        std::vector<uint8_t> valid = {1, 0, 1};
-        for (auto& v : x) v = nd(rng);
-        for (auto& v : y) v = nd(rng);
-        for (auto& v : g) v = nd(rng);
-
-        // RMS reference
-        std::vector<double> rms_ref(rows * n_embd);
-        for (int t = 0; t < rows; ++t) {
-            double ss = 0.0;
-            for (int i = 0; i < n_embd; ++i) ss += double(y[t * n_embd + i]) * double(y[t * n_embd + i]);
-            const double inv = 1.0 / std::sqrt(ss / n_embd + eps);
-            for (int i = 0; i < n_embd; ++i) rms_ref[t * n_embd + i] = double(y[t * n_embd + i]) * inv;
-        }
-
-        // Mixer reference
-        std::vector<double> mix_ref(x.begin(), x.end());
-        for (int t = 0; t < rows; ++t) {
-            if (!valid[t]) continue;
-            double yss = 0.0;
-            for (int i = 0; i < n_embd; ++i) yss += double(y[t * n_embd + i]) * double(y[t * n_embd + i]);
-            const double yinv = 1.0 / std::sqrt(yss / n_embd + eps);
-            for (int c = 0; c < hc; ++c) {
-                double xss = 0.0;
-                for (int i = 0; i < n_embd; ++i) {
-                    const double xv = x[(t * hc + c) * n_embd + i];
-                    xss += xv * xv;
-                }
-                const double xrms = std::sqrt(xss / n_embd);
-                for (int i = 0; i < n_embd; ++i) {
-                    mix_ref[(t * hc + c) * n_embd + i] += std::tanh(double(g[i])) * double(y[t * n_embd + i]) * yinv * xrms;
-                }
-            }
-        }
-
-        float *d_x, *d_y, *d_rms, *d_g, *d_gz;
-        uint8_t* d_val;
-        ck(cudaMalloc(&d_x, x.size() * 4), "m"); ck(cudaMalloc(&d_y, y.size() * 4), "m");
-        ck(cudaMalloc(&d_rms, y.size() * 4), "m"); ck(cudaMalloc(&d_g, g.size() * 4), "m");
-        ck(cudaMalloc(&d_gz, g.size() * 4), "m"); ck(cudaMalloc(&d_val, valid.size()), "m");
-        ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_y, y.data(), y.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_g, g.data(), g.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_gz, g_zero.data(), g_zero.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_val, valid.data(), valid.size(), cudaMemcpyHostToDevice), "h2d");
-
-        q4_rms_weightless(d_y, d_rms, n_embd, rows, eps, stream);
-        q4_diff_mixer_apply(d_x, d_y, d_gz, d_val, x_dim, n_embd, rows, eps, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        std::vector<float> got_rms(y.size()), got_id(x.size());
-        ck(cudaMemcpy(got_rms.data(), d_rms, got_rms.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(got_id.data(), d_x, got_id.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        std::vector<double> x_ref(x.begin(), x.end());
-        check_close("q4_rms_weightless", got_rms, rms_ref, 1e-5);
-        check_close("q4_diff_mixer_zero_gate_id", got_id, x_ref, 0.0);
-
-        q4_diff_mixer_apply(d_x, d_y, d_g, d_val, x_dim, n_embd, rows, eps, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        std::vector<float> got_mix(x.size());
-        ck(cudaMemcpy(got_mix.data(), d_x, got_mix.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        check_close("q4_diff_mixer_active", got_mix, mix_ref, 1e-5);
-
-        cudaFree(d_x); cudaFree(d_y); cudaFree(d_rms); cudaFree(d_g); cudaFree(d_gz); cudaFree(d_val);
-    }
-
-    // 3. q4_lora_add (cuBLAS FP32 parity)
-    {
-        const int rows = 5, in_f = 64, rank = 16, out_f = 48;
-        const float scale = 1.5f;
-        std::vector<float> x(rows * in_f), A(rank * in_f), B(out_f * rank), y(rows * out_f);
-        for (auto& v : x) v = nd(rng);
-        for (auto& v : A) v = nd(rng);
-        for (auto& v : B) v = nd(rng);
-        for (auto& v : y) v = nd(rng);
-
-        std::vector<double> ref(y.begin(), y.end());
-        for (int t = 0; t < rows; ++t) {
-            std::vector<double> h(rank, 0.0);
-            for (int r = 0; r < rank; ++r)
-                for (int i = 0; i < in_f; ++i) h[r] += double(x[t * in_f + i]) * double(A[r * in_f + i]);
-            for (int o = 0; o < out_f; ++o) {
-                double s = 0.0;
-                for (int r = 0; r < rank; ++r) s += h[r] * double(B[o * rank + r]);
-                ref[t * out_f + o] += double(scale) * s;
-            }
-        }
-        float *d_x, *d_A, *d_B, *d_tmp, *d_y;
-        ck(cudaMalloc(&d_x, x.size() * 4), "m"); ck(cudaMalloc(&d_A, A.size() * 4), "m");
-        ck(cudaMalloc(&d_B, B.size() * 4), "m"); ck(cudaMalloc(&d_tmp, rows * rank * 4), "m");
-        ck(cudaMalloc(&d_y, y.size() * 4), "m");
-        ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_A, A.data(), A.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_B, B.data(), B.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_y, y.data(), y.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        q4_lora_add(blas, d_x, d_A, d_B, d_tmp, d_y, in_f, rank, out_f, rows, scale, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        std::vector<float> got(y.size());
-        ck(cudaMemcpy(got.data(), d_y, got.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        check_close("q4_lora_add", got, ref, 1e-4);
-        cudaFree(d_x); cudaFree(d_A); cudaFree(d_B); cudaFree(d_tmp); cudaFree(d_y);
-    }
-
-    // 4. q4_broadcast_route + q4_qsa_append_block
-    {
-        const int rows = 5, n_used = 8;
-        std::vector<int32_t> ids(rows * n_used, -1);
-        std::vector<float> w(rows * n_used, 0.0f);
-        for (int k = 0; k < n_used; ++k) { ids[k] = k * 7 + 3; w[k] = 0.125f; }
-        int32_t* d_ids; float* d_w;
-        ck(cudaMalloc(&d_ids, ids.size() * 4), "m"); ck(cudaMalloc(&d_w, w.size() * 4), "m");
-        ck(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        q4_broadcast_route(d_ids, d_w, n_used, rows, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        ck(cudaMemcpy(ids.data(), d_ids, ids.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(w.data(), d_w, w.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        bool ok_br = true;
-        for (int r = 1; r < rows; ++r)
-            for (int k = 0; k < n_used; ++k)
-                if (ids[r * n_used + k] != ids[k] || w[r * n_used + k] != w[k]) ok_br = false;
-        if (ok_br) { std::printf("PASS %-36s ok\n", "q4_broadcast_route"); ++g_pass; }
-        else { std::printf("FAIL %-36s mismatch\n", "q4_broadcast_route"); ++g_fail; }
-        cudaFree(d_ids); cudaFree(d_w);
-
-        const int stride = 32, blen = 9;
-        std::vector<int32_t> sel(rows * stride, -1), cnt = {4, 5, 6, 7, 8};
-        int32_t *d_sel, *d_cnt;
-        ck(cudaMalloc(&d_sel, sel.size() * 4), "m"); ck(cudaMalloc(&d_cnt, cnt.size() * 4), "m");
-        ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        ck(cudaMemcpy(d_cnt, cnt.data(), cnt.size() * 4, cudaMemcpyHostToDevice), "h2d");
-        q4_qsa_append_block(d_sel, d_cnt, stride, 2048, blen, rows, stream);
-        ck(cudaStreamSynchronize(stream), "sync");
-        ck(cudaMemcpy(sel.data(), d_sel, sel.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        ck(cudaMemcpy(cnt.data(), d_cnt, cnt.size() * 4, cudaMemcpyDeviceToHost), "d2h");
-        bool ok_ap = true;
-        for (int r = 0; r < rows; ++r) {
-            const int c0 = 4 + r;
-            if (cnt[r] != c0 + blen) ok_ap = false;
-            for (int j = 0; j < blen; ++j) if (sel[r * stride + c0 + j] != 2048 + j) ok_ap = false;
-        }
-        if (ok_ap) { std::printf("PASS %-36s ok\n", "q4_qsa_append_block"); ++g_pass; }
-        else { std::printf("FAIL %-36s mismatch\n", "q4_qsa_append_block"); ++g_fail; }
-        cudaFree(d_sel); cudaFree(d_cnt);
-    }
-
-    // 5. SafetensorsFile F32 + BF16 + metadata roundtrip
-    {
-        const std::string path = "test_diffling_tmp.safetensors";
-        const std::vector<float> f32_in = {1.25f, -2.5f, 3.75f, 0.5f};
-        std::vector<uint16_t> bf16_in(4);
-        for (int i = 0; i < 4; ++i) bf16_in[i] = SafetensorsFile::f32_to_bf16(f32_in[i]);
-        const std::string hdr =
-            "{\"__metadata__\":{\"diffloop.start_layer\":\"4\",\"diffloop.pass0_mode\":\"block_coherent\"},"
-            "\"t_f32\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]},"
-            "\"t_bf16\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[16,24]}}";
-        const uint64_t hlen = hdr.size();
-        {
-            std::ofstream out(path, std::ios::binary);
-            out.write(reinterpret_cast<const char*>(&hlen), 8);
-            out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
-            out.write(reinterpret_cast<const char*>(f32_in.data()), 16);
-            out.write(reinterpret_cast<const char*>(bf16_in.data()), 8);
-        }
-        SafetensorsFile sf(path);
-        std::vector<float> got_f32, got_bf16_f32;
-        sf.read_f32("t_f32", got_f32);
-        sf.read_f32("t_bf16", got_bf16_f32);
-        std::remove(path.c_str());
-        const bool ok_sf = sf.meta("diffloop.start_layer") == "4" &&
-                           sf.meta("diffloop.pass0_mode") == "block_coherent" &&
-                           got_f32 == f32_in && got_bf16_f32 == f32_in;
-        if (ok_sf) { std::printf("PASS %-36s ok\n", "safetensors_loader_roundtrip"); ++g_pass; }
-        else { std::printf("FAIL %-36s mismatch\n", "safetensors_loader_roundtrip"); ++g_fail; }
-    }
-
-    cublasDestroy(blas);
-    cudaStreamDestroy(stream);
-}
-
 }  // namespace
 
 int main() {
@@ -1321,7 +1104,6 @@ int main() {
         test_qsa_and_loop();
         test_kv_quant();
         test_fused_turbo();
-        test_diffling_kernels();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 2;

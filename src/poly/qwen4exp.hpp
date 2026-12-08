@@ -32,14 +32,10 @@ protected:
     void load_head() override;
     void check_draft_block() override;
     void load_drafter() override;
-    bool draft_parallel() const override { return self_draft_; }
-    int draft_window() const override { return self_draft_ ? (sd_block_ + 1) : 4; }
-    bool needs_draft_rows() const override { return draft_ && !self_draft_; }
     size_t draft_hidden_floats() const override { return static_cast<size_t>(hc_dim_); }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     bool draft_step_pick(int32_t token, int i) override;
-    bool draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) override;
     bool has_ple() const override { return ple_n_heads_ > 0; }
     void on_run_tokens(const int32_t* tokens, int64_t pos, int n) override;
     void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) override;
@@ -123,26 +119,7 @@ private:
         Dev loop_msg_query;
         Dev loop_attn_down, loop_attn_gain, loop_attn_forget;
         Dev loop_ffn_down, loop_ffn_gain, loop_ffn_forget;
-
-        // DiffLing in-model self-drafter: draft-only shared expert copy & separate draft LoRA (active on [MASK] slots only)
-        struct LoraPair {
-            Dev a, b;
-            int rank = 0;
-            float scale = 1.f;
-        };
-        bool has_draft_sh = false;
-        Dev draft_sh_gate, draft_sh_up, draft_sh_down;
-        LoraPair lora_qkv, lora_z, lora_q, lora_k, lora_v, lora_o;
-        LoraPair lora_sh_gate, lora_sh_up, lora_sh_down;
     };
-
-    void load_self_draft_adapter();
-    void sd_apply_lora(const Block::LoraPair& lp, const float* x, float* y, int in_f, int out_f, int rows);
-    void sd_run_gdn(Block& B, int n, bool has_mask);
-    void sd_run_qsa(Block& B, int64_t pos, int n, bool has_mask);
-    void sd_run_moe(Layer& L, Block& B, int il, int n, bool has_mask);
-    void sd_run_layer(int il, int n, bool has_mask);
-    void sd_lookup_hints(int32_t anchor_tok, int B_mask, std::vector<int32_t>& out_ids) const;
 
     void hc_mix(const float* r, const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
                 const Dev& w_inj, float* mixed_out, float* inj_out, int n,
@@ -252,28 +229,6 @@ private:
     // Device scratch (MTP draft block)
     float *mtp_en_ = nullptr, *mtp_hn_ = nullptr, *mtp_cat_ = nullptr, *mtp_r_ = nullptr;
     std::map<int, void*> draft_graphs_;  ///< non-owning handles (owned by Engine::graphs_)
-
-    // DiffLing in-model self-drafter (active when self_draft_ == true)
-    bool self_draft_ = false;
-    int sd_block_ = 8;
-    int sd_start_ = 4;
-    bool sd_shared_only_ = false;
-    int sd_max_lora_rank_ = 0;
-    Dev sd_mask_embed_;
-    int sd_mask_dim_ = 0;
-    Dev sd_hint_v_, sd_hint_u_, sd_hint_g_;
-    int sd_hint_rank_ = 0, sd_hint_out_dim_ = 0;
-    float* sd_gdn_s_ = nullptr;
-    float* sd_gdn_past_ = nullptr;
-    float* sd_ple_past_ = nullptr;
-    float* sd_lora_tmp_ = nullptr;
-    float* sd_hint_emb_ = nullptr;
-    float* sd_hint_norm_ = nullptr;
-    float* sd_hint_r_ = nullptr;
-    float* sd_hint_y_ = nullptr;
-    uint8_t* sd_hint_valid_ = nullptr;
-    Likeliest* sd_h_guesses_ = nullptr;
-    int sd_cached_n_ = 0;
 };
 
 }  // namespace strata::poly

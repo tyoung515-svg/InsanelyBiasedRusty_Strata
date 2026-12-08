@@ -410,7 +410,7 @@ size_t qwen4_sparse_work_floats(int n_head, int dim);
 void qwen4_attend_sparse(const float* q, const uint16_t* kcache, const uint16_t* vcache, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* out, int dim, int n_head,
                          int kv_heads, float scale, void* stream, float* tmp = nullptr, const long long* at = nullptr,
-                         Kvq8 kq = {}, Kvq8 vq = {}, const int32_t* sel_count = nullptr);
+                         Kvq8 kq = {}, Kvq8 vq = {});
 /// Computes 4-stream mean of `r` [rows, hc, n_embd], applies weightless RMSNorm (`eps`), and stores into
 /// `dst_stack[tok, core_idx]` where `dst_stack` has layout [rows, n_core, n_embd].
 void qwen4_loop_store_summary(const float* r, float* dst_stack, int n_embd, int hc, int n_core, int core_idx, int rows,

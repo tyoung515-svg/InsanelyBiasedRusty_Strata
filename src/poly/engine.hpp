@@ -87,12 +87,6 @@ struct Options {
     std::string draft_vocab_file; ///< opt-in: raw little-endian int32 curated draft vocabulary token ID list
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
-    bool self_draft = false;      ///< opt-in: in-model DiffLing block-diffusion self-drafter (Qwen4Exp)
-    std::string draft_adapter;    ///< opt-in: .safetensors or .gguf DiffLing adapter (mask_embed, draft_expert, lora_p0, hints)
-    int self_draft_block = 8;     ///< number of [MASK] draft slots per self-draft block (2..16, default 8)
-    int self_draft_start = 4;     ///< first layer where [MASK] slots run (default 4 = skip L0..3 prelude)
-    std::string self_draft_mode = "block_coherent"; ///< "block_coherent" (reuse boundary top-8) or "shared_only"
-    bool self_draft_hints = true; ///< use prompt-lookup hint mixer when present in adapter
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
@@ -344,8 +338,6 @@ protected:
     virtual void load_drafter();
     /// Floats of model hidden state saved per token for the draft block (n_embd_ for 1-stream, hc*n_embd_ for 4-stream).
     virtual size_t draft_hidden_floats() const { return (size_t) n_embd_; }
-    /// Whether this drafter requires per-token hidden states (`hn_`) and a draft turn during `read()` (false for in-model self-draft).
-    virtual bool needs_draft_rows() const { return draft_; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
