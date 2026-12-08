@@ -560,7 +560,13 @@ void Qwen4Exp::setup_draft_head_q4() {
 }
 
 void Qwen4Exp::assign_scratch() {
-    const size_t n = static_cast<size_t>(rows_);
+    const size_t n = static_cast<size_t>(buf_rows_);
+    chunk_ = static_cast<int>(std::clamp<size_t>(
+        kAttnScoreFloats / (static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_)), 1, n));
+    if (kpool_ > 0) {
+        idx_score_rows_ = static_cast<int>(std::clamp<size_t>(
+            kIdxScoreBytes / (static_cast<size_t>(idx_score_stride_) * sizeof(float)), 1, n));
+    }
     const size_t heads = n * static_cast<size_t>(n_head_) * static_cast<size_t>(head_dim_);
     const size_t kv = n * static_cast<size_t>(n_kv_) * static_cast<size_t>(head_dim_);
 
@@ -605,11 +611,14 @@ void Qwen4Exp::assign_scratch() {
     v_ = fbuf(kv);
     att_ = fbuf(heads);
     attn_score_ = fbuf(static_cast<size_t>(chunk_) * static_cast<size_t>(n_head_) * static_cast<size_t>(dense_max_kv_));
-    if (rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * static_cast<size_t>(n_head_));
-    if (rows_ >= kStageRows && kv_is_quant(opt_.kv_format)) {
+    if (buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * static_cast<size_t>(n_head_));
+    else awork_ = nullptr;
+    if (buf_rows_ >= kStageRows && kv_is_quant(opt_.kv_format)) {
         work_halves_ = static_cast<size_t>(std::min(1024, dense_max_kv_)) * static_cast<size_t>(n_kv_) *
                        static_cast<size_t>(head_dim_);
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+    } else {
+        q8w_ = nullptr;
     }
     if (kpool_ > 0) {
         ikr_ = fbuf(n * static_cast<size_t>(idx_dim_));
@@ -622,7 +631,7 @@ void Qwen4Exp::assign_scratch() {
     }
     sg_ = fbuf(n);
     axes_ = reinterpret_cast<int32_t*>(fbuf(n * 3));
-    if (scratch_) h_axes_.resize(n * 3);
+    if (scratch_ && h_axes_.size() < n * 3) h_axes_.resize(n * 3);
 
     // Loop cross-pass scratch
     if (looped_ && n_passes_run_ > 1) {
@@ -1353,7 +1362,7 @@ void Qwen4Exp::mtp_project(const int32_t* tokens, int64_t pos, const float* h_in
 void Qwen4Exp::draft_rows(const int32_t* tokens, int first, int n) {
     if (block_layer_ && first < n) {
         Block& B = blocks_[static_cast<size_t>(n_layer_)];
-        const int max_m = std::max(1, rows_ / hc_);
+        const int max_m = std::max(1, buf_rows_ / hc_);
         for (int off = first; off < n; off += max_m) {
             const int m = std::min(max_m, n - off);
             mtp_project(tokens + off, pos_ + off, hn_ + static_cast<size_t>(off) * static_cast<size_t>(hc_dim_), m);
@@ -1383,15 +1392,16 @@ bool Qwen4Exp::draft_step_pick(int32_t token, int i) {
     const bool replay = opt_.graphs && !opt_.dump && use_card && L.card == 1;
     auto run_draft_head_and_pick = [&] {
         copy2(mtp_r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-        hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
         if (draft_head_q4_) {
+            hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1);
             q4_draft_head_gemv(draft_head_q4_, xn_, draft_head_act_, logits_, n_embd_, draft_q4_rows_, 1, 1.0f, st_);
             finish_logits(logits_, 1);
             q4_likeliest_remap(logits_, draft_q4_rows_, draft_vocab_dev_, h_guess_, st_);
         } else {
+            hc_mix(mtp_r_, d_hc_head_norm_, Dev{}, d_hc_head_down_, d_hc_head_up_, Dev{}, xn_, nullptr, 1, xq_);
             Dev head = output_;
             head.n_out = Engine::draft_rows();
-            lin(head, xn_, logits_, 1);
+            lin(head, xn_, logits_, 1, xq_);
             finish_logits(logits_, 1);
             likeliest(logits_, head.n_out, h_guess_, st_);
         }
