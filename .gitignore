@@ -72,3 +72,8 @@ dist-hip/
 
 # macOS Finder metadata
 .DS_Store
+
+# Rust workspace & local git worktrees
+/rust/target/
+/wt-*/
+

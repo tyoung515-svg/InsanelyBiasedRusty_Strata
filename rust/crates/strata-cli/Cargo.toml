@@ -1,0 +1,24 @@
+[package]
+name = "strata-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+strata-gguf.workspace = true
+strata-protocol.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+memmap2.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+rayon.workspace = true
+regex.workspace = true
+clap.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

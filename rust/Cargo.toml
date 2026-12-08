@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/strata-gguf",
+    "crates/strata-protocol",
+    "crates/strata-tokenizer",
+    "crates/strata-server",
+    "crates/strata-cli",
+    "crates/strata-host",
+    "crates/strata-poly-sys",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+bytemuck = "1"
+half = "2"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+bytes = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+async-stream = "0.3"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+minijinja = { version = "2", features = ["builtins", "json", "loop_controls", "custom_syntax"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+fancy-regex = "0.14"
+regex = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+strata-gguf = { path = "crates/strata-gguf" }
+strata-protocol = { path = "crates/strata-protocol" }
+strata-tokenizer = { path = "crates/strata-tokenizer" }
+strata-host = { path = "crates/strata-host" }
+strata-poly-sys = { path = "crates/strata-poly-sys" }
