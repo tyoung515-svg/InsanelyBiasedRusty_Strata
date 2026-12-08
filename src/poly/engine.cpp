@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "cpu_topology.hpp"
+#include "stage_copy.hpp"
 
 #include "bailingmoe3.hpp"
 #include "deepseek4.hpp"
@@ -688,6 +689,7 @@ void Engine::park_bound() {
     for (size_t il = 0; il < layers_.size(); ++il) q.heads[il] = std::exchange(layers_[il].heads, {});
     q.passes = std::exchange(passes_, {});
     q.tail = std::exchange(tail_, nullptr);
+    q.tail_picks = std::exchange(tail_picks_, nullptr);
 }
 
 // Sequence s's members in place of the ones park_bound() put away, and the architecture's pointers into its
@@ -708,6 +710,7 @@ void Engine::take_bound(int s) {
     for (size_t il = 0; il < layers_.size() && il < q.heads.size(); ++il) layers_[il].heads = std::exchange(q.heads[il], {});
     passes_ = std::exchange(q.passes, {});
     tail_ = std::exchange(q.tail, nullptr);
+    tail_picks_ = std::exchange(q.tail_picks, nullptr);
     bound_ = s;
     again_ = 0;
     alloc_caches();
@@ -1997,6 +2000,8 @@ void Engine::alloc() {
     const size_t logit_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s, step()'s
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
+    d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");
+    h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -2595,11 +2600,20 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         uint8_t* h = h_stage_[stage_turn_];
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
         ck(cudaEventSynchronize(left), "expert staging");
+        static const bool stream_stage = [] {
+            if (!stage_copy_streaming_available()) return false;
+            const char* v = std::getenv("STRATA_POLY_STREAM_STAGE");
+            return !v || !*v || v[0] != '0';
+        }();
+        const auto put = [](void* dst, const void* src, size_t bytes) {
+            if (stream_stage) stage_copy_streaming(dst, src, bytes);
+            else std::memcpy(dst, src, bytes);
+        };
         const auto copy = [&](int i) {
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
-            if (i % 3 == 0) std::memcpy(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            else if (i % 3 == 1) std::memcpy(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-            else std::memcpy(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+            if (i % 3 == 0) put(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            else if (i % 3 == 1) put(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
+            else put(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
         ck(cudaMemcpyAsync(stage_ + (size_t) j0 * gu2, h, c * gu2, cudaMemcpyHostToDevice, cs(stream)),
@@ -3476,7 +3490,21 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
     next_->pass_at_ = pos;
 }
 
+void Engine::eval_picks() {
+    Engine* e = this;
+    while (e->next_) e = e->next_.get();
+    e->eval_picks_ = true;
+}
+
+int32_t Engine::picked(int i) const {
+    return next_ ? next_->picked(i) : h_picks_[i].token;
+}
+
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
+    const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
+    if (next_ && (!want_logits || n != 1)) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+    }
     OnCard here(device_, split_);
     if (n < opt_.stage_rows) end_read();
     run(tokens, n);
@@ -3500,13 +3528,19 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             if (!want_logits) return;
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
-            ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
-                               cs(st_)),
-               "logits");
+            if (picks) {
+                likeliest_rows(logits_, n_vocab_, 1, d_picks_, st_);
+                ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
+            } else {
+                ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            }
         };
         if (replay) {
-            if (!tail_) tail_ = record(tail);
-            ck(cudaGraphLaunch((cudaGraphExec_t) tail_, cs(st_)), "logits graph");
+            void*& tg = picks ? tail_picks_ : tail_;
+            if (!tg) tg = record(tail);
+            ck(cudaGraphLaunch((cudaGraphExec_t) tg, cs(st_)), "logits graph");
         } else {
             tail();
         }
@@ -3765,11 +3799,15 @@ unsigned Engine::snap_tokens(int t) const {
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
 void Engine::window(const int32_t* tokens, int t) {
-    if (t < 1 || t > opt_.window) throw std::logic_error("a window takes 1 to max_window() tokens");
+    const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
+    if (t < 1 || t > opt_.window) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        throw std::logic_error("a window takes 1 to max_window() tokens");
+    }
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = t > 1 && !all_cached();
+    bool timed = t > 1 && !all_cached();
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.
@@ -3779,7 +3817,27 @@ void Engine::window(const int32_t* tokens, int t) {
             if (!v || !*v) return -1;
             return v[0] == '0' ? 0 : 1;
         }();
-        halves_ = env_halves >= 0 ? (env_halves != 0) : pick_way(t);
+        if (env_halves >= 0) {
+            halves_ = env_halves != 0;
+            timed = false;
+        } else {
+            // High VRAM residency (>= 50% of routed experts resident): halves_ breaks contiguous full-VRAM
+            // CUDA graph fusion and doubles attention/GDN/HC/router bandwidth for minimal CPU overlap.
+            int64_t cached_ex = 0, total_ex = 0;
+            for (int il = lo_; il < hi_; ++il) {
+                const Layer& L = layers_[(size_t) il];
+                if (!L.moe) continue;
+                total_ex += n_expert_;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (L.slot[(size_t) e]) ++cached_ex;
+            }
+            if (total_ex > 0 && cached_ex * 2 >= total_ex) {
+                halves_ = false;
+                timed = false;
+            } else {
+                halves_ = pick_way(t);
+            }
+        }
     }
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
@@ -3788,6 +3846,7 @@ void Engine::window(const int32_t* tokens, int t) {
     try {
         run(tokens, t);
     } catch (...) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         windowed_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
@@ -3809,8 +3868,14 @@ void Engine::window(const int32_t* tokens, int t) {
     output_rows(0, t, h);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
-    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
-       "logits");
+    if (picks) {
+        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+           "logits");
+    } else {
+        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "logits");
+    }
     ck(cudaStreamSynchronize(cs(st_)), "window");
     if (timed && !recorded_ && !freeze_experts_) took_way(t, ms_since(t0));
     recorded_ = recorded_ || recorded;

@@ -1935,8 +1935,10 @@ __global__ void softcap_kernel(float* x, size_t n, float cap) {
     if (i < n) x[i] = tanhf(x[i] * (1.0f / cap)) * cap;
 }
 
-// One block of 1024; a thread has every 1024th value.
+// One block of 1024 per row; a thread has every 1024th value.
 __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* __restrict__ out) {
+    x += static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n);
+    out += blockIdx.x;
     __shared__ float part[32];
     __shared__ int first[32];
     float m = -INFINITY;
@@ -2844,6 +2846,11 @@ void softcap(float* x, size_t n, float cap, void* stream) {
 
 void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
+}
+
+void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+    if (rows <= 0) return;
+    likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
 }
 
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
