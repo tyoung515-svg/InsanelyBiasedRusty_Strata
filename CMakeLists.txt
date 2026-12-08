@@ -2084,12 +2084,6 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
-                            src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
-                            src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu
-                            src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu src/poly/kernels_qwen4.cu
-                            src/core/conversation_memory.cpp)
-  target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)
   if(STRATA_ENABLE_HIP)
@@ -2097,10 +2091,20 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   else()
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
-  target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
-                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
-                                           ${_strata_poly_driver}
-                                           Threads::Threads)
+  add_library(strata_poly_core STATIC src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+                                      src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                      src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
+                                      src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
+                                      src/poly/kernels_qwen4.cu src/core/conversation_memory.cpp
+                                      src/poly/poly_c_api.cpp)
+  target_include_directories(strata_poly_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     ${_strata_gpu_include_directories})
+  target_link_libraries(strata_poly_core PUBLIC strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
+                                                ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                ${_strata_poly_driver}
+                                                Threads::Threads)
+  add_executable(strata-poly src/poly/main.cpp)
+  target_link_libraries(strata-poly PRIVATE strata_poly_core)
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
