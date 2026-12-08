@@ -8,6 +8,9 @@ members = [
     "crates/strata-cli",
     "crates/strata-host",
     "crates/strata-poly-sys",
+    "crates/strata-cuda",
+    "crates/strata-ple",
+    "crates/strata-engine",
 ]
 
 [workspace.package]
@@ -51,3 +54,10 @@ strata-protocol = { path = "crates/strata-protocol" }
 strata-tokenizer = { path = "crates/strata-tokenizer" }
 strata-host = { path = "crates/strata-host" }
 strata-poly-sys = { path = "crates/strata-poly-sys" }
+strata-cuda = { path = "crates/strata-cuda" }
+strata-ple = { path = "crates/strata-ple" }
+strata-engine = { path = "crates/strata-engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1405,6 +1405,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-cuda"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "strata-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rayon",
+ "strata-cuda",
+ "strata-gguf",
+ "strata-host",
+ "strata-ple",
+ "thiserror",
+]
+
+[[package]]
 name = "strata-gguf"
 version = "0.1.0"
 dependencies = [
@@ -1426,6 +1447,18 @@ dependencies = [
  "strata-protocol",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "strata-ple"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "rayon",
+ "strata-cuda",
+ "strata-gguf",
+ "thiserror",
 ]
 
 [[package]]

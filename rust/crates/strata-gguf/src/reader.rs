@@ -304,6 +304,10 @@ impl GgufFile {
         let info = self
             .tensor_info(name)
             .ok_or_else(|| GgufError::MissingTensor(name.to_string()))?;
+        self.tensor_bytes_for(info)
+    }
+
+    pub fn tensor_bytes_for(&self, info: &TensorInfo) -> Result<&[u8]> {
         let len = info
             .nbytes()
             .ok_or(GgufError::UnknownGgmlType(info.dtype_id))? as usize;

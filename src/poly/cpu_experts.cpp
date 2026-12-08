@@ -8,9 +8,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <immintrin.h>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
+
+#ifdef STRATA_KERNELS_BUILDING_DLL
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/poly/kernels.hpp"
+#include <cuda_runtime.h>
+#endif
 
 namespace strata::poly {
 namespace {
@@ -38,7 +46,17 @@ thread_local bool in_task = false;   // this thread is running a task of a batch
 }  // namespace
 
 Workers::Workers(int threads) {
-    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { loop(); });
+    try {
+        for (int i = 1; i < threads; ++i) th_.emplace_back([this] { loop(); });
+    } catch (...) {
+        quit_.store(true);
+        posted_.fetch_add(1);
+        posted_.notify_all();
+        for (auto& t : th_) {
+            if (t.joinable()) t.join();
+        }
+        throw;
+    }
 }
 
 Workers::~Workers() {
@@ -236,5 +254,95 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         }
     });
 }
+
+#ifdef STRATA_KERNELS_BUILDING_DLL
+namespace {
+
+void launch_gpu_cached_batch(const GpuCachedBatch& b) {
+    if (b.n_cached <= 0) return;
+    if (b.n_embd <= 0 || b.n_ff_exp <= 0 || !b.slots || !b.weights || !b.rows || !b.xq || !b.g || !b.h || !b.q8 ||
+        !b.d || !b.fo)
+        throw std::invalid_argument("strata_gpu_cached_batch_t: invalid pointer or dimension");
+    constexpr int kSlots = 8;
+    constexpr int kSumRows = 32;
+    const size_t e_row = (size_t) b.n_embd;
+    const size_t ff = (size_t) b.n_ff_exp;
+    const size_t xq_row = b.xq_row ? b.xq_row : kernels::native_q8_1_bytes(b.n_embd);
+    const size_t q8_row = kernels::native_q8_1_bytes(b.n_ff_exp);
+    const int per = b.per >= kSlots ? kSlots : 1;
+    ScaledRows sum{};
+    for (int i0 = 0; i0 < b.n_cached; i0 += per) {
+        const int m = std::min(per, b.n_cached - i0);
+        kernels::MmvqSlots gate_up{}, down{};
+        for (int j = 0; j < m; ++j) {
+            const uint8_t* slot = b.slots[i0 + j];
+            const int32_t row = b.rows[i0 + j];
+            gate_up.w[j] = slot;
+            gate_up.x[j] = static_cast<const uint8_t*>(b.xq) + (size_t) row * xq_row;
+            gate_up.y[j] = b.g + (size_t) j * 2 * ff;
+            down.w[j] = slot + 2 * b.gu_bytes;
+            down.x[j] = static_cast<const uint8_t*>(b.q8) + (size_t) j * q8_row;
+            down.y[j] = b.d + (size_t) ((i0 + j) % kSumRows) * e_row;
+        }
+        const bool one = m > 1 && kernels::native_mmvq_slots(b.gu_type, gate_up, m, b.n_embd, 2 * b.n_ff_exp, b.stream);
+        for (int j = 0; j < m && !one; ++j)
+            kernels::native_mmvq(b.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], b.n_embd, 2 * b.n_ff_exp, 1,
+                                 b.stream);
+        if (b.gelu) geglu_rows(b.g, b.h, b.n_ff_exp, m, b.stream);
+        else swiglu_clamp_rows(b.g, b.h, b.n_ff_exp, m, b.limit, b.stream);
+        kernels::native_quantize_q8_1(b.h, b.q8, b.n_ff_exp, m, b.stream);
+        if (!(m > 1 && kernels::native_mmvq_slots(b.d_type, down, m, b.n_ff_exp, b.n_embd, b.stream)))
+            for (int j = 0; j < m; ++j)
+                kernels::native_mmvq(b.d_type, down.w[j], down.x[j], down.y[j], b.n_ff_exp, b.n_embd, 1, b.stream);
+        for (int j = 0; j < m; ++j) {
+            const int32_t row = b.rows[i0 + j];
+            const int k = (i0 + j) % kSumRows;
+            sum.x[k] = down.y[j];
+            sum.acc[k] = b.fo + (size_t) row * e_row;
+            sum.w[k] = b.weights[i0 + j];
+            if (k == kSumRows - 1 || i0 + j == b.n_cached - 1) add_scaled(sum, k + 1, b.n_embd, b.stream);
+        }
+    }
+}
+
+}  // namespace
+
+void cpu_experts_run_with_gpu(Workers* workers, const CpuExpert* experts, int n_host, int rows, int gu_type, int d_type,
+                              int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
+                              const GpuCachedBatch* gpu_batch, CpuNoexceptFn first_fn, void* first_ctx) {
+    if (rows <= 0 || n_embd <= 0 || n_ff <= 0 || n_host < 0 || (gpu_batch && gpu_batch->n_cached < 0))
+        throw std::invalid_argument("strata_cpu_experts_run: invalid shape");
+    const bool has_gpu = gpu_batch && gpu_batch->n_cached > 0;
+    const bool has_task0 = has_gpu || first_fn != nullptr;
+    const auto launch = [&] {
+        if (gpu_batch && gpu_batch->split) {
+            const cudaError_t e = cudaSetDevice(gpu_batch->device);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("cudaSetDevice: ") + cudaGetErrorString(e));
+        }
+        if (first_fn && first_fn(first_ctx) != 0)
+            throw std::runtime_error("strata_cpu_experts_run: first_fn callback returned error");
+        if (has_gpu) launch_gpu_cached_batch(*gpu_batch);
+    };
+    if (n_host == 0) {
+        if (has_task0) launch();
+        if (out) std::fill(out, out + (size_t) rows * (size_t) n_embd, 0.f);
+        return;
+    }
+    if (!workers || !experts || !x || !out)
+        throw std::invalid_argument("strata_cpu_experts_run: null pointer");
+    std::exception_ptr task0_err;
+    const std::function<void()> meanwhile = [&] {
+        try {
+            launch();
+        } catch (...) {
+            task0_err = std::current_exception();
+        }
+    };
+    cpu_experts(*workers, experts, n_host, rows, gu_type, d_type, n_embd, n_ff, x, limit, gelu, out,
+                has_task0 ? &meanwhile : nullptr);
+    if (task0_err) std::rethrow_exception(task0_err);
+}
+#endif
 
 }  // namespace strata::poly

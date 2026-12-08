@@ -1,0 +1,13 @@
+[package]
+name = "strata-ple"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+strata-gguf.workspace = true
+strata-cuda.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+half.workspace = true
+bytemuck.workspace = true

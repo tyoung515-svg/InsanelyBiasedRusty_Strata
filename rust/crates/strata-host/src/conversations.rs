@@ -195,14 +195,11 @@ impl<E: PolyEngine> Conversations<E> {
         Ok(())
     }
 
-    /// For an engine that reads past checkpoints in one go, of `n` tokens from `at`:
-    /// prepares checkpoints due after the read's first token and returns `(offset_from_at, Option<&mut [u8]>)`.
-    /// The caller writes state bytes into each `Some(buf)` slice, then calls `read(tokens)` (or `rewind()`).
-    pub fn inside(&mut self, at: i64, n: i64) -> Vec<(i64, Option<&mut [u8]>)> {
+    fn prepare_inside(&mut self, at: i64, n: i64) {
         self.due.clear();
         self.after.clear();
         if self.o.checkpoints < 1 {
-            return Vec::new();
+            return;
         }
         let mut due_pos = Vec::new();
         if self.o.every > 0 {
@@ -217,7 +214,7 @@ impl<E: PolyEngine> Conversations<E> {
             due_pos.insert(idx, self.turn);
         }
         if due_pos.is_empty() {
-            return Vec::new();
+            return;
         }
         for m in &self.slots[self.cur].marks {
             self.after.push(m.pos);
@@ -237,10 +234,30 @@ impl<E: PolyEngine> Conversations<E> {
                 state: if stays { Some(vec![0u8; state_bytes]) } else { None },
             });
         }
+    }
+
+    /// For an engine that reads past checkpoints in one go, of `n` tokens from `at`:
+    /// prepares checkpoints due after the read's first token and returns `(offset_from_at, Option<&mut [u8]>)`.
+    /// The caller writes state bytes into each `Some(buf)` slice, then calls `read(tokens)` (or `rewind()`).
+    pub fn inside(&mut self, at: i64, n: i64) -> Vec<(i64, Option<&mut [u8]>)> {
+        self.prepare_inside(at, n);
         self.due
             .iter_mut()
             .map(|pc| (pc.pos - at, pc.state.as_deref_mut()))
             .collect()
+    }
+
+    /// Split-borrow variant of `inside()` returning `(&mut E, marks)` simultaneously so callers can
+    /// invoke `engine.read(tokens, &mut marks, ...)` without conflicting borrows on `Conversations`,
+    /// then commit via `conv.read(tokens)`.
+    pub fn split_inside(&mut self, at: i64, n: i64) -> (&mut E, Vec<(i64, Option<&mut [u8]>)>) {
+        self.prepare_inside(at, n);
+        let marks = self
+            .due
+            .iter_mut()
+            .map(|pc| (pc.pos - at, pc.state.as_deref_mut()))
+            .collect();
+        (&mut self.e, marks)
     }
 
     /// Records that the engine has read `tokens`. Any checkpoints prepared by `inside()` take their places.

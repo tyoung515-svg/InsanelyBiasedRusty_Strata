@@ -98,7 +98,16 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     int loop_count = 0;           ///< looped architectures (bailingmoe3_loop): override loop.count (0 = use file's)
+    bool freeze_experts = false;  ///< per-instance STRATA_FREEZE_EXPERTS override (true forces freeze)
+    int card_picks = -1;          ///< -1: env STRATA_POLY_CARD_PICKS fallback; 0/1: per-instance override
+    int halves = -1;              ///< -1: env STRATA_POLY_HALVES fallback; 0/1: per-instance override
+    int stream_stage = -1;        ///< -1: env STRATA_POLY_STREAM_STAGE fallback; 0/1: per-instance override
+    int vram_cap_mib = -1;        ///< -1: env STRATA_VRAM_CAP_MIB / uncapped; >=0: cap card VRAM budget in MiB
 };
+
+/// Apply a key/value option pair (CLI flag or C ABI key) into `o`.
+/// Returns false and sets `*err` on unknown key or invalid value.
+bool apply_option_kv(Options& o, const char* key, const char* val, std::string* err = nullptr);
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
 struct Names {
@@ -205,6 +214,8 @@ public:
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
     void refreeze_experts();
+    bool card_picks_enabled() const;
+    bool stream_stage_on() const;
     /// The most tokens one eval() takes.
     int max_rows() const { return rows_; }
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the

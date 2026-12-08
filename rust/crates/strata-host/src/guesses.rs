@@ -27,21 +27,25 @@ impl Default for Gate {
 impl Gate {
     pub fn ask(&mut self) -> bool {
         self.rounds += 1;
-        if self.seen[1] < 16 {
+        if self.seen[1] < 24 {
             return true;
         }
-        if self.seen[0] < 4 {
+        if self.seen[0] < 2 {
             return false;
         }
         let with = self.tokens[1] * self.ms[0];
         let without = self.tokens[0] * self.ms[1];
-        self.pays = with >= without;
+        self.pays = if self.pays {
+            with >= 0.90 * without
+        } else {
+            with >= without
+        };
         let period = if !self.pays {
-            8
-        } else if with > 1.1 * without {
+            4
+        } else if with > 1.05 * without {
             96
         } else {
-            24
+            32
         };
         if self.rounds % period == 0 {
             !self.pays
@@ -70,10 +74,13 @@ pub struct Guesses {
     ms: [f64; DraftPolicy::MAX_T + 1],
     at: [i64; DraftPolicy::MAX_T + 1],
     ask_ms: f64,
+    prev_ask_ms: f64,
     asked_at: i64,
+    prev_asked_at: i64,
     measured: bool,
     blocks: bool,
     asked: usize,
+    round_ask_ms: f64,
     one: f64,
     more: f64,
     sure: f64,
@@ -88,10 +95,13 @@ impl Default for Guesses {
             ms: [0.0; DraftPolicy::MAX_T + 1],
             at: [0; DraftPolicy::MAX_T + 1],
             ask_ms: 0.0,
+            prev_ask_ms: 0.0,
             asked_at: 0,
+            prev_asked_at: 0,
             measured: false,
             blocks: false,
             asked: 0,
+            round_ask_ms: 0.0,
             one: 1.0,
             more: Self::UNMEASURED,
             sure: 1.0,
@@ -108,6 +118,9 @@ impl Guesses {
         self.round += 1;
         self.blocks = blocks;
         self.asked = 0;
+        self.round_ask_ms = 0.0;
+        self.prev_ask_ms = self.ask_ms;
+        self.prev_asked_at = self.asked_at;
         self.sure = 1.0;
         self.tokens = 1.0;
         self.one = if self.at[1] != 0 {
@@ -136,12 +149,15 @@ impl Guesses {
     }
 
     pub fn takes(&mut self, n: usize, p: f64, ms: f64, parallel: bool) -> bool {
-        if !parallel || n == 0 {
+        self.round_ask_ms += ms;
+        if ms > 0.0 && (!parallel || n == 0) {
             self.ask_ms = if self.fresh(self.asked_at) {
                 self.ask_ms + 0.1 * (ms.min(2.0 * self.ask_ms) - self.ask_ms)
             } else {
                 ms
             };
+            self.asked_at = self.round;
+        } else if ms == 0.0 && self.asked_at != 0 {
             self.asked_at = self.round;
         }
         self.asked += 1;
@@ -153,25 +169,49 @@ impl Guesses {
         true
     }
 
-    pub fn end(&mut self, t: usize, wrote: usize, mut ms: f64, recorded: bool) -> f64 {
+    pub fn end(&mut self, t: usize, wrote: usize, ms: f64, recorded: bool) -> f64 {
         if recorded {
+            self.ask_ms = self.prev_ask_ms;
+            self.asked_at = self.prev_asked_at;
             return 0.0;
         }
         let t = t.clamp(1, DraftPolicy::MAX_T);
-        if self.knows(t) {
-            ms = ms.min(2.0 * self.ms[t]);
-        }
-        self.ms[t] = if self.knows(t) {
-            self.ms[t] + 0.1 * (ms - self.ms[t])
+        // ms_[t] tracks verify time without draft time so asking does not double-count in wants()
+        let vms = (ms - self.round_ask_ms).max(0.0);
+        let sample = if self.knows(t) {
+            vms.min(2.0 * self.ms[t])
         } else {
-            ms
+            vms
+        };
+        self.ms[t] = if self.knows(t) {
+            self.ms[t] + 0.1 * (sample - self.ms[t])
+        } else {
+            sample
         };
         self.at[t] = self.round;
         self.measured = true;
+        let ask_cap = if self.asked > 0 && self.fresh(self.asked_at) {
+            self.round_ask_ms.min(2.0 * self.ask_ms * self.asked as f64)
+        } else {
+            self.round_ask_ms
+        };
+        let seen_ms = sample + ask_cap;
         if self.blocks {
-            self.gate.saw(self.asked > 0, wrote, ms);
+            self.gate.saw(self.asked > 0, wrote, seen_ms);
         }
-        ms
+        seen_ms
+    }
+
+    pub fn ask_ms(&self) -> f64 {
+        self.ask_ms
+    }
+
+    pub fn asked_at(&self) -> i64 {
+        self.asked_at
+    }
+
+    pub fn verify_ms(&self, t: usize) -> f64 {
+        self.ms[t.min(DraftPolicy::MAX_T)]
     }
 
     fn fresh(&self, at: i64) -> bool {

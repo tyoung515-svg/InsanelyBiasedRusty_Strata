@@ -8,6 +8,22 @@ fn main() {
                 println!("cargo:rustc-link-search=native={dir}");
             }
         }
-        println!("cargo:rustc-link-lib=static=strata_poly_core");
+        if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+            let base = std::path::PathBuf::from(manifest);
+            for rel in [
+                "../../../build/bin",
+                "../../../build/bin/Release",
+                "../../../build",
+                "../../build/bin",
+                "../../build/bin/Release",
+                "../../build",
+            ] {
+                let candidate = base.join(rel);
+                if candidate.is_dir() {
+                    println!("cargo:rustc-link-search=native={}", candidate.display());
+                }
+            }
+        }
+        println!("cargo:rustc-link-lib=dylib=strata_poly_core");
     }
 }

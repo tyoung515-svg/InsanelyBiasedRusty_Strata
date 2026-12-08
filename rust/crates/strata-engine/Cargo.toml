@@ -1,0 +1,19 @@
+[package]
+name = "strata-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust host engine and model architectures for strata-poly"
+
+[[bin]]
+name = "strata-poly"
+path = "src/bin/strata-poly.rs"
+
+[dependencies]
+strata-cuda.workspace = true
+strata-ple.workspace = true
+strata-gguf.workspace = true
+strata-host.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true

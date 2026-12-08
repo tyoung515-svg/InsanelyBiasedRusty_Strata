@@ -1,6 +1,6 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean", "rust", "rust-test", "rust-poly")]
+    [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean", "rust", "rust-test", "rust-poly", "rust-engine")]
     [string]$Target = "poly",
 
     [string]$CudaArchs = "89",
@@ -72,20 +72,10 @@ try {
         return
     }
 
-    if ($Target -eq "rust" -or $Target -eq "rust-test") {
+    if ($Target -eq "rust") {
         Import-MsvcEnv
         $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
-        if ($Target -eq "rust") {
-            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
-        } else {
-            Run-Checked cargo @("test", "--workspace", "--manifest-path", $manifest)
-            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
-            $srv = Join-Path $RepoRoot "rust\target\release\strata-server.exe"
-            $vocab = Join-Path $RepoRoot "third_party\llama.cpp\models\ggml-vocab-qwen35.gguf"
-            if (Test-Path $vocab) {
-                Run-Checked python @("frontend\tests\e2e_win.py", $srv, $vocab)
-            }
-        }
+        Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
         return
     }
 
@@ -152,10 +142,61 @@ try {
 
     switch ($Target) {
         "poly"     { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata") }
-        "rust-poly" {
-            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata_poly_core", "strata-poly")
+        "rust-engine" {
+            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata_kernels_abi")
+            $binNative = Join-Path $RepoRoot "$BuildDir\bin"
+            $releaseDir = Join-Path $RepoRoot "rust\target\release"
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+            $kernelsDll = Join-Path $binNative "strata_kernels.dll"
+            if (Test-Path $kernelsDll) {
+                Copy-Item -Force $kernelsDll $releaseDir
+            }
+            $polyDll = Join-Path $binNative "strata_poly_core.dll"
+            if (Test-Path $polyDll) {
+                Copy-Item -Force $polyDll $releaseDir
+            }
+            $env:STRATA_KERNELS_LIB_DIR = $binNative
+            $env:STRATA_POLY_LIB_DIR = $binNative
+            $env:PATH = "$binNative;$env:PATH"
             $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
             Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+        }
+        "rust-test" {
+            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata_kernels_abi")
+            $binNative = Join-Path $RepoRoot "$BuildDir\bin"
+            $releaseDir = Join-Path $RepoRoot "rust\target\release"
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+            foreach ($dllName in @("strata_kernels.dll", "strata_poly_core.dll")) {
+                $dllPath = Join-Path $binNative $dllName
+                if (Test-Path $dllPath) {
+                    Copy-Item -Force $dllPath $releaseDir
+                }
+            }
+            $env:STRATA_KERNELS_LIB_DIR = $binNative
+            $env:STRATA_POLY_LIB_DIR = $binNative
+            $env:PATH = "$binNative;$env:PATH"
+            $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
+            Run-Checked cargo @("test", "--workspace", "--manifest-path", $manifest)
+            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+            $srv = Join-Path $RepoRoot "rust\target\release\strata-server.exe"
+            $vocab = Join-Path $RepoRoot "third_party\llama.cpp\models\ggml-vocab-qwen35.gguf"
+            if (Test-Path $vocab) {
+                Run-Checked python @("frontend\tests\e2e_win.py", $srv, $vocab)
+            }
+        }
+        "rust-poly" {
+            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata_poly_core", "strata-poly")
+            $binNative = Join-Path $RepoRoot "$BuildDir\bin"
+            $env:STRATA_POLY_LIB_DIR = $binNative
+            $env:PATH = "$binNative;$env:PATH"
+            $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
+            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+            $releaseDir = Join-Path $RepoRoot "rust\target\release"
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+            $polyDll = Join-Path $binNative "strata_poly_core.dll"
+            if (Test-Path $polyDll) {
+                Copy-Item -Force $polyDll $releaseDir
+            }
         }
         "gpu-test" {
             Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata", "poly_route_test", "poly_norm_q8_test", "poly_workers_test", "poly_bailing_test", "poly_qwen4_test")

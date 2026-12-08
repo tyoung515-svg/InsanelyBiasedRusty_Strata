@@ -1,0 +1,665 @@
+//! Minimal CUDA Runtime FFI and RAII wrappers.
+
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::time::Duration;
+
+pub type CudaStreamRaw = *mut c_void;
+pub type CudaEventRaw = *mut c_void;
+
+pub const CUDA_SUCCESS: i32 = 0;
+pub const CUDA_ERROR_NOT_READY: i32 = 600;
+pub const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x04;
+pub const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
+pub const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
+pub const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
+pub const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
+pub const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+pub const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CudaError {
+    #[error("{what}: {message} (code {code})")]
+    Runtime {
+        what: String,
+        code: i32,
+        message: String,
+    },
+    #[error("{what}: {message} (CUresult {code})")]
+    Driver {
+        what: String,
+        code: i32,
+        message: String,
+    },
+    #[error("{what}: cuBLAS status {status}")]
+    Cublas { what: String, status: i32 },
+    #[error("{0}")]
+    Message(String),
+}
+
+pub type Result<T> = std::result::Result<T, CudaError>;
+
+extern "C" {
+    fn cudaGetLastError() -> c_int;
+    fn cudaGetErrorString(error: c_int) -> *const c_char;
+    fn cudaGetDevice(device: *mut c_int) -> c_int;
+    fn cudaSetDevice(device: c_int) -> c_int;
+    fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
+    fn cudaSetDeviceFlags(flags: c_uint) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+    fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaFree(dev_ptr: *mut c_void) -> c_int;
+    fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaFreeHost(ptr: *mut c_void) -> c_int;
+    fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int) -> c_int;
+    fn cudaMemcpyAsync(
+        dst: *mut c_void,
+        src: *const c_void,
+        count: usize,
+        kind: c_int,
+        stream: CudaStreamRaw,
+    ) -> c_int;
+    fn cudaMemset(dev_ptr: *mut c_void, value: c_int, count: usize) -> c_int;
+    fn cudaMemsetAsync(
+        dev_ptr: *mut c_void,
+        value: c_int,
+        count: usize,
+        stream: CudaStreamRaw,
+    ) -> c_int;
+    fn cudaDeviceSynchronize() -> c_int;
+    fn cudaStreamCreateWithFlags(p_stream: *mut CudaStreamRaw, flags: c_uint) -> c_int;
+    fn cudaStreamDestroy(stream: CudaStreamRaw) -> c_int;
+    fn cudaStreamSynchronize(stream: CudaStreamRaw) -> c_int;
+    fn cudaStreamWaitEvent(stream: CudaStreamRaw, event: CudaEventRaw, flags: c_uint) -> c_int;
+    fn cudaEventCreateWithFlags(event: *mut CudaEventRaw, flags: c_uint) -> c_int;
+    fn cudaEventDestroy(event: CudaEventRaw) -> c_int;
+    fn cudaEventRecord(event: CudaEventRaw, stream: CudaStreamRaw) -> c_int;
+    fn cudaEventSynchronize(event: CudaEventRaw) -> c_int;
+    fn cudaEventQuery(event: CudaEventRaw) -> c_int;
+}
+
+pub fn error_string(err: i32) -> String {
+    unsafe {
+        let ptr = cudaGetErrorString(err);
+        if ptr.is_null() {
+            format!("CUDA error {err}")
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Clears any sticky CUDA runtime error from the calling thread.
+pub fn clear_last_error() {
+    unsafe {
+        let _ = cudaGetLastError();
+    }
+}
+
+/// Checks a CUDA runtime return code; on failure clears sticky error via `cudaGetLastError()`.
+pub fn ck(err: i32, what: &str) -> Result<()> {
+    if err == CUDA_SUCCESS {
+        return Ok(());
+    }
+    clear_last_error();
+    Err(CudaError::Runtime {
+        what: what.to_string(),
+        code: err,
+        message: error_string(err),
+    })
+}
+
+pub fn get_device() -> Result<i32> {
+    let mut dev: c_int = 0;
+    ck(unsafe { cudaGetDevice(&mut dev) }, "cudaGetDevice")?;
+    Ok(dev)
+}
+
+pub fn set_device(device: i32) -> Result<()> {
+    ck(unsafe { cudaSetDevice(device) }, "cudaSetDevice")
+}
+
+pub fn device_count() -> Result<i32> {
+    let mut count: c_int = 0;
+    ck(unsafe { cudaGetDeviceCount(&mut count) }, "cudaGetDeviceCount")?;
+    Ok(count)
+}
+
+pub fn set_device_flags(flags: u32) -> Result<()> {
+    ck(unsafe { cudaSetDeviceFlags(flags) }, "cudaSetDeviceFlags")
+}
+
+pub fn mem_get_info() -> Result<(usize, usize)> {
+    let mut free = 0usize;
+    let mut total = 0usize;
+    ck(unsafe { cudaMemGetInfo(&mut free, &mut total) }, "cudaMemGetInfo")?;
+    Ok((free, total))
+}
+
+pub fn malloc(bytes: usize) -> Result<u64> {
+    let alloc_bytes = bytes.max(256);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    ck(unsafe { cudaMalloc(&mut ptr, alloc_bytes) }, "cudaMalloc")?;
+    Ok(ptr as u64)
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `malloc` (or `0` for a no-op).
+pub unsafe fn free(ptr: u64) -> Result<()> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    ck(cudaFree(ptr as *mut c_void), "cudaFree")
+}
+
+/// Allocates page-locked host memory with a 4x 250 ms retry loop on transient OOM.
+pub fn malloc_host(bytes: usize) -> Result<*mut u8> {
+    let alloc_bytes = bytes.max(256);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut err = CUDA_SUCCESS;
+    for attempt in 0..4 {
+        err = unsafe { cudaMallocHost(&mut ptr, alloc_bytes) };
+        if err == CUDA_SUCCESS {
+            return Ok(ptr.cast());
+        }
+        clear_last_error();
+        eprintln!(
+            "strata-poly: pinned memory ({} bytes): {}, trying again ({}/4)",
+            alloc_bytes,
+            error_string(err),
+            attempt + 1
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    ck(err, "cudaMallocHost")?;
+    Ok(ptr.cast())
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `malloc_host` (or null for a no-op).
+pub unsafe fn free_host(ptr: *mut u8) -> Result<()> {
+    if ptr.is_null() {
+        return Ok(());
+    }
+    ck(cudaFreeHost(ptr.cast()), "cudaFreeHost")
+}
+
+/// # Safety
+/// `dst` must be a valid device address of at least `bytes` bytes, and `src` a valid host pointer.
+pub unsafe fn memcpy_h2d_async_raw(
+    dst: u64,
+    src: *const u8,
+    bytes: usize,
+    stream: CudaStreamRaw,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemcpyAsync(
+            dst as *mut c_void,
+            src.cast(),
+            bytes,
+            CUDA_MEMCPY_HOST_TO_DEVICE,
+            stream,
+        ),
+        "cudaMemcpyAsync(H2D)",
+    )
+}
+
+pub fn memcpy_h2d_async(dst: u64, src: &[u8], stream: &CudaStream) -> Result<()> {
+    unsafe { memcpy_h2d_async_raw(dst, src.as_ptr(), src.len(), stream.as_raw()) }
+}
+
+/// # Safety
+/// `dst` must be a valid host pointer of at least `bytes` bytes, and `src` a valid device address.
+pub unsafe fn memcpy_d2h_async_raw(
+    dst: *mut u8,
+    src: u64,
+    bytes: usize,
+    stream: CudaStreamRaw,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemcpyAsync(
+            dst.cast(),
+            src as *const c_void,
+            bytes,
+            CUDA_MEMCPY_DEVICE_TO_HOST,
+            stream,
+        ),
+        "cudaMemcpyAsync(D2H)",
+    )
+}
+
+pub fn memcpy_d2h_async(dst: &mut [u8], src: u64, stream: &CudaStream) -> Result<()> {
+    unsafe { memcpy_d2h_async_raw(dst.as_mut_ptr(), src, dst.len(), stream.as_raw()) }
+}
+
+/// # Safety
+/// Both `dst` and `src` must be valid device addresses of at least `bytes` bytes.
+pub unsafe fn memcpy_d2d_async_raw(
+    dst: u64,
+    src: u64,
+    bytes: usize,
+    stream: CudaStreamRaw,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemcpyAsync(
+            dst as *mut c_void,
+            src as *const c_void,
+            bytes,
+            CUDA_MEMCPY_DEVICE_TO_DEVICE,
+            stream,
+        ),
+        "cudaMemcpyAsync(D2D)",
+    )
+}
+
+pub fn memcpy_d2d_async(dst: u64, src: u64, bytes: usize, stream: &CudaStream) -> Result<()> {
+    unsafe { memcpy_d2d_async_raw(dst, src, bytes, stream.as_raw()) }
+}
+
+/// # Safety
+/// `dst` must be a valid device address of at least `bytes` bytes, and `src` a valid host pointer.
+pub unsafe fn memcpy_h2d_sync_raw(dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemcpy(
+            dst as *mut c_void,
+            src.cast(),
+            bytes,
+            CUDA_MEMCPY_HOST_TO_DEVICE,
+        ),
+        "cudaMemcpy(H2D)",
+    )
+}
+
+pub fn memcpy_h2d_sync(dst: u64, src: &[u8]) -> Result<()> {
+    unsafe { memcpy_h2d_sync_raw(dst, src.as_ptr(), src.len()) }
+}
+
+/// # Safety
+/// `dst` must be a valid host pointer of at least `bytes` bytes, and `src` a valid device address.
+pub unsafe fn memcpy_d2h_sync_raw(dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemcpy(
+            dst.cast(),
+            src as *const c_void,
+            bytes,
+            CUDA_MEMCPY_DEVICE_TO_HOST,
+        ),
+        "cudaMemcpy(D2H)",
+    )
+}
+
+pub fn memcpy_d2h_sync(dst: &mut [u8], src: u64) -> Result<()> {
+    unsafe { memcpy_d2h_sync_raw(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// # Safety
+/// `dst` must be a valid device address of at least `bytes` bytes.
+pub unsafe fn memset_async_raw(
+    dst: u64,
+    value: i32,
+    bytes: usize,
+    stream: CudaStreamRaw,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(
+        cudaMemsetAsync(dst as *mut c_void, value, bytes, stream),
+        "cudaMemsetAsync",
+    )
+}
+
+pub fn memset_async(dst: u64, value: i32, bytes: usize, stream: &CudaStream) -> Result<()> {
+    unsafe { memset_async_raw(dst, value, bytes, stream.as_raw()) }
+}
+
+/// # Safety
+/// `dst` must be a valid device address of at least `bytes` bytes.
+pub unsafe fn memset_sync(dst: u64, value: i32, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ck(cudaMemset(dst as *mut c_void, value, bytes), "cudaMemset")
+}
+
+pub fn device_synchronize() -> Result<()> {
+    ck(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")
+}
+
+pub fn stream_create_nonblocking() -> Result<CudaStreamRaw> {
+    let mut s: CudaStreamRaw = std::ptr::null_mut();
+    ck(
+        unsafe { cudaStreamCreateWithFlags(&mut s, CUDA_STREAM_NON_BLOCKING) },
+        "cudaStreamCreateWithFlags",
+    )?;
+    Ok(s)
+}
+
+/// # Safety
+/// `stream` must be a valid CUDA stream handle created by CUDA Runtime.
+pub unsafe fn stream_destroy(stream: CudaStreamRaw) -> Result<()> {
+    if stream.is_null() {
+        return Ok(());
+    }
+    ck(cudaStreamDestroy(stream), "cudaStreamDestroy")
+}
+
+/// # Safety
+/// `stream` must be a valid CUDA stream handle.
+pub unsafe fn stream_synchronize(stream: CudaStreamRaw) -> Result<()> {
+    ck(cudaStreamSynchronize(stream), "cudaStreamSynchronize")
+}
+
+/// # Safety
+/// `stream` and `event` must be valid CUDA handles.
+pub unsafe fn stream_wait_event(stream: CudaStreamRaw, event: CudaEventRaw) -> Result<()> {
+    ck(cudaStreamWaitEvent(stream, event, 0), "cudaStreamWaitEvent")
+}
+
+pub fn event_create_disable_timing() -> Result<CudaEventRaw> {
+    let mut ev: CudaEventRaw = std::ptr::null_mut();
+    ck(
+        unsafe { cudaEventCreateWithFlags(&mut ev, CUDA_EVENT_DISABLE_TIMING) },
+        "cudaEventCreateWithFlags",
+    )?;
+    Ok(ev)
+}
+
+/// # Safety
+/// `event` must be a valid CUDA event handle.
+pub unsafe fn event_destroy(event: CudaEventRaw) -> Result<()> {
+    if event.is_null() {
+        return Ok(());
+    }
+    ck(cudaEventDestroy(event), "cudaEventDestroy")
+}
+
+/// # Safety
+/// `event` and `stream` must be valid CUDA handles.
+pub unsafe fn event_record(event: CudaEventRaw, stream: CudaStreamRaw) -> Result<()> {
+    ck(cudaEventRecord(event, stream), "cudaEventRecord")
+}
+
+/// # Safety
+/// `event` must be a valid CUDA event handle.
+pub unsafe fn event_synchronize(event: CudaEventRaw) -> Result<()> {
+    ck(cudaEventSynchronize(event), "cudaEventSynchronize")
+}
+
+/// Returns `Ok(true)` if the event has completed, `Ok(false)` on `cudaErrorNotReady`, or `Err`.
+///
+/// # Safety
+/// `event` must be a valid CUDA event handle.
+pub unsafe fn event_query(event: CudaEventRaw) -> Result<bool> {
+    let rc = cudaEventQuery(event);
+    if rc == CUDA_SUCCESS {
+        Ok(true)
+    } else if rc == CUDA_ERROR_NOT_READY {
+        Ok(false)
+    } else {
+        ck(rc, "cudaEventQuery")?;
+        unreachable!()
+    }
+}
+
+/// RAII wrapper for a `cudaStreamNonBlocking` CUDA stream.
+pub struct CudaStream {
+    raw: CudaStreamRaw,
+    device: i32,
+}
+
+unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
+
+impl CudaStream {
+    pub fn new_nonblocking() -> Result<Self> {
+        let device = get_device()?;
+        Ok(Self {
+            raw: stream_create_nonblocking()?,
+            device,
+        })
+    }
+
+    pub fn device(&self) -> i32 {
+        self.device
+    }
+
+    pub fn as_raw(&self) -> CudaStreamRaw {
+        self.raw
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let _guard = OnCard::new(self.device, true)?;
+        unsafe { stream_synchronize(self.raw) }
+    }
+
+    pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
+        let _guard = OnCard::new(self.device, true)?;
+        unsafe { stream_wait_event(self.raw, event.as_raw()) }
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            let _guard = OnCard::new(self.device, true);
+            unsafe {
+                let _ = cudaStreamDestroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII wrapper for a `cudaEventDisableTiming` CUDA event.
+pub struct CudaEvent {
+    raw: CudaEventRaw,
+    device: i32,
+}
+
+unsafe impl Send for CudaEvent {}
+unsafe impl Sync for CudaEvent {}
+
+impl CudaEvent {
+    pub fn new_disable_timing() -> Result<Self> {
+        let device = get_device()?;
+        Ok(Self {
+            raw: event_create_disable_timing()?,
+            device,
+        })
+    }
+
+    pub fn device(&self) -> i32 {
+        self.device
+    }
+
+    pub fn as_raw(&self) -> CudaEventRaw {
+        self.raw
+    }
+
+    pub fn record(&self, stream: &CudaStream) -> Result<()> {
+        unsafe { event_record(self.raw, stream.as_raw()) }
+    }
+
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle.
+    pub unsafe fn record_raw(&self, stream: CudaStreamRaw) -> Result<()> {
+        event_record(self.raw, stream)
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let _guard = OnCard::new(self.device, true)?;
+        unsafe { event_synchronize(self.raw) }
+    }
+
+    pub fn query(&self) -> Result<bool> {
+        let _guard = OnCard::new(self.device, true)?;
+        unsafe { event_query(self.raw) }
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            let _guard = OnCard::new(self.device, true);
+            unsafe {
+                let _ = cudaEventDestroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII wrapper for a `cudaMalloc` device allocation.
+pub struct DeviceBuffer {
+    ptr: u64,
+    len: usize,
+    device: i32,
+}
+
+unsafe impl Send for DeviceBuffer {}
+unsafe impl Sync for DeviceBuffer {}
+
+impl DeviceBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let device = get_device()?;
+        let ptr = malloc(bytes)?;
+        Ok(Self {
+            ptr,
+            len: bytes,
+            device,
+        })
+    }
+
+    pub fn device(&self) -> i32 {
+        self.device
+    }
+
+    pub fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            let _guard = OnCard::new(self.device, true);
+            unsafe {
+                let _ = cudaFree(self.ptr as *mut c_void);
+            }
+            self.ptr = 0;
+        }
+    }
+}
+
+/// RAII wrapper for a `cudaMallocHost` page-locked host allocation.
+pub struct PinnedBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PinnedBuffer {}
+unsafe impl Sync for PinnedBuffer {}
+
+impl PinnedBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let ptr = malloc_host(bytes)?;
+        Ok(Self { ptr, len: bytes })
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for PinnedBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = cudaFreeHost(self.ptr.cast());
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII guard that temporarily sets the CUDA device when `split` is true and restores the
+/// caller's previous device on drop.
+pub struct OnCard {
+    split: bool,
+    was: i32,
+}
+
+impl OnCard {
+    pub fn new(device: i32, split: bool) -> Result<Self> {
+        if !split {
+            return Ok(Self {
+                split: false,
+                was: 0,
+            });
+        }
+        let was = get_device()?;
+        set_device(device)?;
+        Ok(Self { split: true, was })
+    }
+}
+
+impl Drop for OnCard {
+    fn drop(&mut self) {
+        if self.split {
+            unsafe {
+                let _ = cudaSetDevice(self.was);
+            }
+        }
+    }
+}

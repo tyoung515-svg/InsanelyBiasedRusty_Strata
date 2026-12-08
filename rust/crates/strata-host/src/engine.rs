@@ -15,6 +15,15 @@ pub enum HostError {
 
 pub type Result<T> = std::result::Result<T, HostError>;
 
+/// Image patch descriptor passed to `PolyEngine::images()`.
+#[derive(Debug, Clone, Copy)]
+pub struct HostImage<'a> {
+    pub at: i64,
+    pub n: i32,
+    pub nx: i32,
+    pub rows: &'a [f32],
+}
+
 /// Host-side abstraction over `strata::poly::Engine`.
 pub trait PolyEngine {
     fn reset(&mut self) -> Result<()>;
@@ -48,6 +57,88 @@ pub trait PolyEngine {
 
     fn trim_kv(&mut self, end: i64) -> Result<usize>;
     fn mind_vram(&mut self) -> Result<bool>;
+
+    fn max_read(&self) -> usize {
+        self.max_rows()
+    }
+
+    fn read(
+        &mut self,
+        tokens: &[i32],
+        marks: &mut [(i32, &mut [u8])],
+        mut progress: Option<&mut dyn FnMut(i32, i32) -> bool>,
+    ) -> Result<bool> {
+        if tokens.is_empty() || tokens.len() > self.max_read() {
+            return Err(HostError::InvalidArgument(format!(
+                "read takes 1 to {} tokens (got {})",
+                self.max_read(),
+                tokens.len()
+            )));
+        }
+        let n = tokens.len() as i32;
+        let mut prev = 0i32;
+        for (at, _) in marks.iter() {
+            if *at <= prev || *at >= n {
+                return Err(HostError::InvalidArgument(
+                    "read: marks must strictly rise in (0, n)".into(),
+                ));
+            }
+            prev = *at;
+        }
+        let max_rows = self.max_rows().max(1);
+        let mut calls: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        let mut at = 0usize;
+        let mut k = 0usize;
+        while at < tokens.len() {
+            let limit = if k < marks.len() {
+                marks[k].0 as usize
+            } else {
+                tokens.len()
+            };
+            let m = max_rows.min(limit - at);
+            let ends = k < marks.len() && at + m == marks[k].0 as usize;
+            calls.push((at, m, if ends { Some(k) } else { None }));
+            at += m;
+            if ends {
+                k += 1;
+            }
+        }
+        let total = calls.len() as i32;
+        for (idx, (start, len, mark_idx)) in calls.into_iter().enumerate() {
+            self.eval(&tokens[start..start + len], false)?;
+            if let Some(mi) = mark_idx {
+                if !marks[mi].1.is_empty() {
+                    self.save_state(marks[mi].1)?;
+                }
+            }
+            if let Some(ref mut cb) = progress {
+                if !cb((idx + 1) as i32, total) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_picks(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn picked(&self, _i: usize) -> Option<i32> {
+        None
+    }
+
+    fn sees(&self) -> bool {
+        false
+    }
+
+    fn whole(&self, _at: i64, m: i64) -> i64 {
+        m
+    }
+
+    fn images(&mut self, _images: &[HostImage<'_>]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Deterministic in-memory mock engine for unit testing `Conversations`, `Session`, and constraints.
@@ -56,6 +147,7 @@ pub struct MockEngine {
     n_embd: usize,
     max_context: usize,
     max_rows: usize,
+    max_read: usize,
     max_window: usize,
     state_bytes: usize,
     row_bytes: usize,
@@ -63,6 +155,7 @@ pub struct MockEngine {
     draft_window: usize,
     draft_parallel: bool,
     draft_prob: f32,
+    sees_enabled: bool,
 
     seq: Vec<i32>,
     kv_rows: Vec<Vec<u8>>,
@@ -71,6 +164,9 @@ pub struct MockEngine {
     window_logits: Vec<Vec<f32>>,
     window_tokens: Vec<i32>,
     recorded: bool,
+    eval_picks_armed: bool,
+    picks: Vec<i32>,
+    images_stored: Vec<(i64, i32, i32)>,
 
     /// Optional scripted next-token callback: given `(seq_so_far)` returns desired next token id.
     next_token_fn: Option<Box<dyn Fn(&[i32]) -> i32 + Send + Sync>>,
@@ -80,6 +176,9 @@ pub struct MockEngine {
     // Call counters for test assertions
     pub reset_calls: usize,
     pub eval_calls: usize,
+    pub read_calls: usize,
+    pub eval_picks_calls: usize,
+    pub images_calls: usize,
     pub window_calls: usize,
     pub keep_calls: usize,
     pub draft_calls: usize,
@@ -100,6 +199,7 @@ impl MockEngine {
             n_embd: 64,
             max_context,
             max_rows: 16,
+            max_read: 64,
             max_window: 8,
             state_bytes,
             row_bytes,
@@ -107,6 +207,7 @@ impl MockEngine {
             draft_window: 4,
             draft_parallel: false,
             draft_prob: 0.9,
+            sees_enabled: false,
             seq: Vec::new(),
             kv_rows: Vec::new(),
             recurrent_state: vec![0u8; state_bytes],
@@ -114,10 +215,16 @@ impl MockEngine {
             window_logits: Vec::new(),
             window_tokens: Vec::new(),
             recorded: false,
+            eval_picks_armed: false,
+            picks: Vec::new(),
+            images_stored: Vec::new(),
             next_token_fn: None,
             draft_fn: None,
             reset_calls: 0,
             eval_calls: 0,
+            read_calls: 0,
+            eval_picks_calls: 0,
+            images_calls: 0,
             window_calls: 0,
             keep_calls: 0,
             draft_calls: 0,
@@ -132,6 +239,17 @@ impl MockEngine {
 
     pub fn with_max_rows(mut self, max_rows: usize) -> Self {
         self.max_rows = max_rows.max(1);
+        self.max_read = self.max_read.max(self.max_rows);
+        self
+    }
+
+    pub fn with_max_read(mut self, max_read: usize) -> Self {
+        self.max_read = max_read.max(1);
+        self
+    }
+
+    pub fn with_sees(mut self, sees: bool) -> Self {
+        self.sees_enabled = sees;
         self
     }
 
@@ -227,6 +345,9 @@ impl PolyEngine for MockEngine {
         self.logits.fill(0.0);
         self.window_logits.clear();
         self.window_tokens.clear();
+        self.eval_picks_armed = false;
+        self.picks.clear();
+        self.images_stored.clear();
         Ok(())
     }
 
@@ -252,6 +373,8 @@ impl PolyEngine for MockEngine {
 
     fn eval(&mut self, tokens: &[i32], want_logits: bool) -> Result<()> {
         self.eval_calls += 1;
+        let use_picks = std::mem::take(&mut self.eval_picks_armed) && want_logits && tokens.len() == 1;
+        self.picks.clear();
         if self.seq.len() + tokens.len() > self.max_context {
             return Err(HostError::ContextExceeded {
                 pos: (self.seq.len() + tokens.len()) as i64,
@@ -271,6 +394,10 @@ impl PolyEngine for MockEngine {
         self.update_recurrent_state();
         if want_logits {
             self.logits = self.compute_logits_for(&self.seq);
+            if use_picks {
+                let tok = crate::sampler::most_likely(&self.logits) as i32;
+                self.picks.push(tok);
+            }
         }
         Ok(())
     }
@@ -285,6 +412,8 @@ impl PolyEngine for MockEngine {
 
     fn window(&mut self, tokens: &[i32]) -> Result<()> {
         self.window_calls += 1;
+        let use_picks = std::mem::take(&mut self.eval_picks_armed);
+        self.picks.clear();
         if tokens.is_empty() || tokens.len() > self.max_window {
             return Err(HostError::InvalidArgument(format!(
                 "window size {} out of bounds (max {})",
@@ -305,7 +434,11 @@ impl PolyEngine for MockEngine {
         let mut prefix = self.seq.clone();
         for &tok in tokens {
             prefix.push(tok);
-            self.window_logits.push(self.compute_logits_for(&prefix));
+            let row_logits = self.compute_logits_for(&prefix);
+            if use_picks {
+                self.picks.push(crate::sampler::most_likely(&row_logits) as i32);
+            }
+            self.window_logits.push(row_logits);
         }
         Ok(())
     }
@@ -444,5 +577,126 @@ impl PolyEngine for MockEngine {
     fn mind_vram(&mut self) -> Result<bool> {
         self.mind_vram_calls += 1;
         Ok(false)
+    }
+
+    fn max_read(&self) -> usize {
+        self.max_read
+    }
+
+    fn read(
+        &mut self,
+        tokens: &[i32],
+        marks: &mut [(i32, &mut [u8])],
+        mut progress: Option<&mut dyn FnMut(i32, i32) -> bool>,
+    ) -> Result<bool> {
+        self.read_calls += 1;
+        if tokens.is_empty() || tokens.len() > self.max_read {
+            return Err(HostError::InvalidArgument(format!(
+                "read takes 1 to {} tokens (got {})",
+                self.max_read,
+                tokens.len()
+            )));
+        }
+        let pos0 = self.seq.len() as i64;
+        let pos_end = pos0 + tokens.len() as i64;
+        for &(at, n, _) in &self.images_stored {
+            if at < pos_end && at + n as i64 > pos0 {
+                return Err(HostError::InvalidArgument(
+                    "read takes no rows of a picture".into(),
+                ));
+            }
+        }
+        let n = tokens.len() as i32;
+        let mut prev = 0i32;
+        for (at, _) in marks.iter() {
+            if *at <= prev || *at >= n {
+                return Err(HostError::InvalidArgument(
+                    "read: marks must strictly rise in (0, n)".into(),
+                ));
+            }
+            prev = *at;
+        }
+        let max_rows = self.max_rows.max(1);
+        let mut calls: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        let mut at = 0usize;
+        let mut k = 0usize;
+        while at < tokens.len() {
+            let limit = if k < marks.len() {
+                marks[k].0 as usize
+            } else {
+                tokens.len()
+            };
+            let m = max_rows.min(limit - at);
+            let ends = k < marks.len() && at + m == marks[k].0 as usize;
+            calls.push((at, m, if ends { Some(k) } else { None }));
+            at += m;
+            if ends {
+                k += 1;
+            }
+        }
+        let total = calls.len() as i32;
+        for (idx, (start, len, mark_idx)) in calls.into_iter().enumerate() {
+            self.eval(&tokens[start..start + len], false)?;
+            if let Some(mi) = mark_idx {
+                if !marks[mi].1.is_empty() {
+                    self.save_state(marks[mi].1)?;
+                }
+            }
+            if let Some(ref mut cb) = progress {
+                if !cb((idx + 1) as i32, total) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_picks(&mut self) -> Result<()> {
+        self.eval_picks_calls += 1;
+        self.eval_picks_armed = true;
+        Ok(())
+    }
+
+    fn picked(&self, i: usize) -> Option<i32> {
+        self.picks.get(i).copied()
+    }
+
+    fn sees(&self) -> bool {
+        self.sees_enabled
+    }
+
+    fn whole(&self, at: i64, m: i64) -> i64 {
+        if !self.sees_enabled {
+            return m;
+        }
+        for &(img_at, img_n, _) in &self.images_stored {
+            if at == img_at {
+                return img_n as i64;
+            }
+            if img_at > at && img_at < at + m {
+                return img_at - at;
+            }
+        }
+        m
+    }
+
+    fn images(&mut self, images: &[HostImage<'_>]) -> Result<()> {
+        self.images_calls += 1;
+        let mut prev_end = 0i64;
+        for (idx, im) in images.iter().enumerate() {
+            if im.n < 1
+                || im.nx < 1
+                || im.n % im.nx != 0
+                || im.rows.len() < (im.n as usize) * self.n_embd
+                || im.at < if idx == 0 { 0 } else { prev_end }
+            {
+                return Err(HostError::InvalidArgument(
+                    "images: grid invalid or out of order".into(),
+                ));
+            }
+            prev_end = im.at + im.n as i64;
+        }
+        self.images_stored = images.iter().map(|im| (im.at, im.n, im.nx)).collect();
+        Ok(())
     }
 }

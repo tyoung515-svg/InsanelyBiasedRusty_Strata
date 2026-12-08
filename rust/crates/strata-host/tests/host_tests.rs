@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use strata_host::engine::HostImage;
 use strata_host::{
-    AllowedSetConstraint, CacheOptions, Conversations, DraftPolicy, FinishReason, Guesses,
+    AllowedSetConstraint, CacheOptions, Conversations, DraftPolicy, FinishReason, Gate, Guesses,
     JsonObjectConstraint, MockEngine, Mt19937_64, PolyEngine, Sampler, Sampling, Session,
     SessionConfig, SuffixDrafter, TokenConstraint,
 };
@@ -483,4 +484,196 @@ fn session_generate_with_json_constraint() {
     assert_eq!(out[1], 2); // "\"a\""
     assert_eq!(out[2], 3); // ":"
     assert!(res.produced > 0);
+}
+
+#[test]
+fn gate_and_guesses_golden_trace() {
+    // 1) Gate warmup: first 24 asked rounds return true; first 2 unasked rounds return false
+    let mut gate = Gate::default();
+    for _ in 0..24 {
+        assert!(gate.ask());
+        gate.saw(true, 3, 10.0);
+    }
+    // Note: first 8 asked samples are skipped in tokens[1]/ms[1] accumulation,
+    // remaining 16 accumulate with keep = 0.97.
+    assert_eq!(gate.seen[1], 24);
+    assert!(!gate.ask());
+    gate.saw(false, 1, 8.0);
+    assert!(!gate.ask());
+    gate.saw(false, 1, 8.0);
+    assert_eq!(gate.seen[0], 2);
+
+    // Next round (rounds=27): with=tokens[1]/ms[1] (~0.30 tok/ms) vs without=tokens[0]/ms[0] (~0.125 tok/ms).
+    // with > 1.05 * without -> pays=true, period=96; rounds=27 % 96 != 0 -> true
+    assert!(gate.ask());
+    assert!(gate.pays);
+
+    // Force hysteresis test: construct two Gate states just inside [0.90, 1.0) of without
+    let mut g_stay = Gate {
+        tokens: [10.0, 9.5],
+        ms: [10.0, 10.0],
+        seen: [10, 30],
+        rounds: 0,
+        pays: true,
+    };
+    // with = 95, without = 100 -> 95 >= 0.90 * 100 -> stays pays=true, period=32
+    assert!(g_stay.ask());
+    assert!(g_stay.pays);
+
+    let mut g_drop = Gate {
+        tokens: [10.0, 8.9],
+        ms: [10.0, 10.0],
+        seen: [10, 30],
+        rounds: 3,
+        pays: true,
+    };
+    // with = 89 < 90 -> flips pays=false; rounds=4 % 4 == 0 -> probes !pays (true)
+    assert!(g_drop.ask());
+    assert!(!g_drop.pays);
+    // rounds=5 % 4 != 0 -> false
+    assert!(!g_drop.ask());
+    assert!(!g_drop.pays);
+
+    // 2) Guesses: round_ask_ms subtraction, ask_cap clamping, and recorded rollback
+    let policy = DraftPolicy::with_default_margin(8);
+    let mut g = Guesses::default();
+    assert!(g.begin(true, &policy));
+    assert!(g.wants(0, false));
+    assert!(g.takes(0, 0.95, 2.0, false));
+    // Total round took 12.0ms including 2.0ms ask -> verify_ms[3] = 10.0
+    let seen1 = g.end(3, 3, 12.0, false);
+    assert!((g.verify_ms(3) - 10.0).abs() < 1e-9);
+    assert!((g.ask_ms() - 2.0).abs() < 1e-9);
+    assert_eq!(g.asked_at(), 1);
+    assert!((seen1 - 12.0).abs() < 1e-9);
+
+    // Recorded round must restore ask_ms and asked_at to pre-begin values
+    assert!(g.begin(true, &policy));
+    assert!(g.takes(0, 0.95, 50.0, false));
+    assert_eq!(g.end(3, 3, 500.0, true), 0.0);
+    assert!((g.ask_ms() - 2.0).abs() < 1e-9);
+    assert_eq!(g.asked_at(), 1);
+
+    // Parallel drafter with ms == 0.0 keeps asked_at fresh when previously set
+    assert!(g.begin(true, &policy));
+    assert!(g.takes(0, 0.95, 2.0, true));
+    assert!(g.takes(1, 0.90, 0.0, true));
+    assert_eq!(g.asked_at(), 3);
+    // Spike in round_ask_ms is capped at 2 * ask_ms * asked
+    let mut g2 = Guesses::default();
+    assert!(g2.begin(true, &policy));
+    assert!(g2.takes(0, 0.95, 1.0, false));
+    let _ = g2.end(3, 3, 11.0, false); // ask_ms = 1.0, verify_ms[3] = 10.0
+    assert!(g2.begin(true, &policy));
+    assert!(g2.takes(0, 0.95, 10.0, false)); // EMA ask_ms = 1.0 + 0.1*(min(10,2)-1) = 1.1
+    // vms = (20.0 - 10.0) = 10.0; ask_cap = min(10.0, 2 * 1.1 * 1) = 2.2 -> seen_ms = 12.2
+    let seen_capped = g2.end(3, 3, 20.0, false);
+    assert!((seen_capped - 12.2).abs() < 1e-9, "got {seen_capped}");
+}
+
+#[test]
+fn mock_engine_extended_poly_methods() {
+    let mut eng = MockEngine::new(64, 512)
+        .with_max_rows(4)
+        .with_max_read(16)
+        .with_state_and_row_bytes(16, 8)
+        .with_sees(true);
+    assert_eq!(eng.max_read(), 16);
+    assert!(eng.sees());
+
+    // read() with rising marks and progress callback
+    let tokens: Vec<i32> = (1..=10).collect();
+    let mut s1 = vec![0u8; 16];
+    let mut s2 = vec![0u8; 16];
+    let mut calls = Vec::new();
+    let mut cb = |done: i32, of: i32| {
+        calls.push((done, of));
+        true
+    };
+    let ok = eng
+        .read(&tokens, &mut [(3, &mut s1[..]), (7, &mut s2[..])], Some(&mut cb))
+        .unwrap();
+    assert!(ok);
+    assert_eq!(eng.pos(), 10);
+    assert_ne!(s1, vec![0u8; 16]);
+    assert_ne!(s2, vec![0u8; 16]);
+    assert_ne!(s1, s2);
+    assert_eq!(calls.last().copied(), Some((3, 3)));
+
+    // read() cancellation via progress returning false
+    eng.reset().unwrap();
+    let mut cancel_cb = |done: i32, _of: i32| done < 2;
+    let ok2 = eng.read(&tokens, &mut [], Some(&mut cancel_cb)).unwrap();
+    assert!(!ok2);
+    assert_eq!(eng.pos(), 8);
+
+    // eval_picks() + picked() for eval and window
+    eng.reset().unwrap();
+    eng.eval_picks().unwrap();
+    eng.eval(&[5], true).unwrap();
+    assert_eq!(eng.picked(0), Some(6));
+    assert_eq!(eng.picked(1), None);
+
+    eng.eval_picks().unwrap();
+    eng.window(&[6, 7, 8]).unwrap();
+    assert_eq!(eng.picked(0), Some(7));
+    assert_eq!(eng.picked(1), Some(8));
+    assert_eq!(eng.picked(2), Some(9));
+
+    // images() + whole()
+    eng.reset().unwrap();
+    let row_data = vec![0.5f32; 4 * eng.n_embd()];
+    let imgs = [HostImage {
+        at: 3,
+        n: 4,
+        nx: 2,
+        rows: &row_data,
+    }];
+    eng.images(&imgs).unwrap();
+    assert_eq!(eng.whole(0, 8), 3);
+    assert_eq!(eng.whole(3, 2), 4);
+    assert_eq!(eng.whole(7, 5), 5);
+}
+
+#[test]
+fn conversations_split_inside_with_engine_read() {
+    let eng = MockEngine::new(64, 512)
+        .with_max_rows(4)
+        .with_max_read(32)
+        .with_state_and_row_bytes(16, 8);
+    let opts = CacheOptions {
+        checkpoints: 4,
+        every: 5,
+        park_mib: 1,
+        park_slots: 2,
+        park_min: 4,
+        admit: None,
+    };
+    let mut conv = Conversations::new(eng, opts);
+    let toks: Vec<i32> = (1..=12).collect();
+
+    let (engine, raw_marks) = conv.split_inside(0, toks.len() as i64);
+    let mut marks: Vec<(i32, &mut [u8])> = raw_marks
+        .into_iter()
+        .map(|(off, opt)| (off as i32, opt.unwrap_or(&mut [])))
+        .collect();
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].0, 5);
+    assert_eq!(marks[1].0, 10);
+
+    assert!(engine.read(&toks, &mut marks, None).unwrap());
+    let expected_at_10 = marks[1].1.to_vec();
+    conv.read(&toks);
+
+    assert_eq!(conv.active_checkpoints(), 2);
+    assert_eq!(conv.seq(), &toks[..]);
+
+    // Advance past checkpoint 10, then rewind and verify checkpoint 10 state was committed
+    conv.engine_mut().eval(&[99, 100], false).unwrap();
+    let rewound = conv.rewind().unwrap();
+    assert_eq!(rewound, 10);
+    assert_eq!(conv.seq().len(), 10);
+    let mut after_rewind = vec![0u8; 16];
+    conv.engine_mut().save_state(&mut after_rewind).unwrap();
+    assert_eq!(after_rewind, expected_at_10);
 }

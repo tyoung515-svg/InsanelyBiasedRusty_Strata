@@ -53,6 +53,10 @@ impl ShardedGguf {
         &self.shards[0]
     }
 
+    pub fn paths(&self) -> Vec<&Path> {
+        self.shards.iter().map(|s| s.path()).collect()
+    }
+
     pub fn metadata(&self) -> &BTreeMap<String, MetaValue> {
         &self.shards[0].metadata
     }
@@ -71,6 +75,11 @@ impl ShardedGguf {
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         let &(si, ti) = self.tensor_shard.get(name)?;
         Some(&self.shards[si].tensors[ti])
+    }
+
+    pub fn tensor_shard(&self, name: &str) -> Option<(usize, &GgufFile, &TensorInfo)> {
+        let &(si, ti) = self.tensor_shard.get(name)?;
+        Some((si, &self.shards[si], &self.shards[si].tensors[ti]))
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {

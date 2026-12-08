@@ -1,6 +1,9 @@
 //! Raw `extern "C"` FFI declarations matching `src/poly/poly_c_api.h`.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
+use std::mem::{offset_of, size_of};
+
+pub const STRATA_POLY_ABI_VERSION: i32 = 1;
 
 /// Opaque engine handle (`strata_poly_engine_t`).
 #[repr(C)]
@@ -40,8 +43,39 @@ pub struct StrataPolyOptions {
     pub tail_skip: i32,
     pub batch: i32,
     pub loop_count: i32,
-    pub _reserved: i32,
+    pub abi_version: i32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<StrataPolyOptions>() == 128);
+    assert!(offset_of!(StrataPolyOptions, model) == 0);
+    assert!(offset_of!(StrataPolyOptions, layer_split) == 24);
+    assert!(offset_of!(StrataPolyOptions, max_context) == 32);
+    assert!(offset_of!(StrataPolyOptions, cpu_share) == 64);
+    assert!(offset_of!(StrataPolyOptions, kv_format) == 96);
+    assert!(offset_of!(StrataPolyOptions, abi_version) == 124);
+};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataPolyMark {
+    pub at: i32,
+    pub state: *mut u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataPolyImage {
+    pub at: i64,
+    pub n: i32,
+    pub nx: i32,
+    pub rows: *const f32,
+}
+
+/// Progress callback for `strata_poly_read`: return non-zero to continue, 0 to cancel.
+/// Must NOT unwind across FFI.
+pub type StrataPolyProgressFn = Option<unsafe extern "C" fn(done: i32, of: i32, user_data: *mut c_void) -> i32>;
 
 impl Default for StrataPolyOptions {
     fn default() -> Self {
@@ -56,7 +90,7 @@ impl Default for StrataPolyOptions {
             gpu_experts: 1,
             dump: 0,
             prompt_batch: 1024,
-            stage_mib: 2048,
+            stage_mib: 0,
             stage_ahead: 1024,
             cpu_share: -1.0,
             stage_rows: 32,
@@ -73,7 +107,7 @@ impl Default for StrataPolyOptions {
             tail_skip: 0,
             batch: 0,
             loop_count: 0,
-            _reserved: 0,
+            abi_version: STRATA_POLY_ABI_VERSION,
         }
     }
 }
@@ -84,6 +118,12 @@ extern "C" {
     pub fn strata_poly_last_error() -> *const c_char;
 
     pub fn strata_poly_open(opts: *const StrataPolyOptions) -> *mut StrataPolyEngine;
+    pub fn strata_poly_open_ex(
+        opts: *const StrataPolyOptions,
+        keys: *const *const c_char,
+        vals: *const *const c_char,
+        n_kv: i32,
+    ) -> *mut StrataPolyEngine;
     pub fn strata_poly_close(engine: *mut StrataPolyEngine);
 
     pub fn strata_poly_reset(engine: *mut StrataPolyEngine) -> i32;
@@ -99,6 +139,8 @@ extern "C" {
         n: i32,
         want_logits: i32,
     ) -> i32;
+    pub fn strata_poly_eval_picks(engine: *mut StrataPolyEngine) -> i32;
+    pub fn strata_poly_picked(engine: *const StrataPolyEngine, i: i32) -> i32;
     pub fn strata_poly_logits(engine: *const StrataPolyEngine) -> *const f32;
 
     pub fn strata_poly_max_window(engine: *const StrataPolyEngine) -> i32;
@@ -109,6 +151,38 @@ extern "C" {
     ) -> i32;
     pub fn strata_poly_logits_of(engine: *const StrataPolyEngine, i: i32) -> *const f32;
     pub fn strata_poly_keep(engine: *mut StrataPolyEngine, n: i32) -> i32;
+
+    pub fn strata_poly_max_read(engine: *const StrataPolyEngine) -> i32;
+    pub fn strata_poly_read(
+        engine: *mut StrataPolyEngine,
+        tokens: *const i32,
+        n: i32,
+        marks: *const StrataPolyMark,
+        n_marks: i32,
+        cb: StrataPolyProgressFn,
+        user_data: *mut c_void,
+    ) -> i32;
+
+    pub fn strata_poly_sees(engine: *const StrataPolyEngine) -> i32;
+    pub fn strata_poly_whole(engine: *const StrataPolyEngine, at: i64, m: i64) -> i64;
+    pub fn strata_poly_images(
+        engine: *mut StrataPolyEngine,
+        images: *const StrataPolyImage,
+        n: i32,
+    ) -> i32;
+
+    pub fn strata_poly_bind(engine: *mut StrataPolyEngine, seq: i32) -> i32;
+    pub fn strata_poly_sequences(engine: *const StrataPolyEngine) -> i32;
+    pub fn strata_poly_step(
+        engine: *mut StrataPolyEngine,
+        seqs: *const i32,
+        tokens: *const i32,
+        n: i32,
+    ) -> i32;
+    pub fn strata_poly_copy_seq(engine: *mut StrataPolyEngine, from: i32, to: i32) -> i32;
+
+    pub fn strata_poly_unfreeze_experts(engine: *mut StrataPolyEngine) -> i32;
+    pub fn strata_poly_refreeze_experts(engine: *mut StrataPolyEngine) -> i32;
 
     pub fn strata_poly_drafts(engine: *const StrataPolyEngine) -> i32;
     pub fn strata_poly_draft_window(engine: *const StrataPolyEngine) -> i32;

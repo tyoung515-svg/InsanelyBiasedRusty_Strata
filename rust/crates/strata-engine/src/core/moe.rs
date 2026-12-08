@@ -1,0 +1,2080 @@
+//! MoE routing, CPU+GPU hybrid execution, MMQ batched experts, and linear projections (M2.1b).
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use anyhow::{bail, Result};
+use rayon::prelude::*;
+use strata_cuda::runtime::{
+    event_query, event_record, event_synchronize, memcpy_h2d_async_raw, memcpy_h2d_sync_raw,
+    memset_async_raw, set_device, stream_synchronize, stream_wait_event, CudaStreamRaw,
+};
+use strata_cuda::stage_copy_streaming;
+
+use crate::arch::ArchModel;
+use crate::kernels::{
+    check_bool, check_rc, strata_axpy, strata_bf16_to_f32, strata_copy2, strata_cpu_experts_run,
+    strata_geglu_rows, strata_gemm_f32, strata_gemv_bf16, strata_gemv_f32, strata_gemv_pair,
+    strata_moe_sum, strata_native_mmvq, strata_native_mmvq_ids, strata_native_mmvq_ids_supported,
+    strata_native_mmvq_pair, strata_native_q8_1_bytes, strata_native_quantize_q8_1,
+    strata_swiglu_clamp_q8_rows, strata_swiglu_clamp_rows, MmqCtx, StrataCpuExpert,
+    StrataGpuCachedBatch, StrataMmvqIds, StrataNoexceptFn,
+};
+
+use super::{
+    Dev, EngineCore, RunSpan, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS, K_SUM_ROWS,
+    K_TAIL_BYTES,
+};
+
+#[inline]
+const fn pad_256(n: usize) -> usize {
+    (n + 255) & !255
+}
+
+const K_TYPE_F32: u32 = 0;
+const K_TYPE_BF16: u32 = 30;
+const K_TILE: [i32; 2] = [32, 128];
+const K_CLASSES: usize = 3;
+const K_MAX_STAGED_CLASSES: usize = 5;
+
+fn staged_tile_bounds() -> &'static [i32] {
+    static BOUNDS: OnceLock<Vec<i32>> = OnceLock::new();
+    BOUNDS.get_or_init(|| {
+        let Ok(v) = std::env::var("STRATA_POLY_STAGED_TILES") else {
+            return vec![16, 32, 64];
+        };
+        if v.is_empty() {
+            return vec![16, 32, 64];
+        }
+        if v == "0" {
+            return Vec::new();
+        }
+        let mut t: Vec<i32> = Vec::new();
+        for part in v.split(',') {
+            let Ok(x) = part.trim().parse::<i32>() else {
+                break;
+            };
+            if x <= 0
+                || t.last().map_or(false, |&prev| x <= prev)
+                || t.len() >= K_MAX_STAGED_CLASSES - 1
+            {
+                break;
+            }
+            t.push(x);
+        }
+        t
+    })
+}
+
+#[inline]
+fn staged_tile_class(rows: i32, bounds: &[i32]) -> usize {
+    let mut c = 0usize;
+    while c < bounds.len() && rows > bounds[c] {
+        c += 1;
+    }
+    c
+}
+
+#[inline]
+fn tile_class(rows: i32) -> usize {
+    let mut c = 0usize;
+    while c < K_CLASSES - 1 && rows > K_TILE[c] {
+        c += 1;
+    }
+    c
+}
+
+#[inline]
+fn bit_width(x: u32) -> i32 {
+    (32 - x.leading_zeros()) as i32
+}
+
+pub fn lin(
+    core: &mut EngineCore,
+    w: &Dev,
+    x: u64,
+    y: u64,
+    n: usize,
+    xq: u64,
+    rows_per_x: usize,
+    reuse_mqx: bool,
+) -> Result<()> {
+    if w.dtype == K_TYPE_F32 || w.dtype == K_TYPE_BF16 {
+        let per = if rows_per_x != 0 {
+            rows_per_x as i32
+        } else {
+            w.n_out
+        };
+        let count = (w.n_in as usize) * (w.n_out as usize);
+        if n >= K_STAGE_ROWS && (w.dtype == K_TYPE_F32 || (core.wf != 0 && count <= core.bf16_max))
+        {
+            let wf = if w.dtype == K_TYPE_BF16 {
+                check_rc(
+                    unsafe { strata_bf16_to_f32(w.p as *const u16, core.wf as *mut f32, count, core.st) },
+                    "strata_bf16_to_f32",
+                )?;
+                core.wf
+            } else {
+                w.p
+            };
+            return check_rc(
+                unsafe {
+                    strata_gemm_f32(
+                        core.blas,
+                        wf as *const f32,
+                        x as *const f32,
+                        y as *mut f32,
+                        w.n_in,
+                        w.n_out,
+                        per,
+                        n as i32,
+                    )
+                },
+                "strata_gemm_f32",
+            )
+            .map_err(Into::into);
+        }
+        if w.dtype == K_TYPE_F32 {
+            return check_rc(
+                unsafe {
+                    strata_gemv_f32(
+                        w.p as *const f32,
+                        x as *const f32,
+                        y as *mut f32,
+                        w.n_in,
+                        w.n_out,
+                        per,
+                        n as i32,
+                        core.st,
+                    )
+                },
+                "strata_gemv_f32",
+            )
+            .map_err(Into::into);
+        }
+        return check_rc(
+            unsafe {
+                strata_gemv_bf16(
+                    w.p as *const u16,
+                    x as *const f32,
+                    y as *mut f32,
+                    w.n_in,
+                    w.n_out,
+                    per,
+                    n as i32,
+                    core.st,
+                )
+            },
+            "strata_gemv_bf16",
+        )
+        .map_err(Into::into);
+    }
+
+    if core.mmq.is_some()
+        && n >= K_STAGE_ROWS
+        && MmqCtx::fits(w.dtype as i32, w.n_out as i64, w.n_in as i64)?
+    {
+        if !reuse_mqx {
+            unsafe {
+                MmqCtx::quantize(
+                    x as *const f32,
+                    std::ptr::null(),
+                    core.mqx as *mut c_void,
+                    w.dtype as i32,
+                    w.n_in as i64,
+                    w.n_in as i64,
+                    n as i64,
+                    core.st,
+                )?;
+            }
+        }
+        let mmq = core.mmq.as_mut().unwrap();
+        unsafe {
+            mmq.mul(
+                w.p as *const c_void,
+                w.dtype as i32,
+                w.n_out as i64,
+                w.n_in as i64,
+                0,
+                1,
+                core.mqx as *const c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                n as i64,
+                n as i64,
+                y as *mut f32,
+                w.n_out as i64,
+                core.st,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut use_xq = xq;
+    if use_xq == 0 {
+        check_rc(
+            unsafe {
+                strata_native_quantize_q8_1(
+                    x as *const f32,
+                    core.q8 as *mut c_void,
+                    w.n_in * (n as i32),
+                    1,
+                    core.st,
+                )
+            },
+            "strata_native_quantize_q8_1",
+        )?;
+        use_xq = core.q8;
+    }
+
+    let token_bytes = unsafe { strata_native_q8_1_bytes(w.n_in, 1) };
+    for at in (0..n).step_by(8) {
+        let ncols = 8.min(n - at) as i32;
+        check_rc(
+            unsafe {
+                strata_native_mmvq(
+                    w.dtype as i32,
+                    w.p as *const c_void,
+                    (use_xq + (at * token_bytes) as u64) as *const c_void,
+                    (y + (at * (w.n_out as usize) * size_of::<f32>()) as u64) as *mut f32,
+                    w.n_in,
+                    w.n_out,
+                    ncols,
+                    core.st,
+                )
+            },
+            "strata_native_mmvq",
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lin_pair(
+    core: &mut EngineCore,
+    w1: &Dev,
+    w2: &Dev,
+    x: u64,
+    y1: u64,
+    y2: u64,
+    n: usize,
+    xq: u64,
+) -> Result<()> {
+    if w1.dtype == w2.dtype
+        && (w1.dtype == K_TYPE_F32 || w1.dtype == K_TYPE_BF16)
+        && w1.n_in == w2.n_in
+        && n < K_STAGE_ROWS
+    {
+        return check_rc(
+            unsafe {
+                strata_gemv_pair(
+                    if w1.dtype == K_TYPE_BF16 { 1 } else { 0 },
+                    w1.p as *const c_void,
+                    w2.p as *const c_void,
+                    x as *const f32,
+                    y1 as *mut f32,
+                    y2 as *mut f32,
+                    w1.n_in,
+                    w1.n_out,
+                    w2.n_out,
+                    n as i32,
+                    core.st,
+                )
+            },
+            "strata_gemv_pair",
+        )
+        .map_err(Into::into);
+    }
+    let pair = xq != 0
+        && (2..=8).contains(&n)
+        && w1.dtype == w2.dtype
+        && w1.n_in == w2.n_in
+        && !(core.mmq.is_some() && n >= K_STAGE_ROWS);
+    if pair {
+        let did = check_bool(
+            unsafe {
+                strata_native_mmvq_pair(
+                    w1.dtype as i32,
+                    w1.p as *const c_void,
+                    w2.p as *const c_void,
+                    xq as *const c_void,
+                    y1 as *mut f32,
+                    y2 as *mut f32,
+                    w1.n_in,
+                    w1.n_out,
+                    n as i32,
+                    core.st,
+                    w2.n_out,
+                )
+            },
+            "strata_native_mmvq_pair",
+        )?;
+        if did {
+            return Ok(());
+        }
+    }
+    let reuse = w1.dtype == w2.dtype
+        && w1.n_in == w2.n_in
+        && lin_fits_mmq(core, w1, n)
+        && lin_fits_mmq(core, w2, n);
+    lin(core, w1, x, y1, n, xq, 0, false)?;
+    lin(core, w2, x, y2, n, xq, 0, reuse)?;
+    Ok(())
+}
+
+pub fn lin_fits_mmq(core: &EngineCore, w: &Dev, n: usize) -> bool {
+    core.mmq.is_some()
+        && n >= K_STAGE_ROWS
+        && w.dtype != K_TYPE_F32
+        && w.dtype != K_TYPE_BF16
+        && MmqCtx::fits(w.dtype as i32, w.n_out as i64, w.n_in as i64).unwrap_or(false)
+}
+
+pub fn batched(core: &EngineCore, il: usize, n: usize) -> bool {
+    core.mmq.is_some() && core.layers[il].mmq && n >= core.opt.stage_rows as usize
+}
+
+struct FirstFnCtx<'a> {
+    cb: &'a mut dyn FnMut() -> Result<()>,
+    err: Option<anyhow::Error>,
+}
+
+unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = &mut *ctx.cast::<FirstFnCtx<'_>>();
+        match (state.cb)() {
+            Ok(()) => 0,
+            Err(e) => {
+                state.err = Some(e);
+                -1
+            }
+        }
+    }));
+    res.unwrap_or(-1)
+}
+
+pub fn moe(
+    core: &mut EngineCore,
+    model: Option<&dyn ArchModel>,
+    il: usize,
+    n: usize,
+    first: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<bool> {
+    let Some(model) = model else {
+        bail!("moe() called without ArchModel (use moe_with)");
+    };
+    moe_with_model(core, model, il, n, first)
+}
+
+pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
+    core: &mut EngineCore,
+    model: &M,
+    il: usize,
+    n: usize,
+    mut first: Option<&mut dyn FnMut() -> Result<()>>,
+) -> Result<bool> {
+    let e_row = core.n_embd;
+    let t0 = Instant::now();
+    unsafe { event_synchronize(core.ev)? };
+    core.stats.route_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+    let limit = core.clamp_exp[il];
+    let xq_row = unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) };
+    let (gu_type, d_type, gu_bytes, d_bytes, gu_stride, exp_gate, exp_up, exp_down) = {
+        let l = &core.layers[il];
+        (
+            l.gu_type,
+            l.d_type,
+            l.gu_bytes,
+            l.d_bytes,
+            l.gu_stride,
+            l.exp_gate,
+            l.exp_up,
+            l.exp_down,
+        )
+    };
+    let mut any_host = false;
+
+    for at in (0..n).step_by(K_CPU_ROWS) {
+        let m = K_CPU_ROWS.min(n - at);
+        let mut host = [StrataCpuExpert::default(); K_CPU_ROWS * K_MAX_USED];
+        let mut cached_slots = [std::ptr::null::<u8>(); K_CPU_ROWS * K_MAX_USED];
+        let mut cached_weights = [0.0f32; K_CPU_ROWS * K_MAX_USED];
+        let mut cached_rows = [0i32; K_CPU_ROWS * K_MAX_USED];
+        let mut host_e = [0i32; K_CPU_ROWS * K_MAX_USED];
+        let mut host_k = [0i32; K_CPU_ROWS * K_MAX_USED];
+        let mut n_host = 0usize;
+        let mut n_cached = 0usize;
+
+        for t in 0..m {
+            let mut ids = [0i32; K_MAX_USED];
+            let mut w = [0.0f32; K_MAX_USED];
+            let logits_slice = unsafe {
+                std::slice::from_raw_parts(core.h_rl.add((at + t) * core.n_expert), core.n_expert)
+            };
+            let token = if core.tok.is_null() {
+                -1
+            } else {
+                unsafe { *core.tok.add(at + t) }
+            };
+            let mut route_tmp = std::mem::take(&mut core.route_tmp);
+            model.route(
+                core,
+                il,
+                logits_slice,
+                token,
+                &mut ids[..core.n_used],
+                &mut w[..core.n_used],
+                &mut route_tmp,
+            );
+            core.route_tmp = route_tmp;
+            for k in 0..core.n_used {
+                let e = ids[k] as usize;
+                let idx = il * core.n_expert + e;
+                core.use_counts[idx] += 1;
+                if core.n_swap > 0 {
+                    core.recent[idx] += 1.0;
+                }
+                let s = core.layers[il].slot[e];
+                if s != 0 {
+                    cached_slots[n_cached] = s as *const u8;
+                    cached_weights[n_cached] = w[k];
+                    cached_rows[n_cached] = (at + t) as i32;
+                    n_cached += 1;
+                    continue;
+                }
+                host_e[n_host] = e as i32;
+                host_k[n_host] = k as i32;
+                host[n_host] = StrataCpuExpert {
+                    gate: unsafe { exp_gate.add(e * gu_stride) },
+                    up: unsafe { exp_up.add(e * gu_stride) },
+                    down: unsafe { exp_down.add(e * d_bytes) },
+                    weight: w[k],
+                    row: t as i32,
+                };
+                n_host += 1;
+            }
+        }
+
+        if core.opt.tail_skip > 0 {
+            let mut kept = 0usize;
+            for i in 0..n_host {
+                let mut low = true;
+                for j in 0..n_host {
+                    if host_e[j] == host_e[i] && host_k[j] < core.opt.tail_skip {
+                        low = false;
+                        break;
+                    }
+                }
+                if low {
+                    core.stats.tail_experts += 1;
+                } else {
+                    host[kept] = host[i];
+                    kept += 1;
+                }
+            }
+            n_host = kept;
+        }
+
+        core.stats.gpu_experts += n_cached as i64;
+        core.stats.cpu_experts += n_host as i64;
+
+        let want_first = at == 0 && first.is_some();
+        let gpu_batch = StrataGpuCachedBatch {
+            device: core.device,
+            split: i32::from(core.split),
+            gu_type: gu_type as i32,
+            d_type: d_type as i32,
+            n_embd: core.n_embd as i32,
+            n_ff_exp: core.n_ff_exp as i32,
+            per: if core.rows >= K_SLOTS {
+                K_SLOTS as i32
+            } else {
+                1
+            },
+            n_cached: n_cached as i32,
+            limit,
+            gelu: i32::from(core.gelu),
+            _pad: 0,
+            _pad1: 0,
+            gu_bytes,
+            xq_row,
+            slots: cached_slots.as_ptr(),
+            weights: cached_weights.as_ptr(),
+            rows: cached_rows.as_ptr(),
+            xq: core.xq as *const c_void,
+            g: core.g as *mut f32,
+            h: core.h as *mut f32,
+            q8: core.q8 as *mut c_void,
+            d: core.d as *mut f32,
+            fo: core.fo as *mut f32,
+            stream: core.st,
+        };
+
+        let workers_ptr = core
+            .workers
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |w| w.as_raw());
+        let batch_ptr = if n_cached > 0 || want_first {
+            &gpu_batch as *const StrataGpuCachedBatch
+        } else {
+            std::ptr::null()
+        };
+
+        let cpu_t0 = Instant::now();
+        if n_host > 0 {
+            any_host = true;
+        }
+        let mut first_ctx_storage = if want_first {
+            first.take().map(|cb| FirstFnCtx { cb, err: None })
+        } else {
+            None
+        };
+        let (first_fn, first_ctx_ptr): (StrataNoexceptFn, *mut c_void) =
+            if let Some(ref mut ctx) = first_ctx_storage {
+                (Some(first_fn_trampoline), (ctx as *mut FirstFnCtx<'_>).cast())
+            } else {
+                (None, std::ptr::null_mut())
+            };
+
+        let rc = unsafe {
+            strata_cpu_experts_run(
+                workers_ptr,
+                host.as_ptr(),
+                n_host as i32,
+                m as i32,
+                gu_type as i32,
+                d_type as i32,
+                core.n_embd as i32,
+                core.n_ff_exp as i32,
+                core.h_x.add(at * e_row),
+                limit,
+                i32::from(core.gelu),
+                core.h_cpu.add(at * e_row),
+                batch_ptr,
+                first_fn,
+                first_ctx_ptr,
+            )
+        };
+        if let Some(mut ctx) = first_ctx_storage {
+            if let Some(e) = ctx.err.take() {
+                return Err(e);
+            }
+        }
+        check_rc(rc, "strata_cpu_experts_run")?;
+        if n_host > 0 {
+            core.stats.cpu_ms += cpu_t0.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
+
+    Ok(any_host)
+}
+
+pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
+    if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
+        return Ok(false);
+    }
+    let n_all = core.layers.len();
+    let total = n_all * core.n_expert;
+    let mut any_full = false;
+    let mut same = core.h_slots.len() == total;
+    for il in 0..n_all {
+        let l = &mut core.layers[il];
+        if !l.moe || l.slot.is_empty() {
+            l.full_cached = false;
+            continue;
+        }
+        let mut full = true;
+        for e in 0..core.n_expert {
+            let p = l.slot[e];
+            if p == 0 {
+                full = false;
+            }
+            if same && core.h_slots[il * core.n_expert + e] != p {
+                same = false;
+            }
+        }
+        l.full_cached = full;
+        if full {
+            any_full = true;
+        }
+    }
+    if !any_full {
+        return Ok(false);
+    }
+    if !same {
+        core.h_slots.clear();
+        core.h_slots.resize(total, 0);
+        for il in 0..n_all {
+            let l = &core.layers[il];
+            if l.moe && !l.slot.is_empty() {
+                core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
+                    .copy_from_slice(&l.slot);
+            }
+        }
+        unsafe {
+            memcpy_h2d_sync_raw(
+                core.d_slots,
+                core.h_slots.as_ptr().cast(),
+                core.h_slots.len() * size_of::<u64>(),
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+pub fn moe_card_with(
+    core: &mut EngineCore,
+    model: &mut dyn ArchModel,
+    il: usize,
+    n: usize,
+) -> Result<bool> {
+    let (full_cached, card, gu_type, d_type, gu_bytes) = {
+        let l = &core.layers[il];
+        (l.full_cached, l.card, l.gu_type, l.d_type, l.gu_bytes)
+    };
+    if !full_cached || card == 0 {
+        return Ok(false);
+    }
+    let gu_ok = check_bool(
+        unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
+        "strata_native_mmvq_ids_supported",
+    )?;
+    let d_ok = check_bool(
+        unsafe { strata_native_mmvq_ids_supported(d_type as i32) },
+        "strata_native_mmvq_ids_supported",
+    )?;
+    if !gu_ok || !d_ok || !model.route_card(core, il, n, core.d_ids, core.d_wts)? {
+        core.layers[il].card = 0;
+        return Ok(false);
+    }
+    core.layers[il].card = 1;
+    let rr = (n * core.n_used) as i32;
+    let table =
+        (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
+    let gate_up = StrataMmvqIds {
+        table,
+        ids: core.d_ids as *const i32,
+        offset: 0,
+        x: core.xq as *const c_void,
+        x_stride: unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) },
+        x_every: core.n_used as i32,
+        _pad: 0,
+        y: core.g as *mut f32,
+        y_stride: 2 * core.n_ff_exp,
+    };
+    if !check_bool(
+        unsafe {
+            strata_native_mmvq_ids(
+                gu_type as i32,
+                &gate_up,
+                rr,
+                core.n_embd as i32,
+                (2 * core.n_ff_exp) as i32,
+                core.st,
+            )
+        },
+        "strata_native_mmvq_ids(gate_up)",
+    )? {
+        bail!("strata_native_mmvq_ids(gate_up) returned false");
+    }
+    let fused_swiglu_q8 = core.swiglu_q8 && !core.gelu && (core.n_ff_exp % 32 == 0);
+    if core.gelu {
+        check_rc(
+            unsafe {
+                strata_geglu_rows(
+                    core.g as *const f32,
+                    core.h as *mut f32,
+                    core.n_ff_exp as i32,
+                    rr,
+                    core.st,
+                )
+            },
+            "strata_geglu_rows",
+        )?;
+    } else if fused_swiglu_q8 {
+        check_rc(
+            unsafe {
+                strata_swiglu_clamp_q8_rows(
+                    core.g as *const f32,
+                    core.q8 as *mut c_void,
+                    core.n_ff_exp as i32,
+                    rr,
+                    core.clamp_exp[il],
+                    core.st,
+                )
+            },
+            "strata_swiglu_clamp_q8_rows",
+        )?;
+    } else {
+        check_rc(
+            unsafe {
+                strata_swiglu_clamp_rows(
+                    core.g as *const f32,
+                    core.h as *mut f32,
+                    core.n_ff_exp as i32,
+                    rr,
+                    core.clamp_exp[il],
+                    core.st,
+                )
+            },
+            "strata_swiglu_clamp_rows",
+        )?;
+    }
+    if !fused_swiglu_q8 {
+        check_rc(
+            unsafe {
+                strata_native_quantize_q8_1(
+                    core.h as *const f32,
+                    core.q8 as *mut c_void,
+                    (core.n_ff_exp as i32) * rr,
+                    1,
+                    core.st,
+                )
+            },
+            "strata_native_quantize_q8_1",
+        )?;
+    }
+    let down = StrataMmvqIds {
+        table,
+        ids: core.d_ids as *const i32,
+        offset: 2 * gu_bytes,
+        x: core.q8 as *const c_void,
+        x_stride: unsafe { strata_native_q8_1_bytes(core.n_ff_exp as i32, 1) },
+        x_every: 1,
+        _pad: 0,
+        y: core.d as *mut f32,
+        y_stride: core.n_embd,
+    };
+    if !check_bool(
+        unsafe {
+            strata_native_mmvq_ids(
+                d_type as i32,
+                &down,
+                rr,
+                core.n_ff_exp as i32,
+                core.n_embd as i32,
+                core.st,
+            )
+        },
+        "strata_native_mmvq_ids(down)",
+    )? {
+        bail!("strata_native_mmvq_ids(down) returned false");
+    }
+    if !model.moe_sum_later(core, il, n) {
+        check_rc(
+            unsafe {
+                strata_moe_sum(
+                    core.d as *const f32,
+                    core.d_wts as *const f32,
+                    core.fo as *mut f32,
+                    core.n_embd as i32,
+                    core.n_used as i32,
+                    n as i32,
+                    core.st,
+                )
+            },
+            "strata_moe_sum",
+        )?;
+    }
+    Ok(true)
+}
+
+fn plan_ahead(core: &mut EngineCore, il: usize) {
+    let mut ahead = Vec::new();
+    let l = &core.layers[il];
+    for e in 0..core.n_expert {
+        if l.slot[e] == 0 {
+            ahead.push(e as i32);
+        }
+    }
+    if !core.prior_counts.is_empty() {
+        let off = il * core.n_expert;
+        let used = &core.prior_counts[off..off + core.n_expert];
+        ahead.sort_by(|&a, &b| used[b as usize].cmp(&used[a as usize]));
+    }
+    let cap = core.stage_bytes / (2 * l.gu_bytes + l.d_bytes).max(1);
+    ahead.truncate(cap);
+    core.layers[il].ahead = ahead;
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn stage_experts(
+    stage_ptr: u64,
+    chunk_bytes: usize,
+    stage_turn: &mut usize,
+    h_stage: [*mut u8; 2],
+    ev_stage: [*mut c_void; 2],
+    stream_stage: bool,
+    pool: Option<&rayon::ThreadPool>,
+    exp_gate: *const u8,
+    exp_up: *const u8,
+    exp_down: *const u8,
+    gu_stride: usize,
+    gu_bytes: usize,
+    d_bytes: usize,
+    experts: &[i32],
+    stream: CudaStreamRaw,
+) -> Result<()> {
+    let m = experts.len();
+    let gu2 = 2 * gu_bytes;
+    let down_at = pad_256(m * gu2);
+    let per = (chunk_bytes / (gu2 + d_bytes)).max(1);
+    let mut j0 = 0usize;
+    while j0 < m {
+        let c = per.min(m - j0);
+        *stage_turn ^= 1;
+        let h = h_stage[*stage_turn];
+        let left = ev_stage[*stage_turn];
+        strata_cuda::runtime::event_synchronize(left)?;
+
+        #[derive(Clone, Copy)]
+        struct Job {
+            dst: usize,
+            src: usize,
+            bytes: usize,
+        }
+        let mut jobs = Vec::with_capacity(3 * c);
+        for j in 0..c {
+            let e = experts[j0 + j] as usize;
+            jobs.push(Job {
+                dst: (h as usize) + j * gu2,
+                src: (exp_gate as usize) + e * gu_stride,
+                bytes: gu_bytes,
+            });
+            jobs.push(Job {
+                dst: (h as usize) + j * gu2 + gu_bytes,
+                src: (exp_up as usize) + e * gu_stride,
+                bytes: gu_bytes,
+            });
+            jobs.push(Job {
+                dst: (h as usize) + c * gu2 + j * d_bytes,
+                src: (exp_down as usize) + e * d_bytes,
+                bytes: d_bytes,
+            });
+        }
+        let run_jobs = || {
+            jobs.par_iter().for_each(|jb| {
+                if stream_stage {
+                    stage_copy_streaming(jb.dst as *mut u8, jb.src as *const u8, jb.bytes);
+                } else {
+                    std::ptr::copy_nonoverlapping(jb.src as *const u8, jb.dst as *mut u8, jb.bytes);
+                }
+            });
+        };
+        if let Some(p) = pool {
+            p.install(run_jobs);
+        } else {
+            run_jobs();
+        }
+        memcpy_h2d_async_raw(stage_ptr + (j0 * gu2) as u64, h, c * gu2, stream)?;
+        memcpy_h2d_async_raw(
+            stage_ptr + (down_at + j0 * d_bytes) as u64,
+            h.add(c * gu2),
+            c * d_bytes,
+            stream,
+        )?;
+        event_record(left, stream)?;
+        j0 += c;
+    }
+    memset_async_raw(
+        stage_ptr + (down_at + m * d_bytes) as u64,
+        0,
+        K_TAIL_BYTES,
+        stream,
+    )?;
+    Ok(())
+}
+
+pub fn moe_rows(
+    core: &mut EngineCore,
+    model: Option<&mut dyn ArchModel>,
+    il: usize,
+    n: usize,
+) -> Result<()> {
+    let Some(model) = model else {
+        bail!("moe_rows() called without ArchModel (use moe_rows_with)");
+    };
+    let rr = n * core.n_used;
+    let cap = core.rows * core.n_used;
+    let ahead = core.opt.stage_ahead > 0 && (n >= core.opt.stage_ahead as usize || core.shared_ahead);
+    let spare = !ahead && core.opt.cpu_share != 0.0 && !core.all_cached();
+
+    let h_tok = core.h_tab;
+    let h_place = unsafe { h_tok.add(cap) };
+    let h_bounds = unsafe { h_place.add(cap) };
+    let h_rel = unsafe { h_bounds.add(core.n_expert + 1) };
+    let h_w = unsafe { h_rel.add(2 * core.n_expert + 2).cast::<f32>() };
+    let h_cb = unsafe { h_w.add(cap).cast::<i32>() };
+    let sb_row = 2 * core.n_expert + 2;
+    let h_sb_tab = unsafe { h_cb.add(K_CLASSES * (core.n_expert + 1)) };
+
+    model.router_scores(core, il, n)?;
+    let on_card = model.route_card(core, il, n, core.d_ids, core.d_wts)?;
+    if on_card {
+        check_rc(
+            unsafe {
+                strata_copy2(
+                    core.d_ids as *const c_void,
+                    core.h_ids.cast(),
+                    rr as i32,
+                    core.d_wts as *const c_void,
+                    h_w.cast(),
+                    rr as i32,
+                    core.st,
+                )
+            },
+            "strata_copy2(on_card)",
+        )?;
+        if spare {
+            check_rc(
+                unsafe {
+                    strata_copy2(
+                        core.xn as *const c_void,
+                        core.h_x.cast(),
+                        (n * core.n_embd) as i32,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        core.st,
+                    )
+                },
+                "strata_copy2(spare)",
+            )?;
+        }
+    } else if spare {
+        check_rc(
+            unsafe {
+                strata_copy2(
+                    core.rl as *const c_void,
+                    core.h_rl.cast(),
+                    (n * core.n_expert) as i32,
+                    core.xn as *const c_void,
+                    core.h_x.cast(),
+                    (n * core.n_embd) as i32,
+                    core.st,
+                )
+            },
+            "strata_copy2(rl+x)",
+        )?;
+    } else {
+        unsafe {
+            strata_cuda::runtime::memcpy_d2h_async_raw(
+                core.h_rl.cast(),
+                core.rl,
+                n * core.n_expert * size_of::<f32>(),
+                core.st,
+            )?;
+        }
+    }
+    unsafe { event_record(core.ev, core.st)? };
+
+    model.moe_shared(core, il, n)?;
+
+    if ahead {
+        plan_ahead(core, il);
+    }
+    let n_ahead = if ahead { core.layers[il].ahead.len() } else { 0 };
+    let mine = ahead
+        && core.staged_il == il as isize
+        && (core.staged == core.layers[il].ahead
+            || if core.freeze_experts {
+                true
+            } else {
+                2.0 * core.route_ms < core.ahead_ms
+            });
+    let early = n_ahead > 0 && !mine;
+    let stream_stage = core.stream_stage_on();
+
+    if early {
+        let t = Instant::now();
+        unsafe {
+            stream_wait_event(core.up, core.ev_free)?;
+            let l = &core.layers[il];
+            stage_experts(
+                core.stage,
+                core.chunk_bytes,
+                &mut core.stage_turn,
+                core.h_stage,
+                core.ev_stage,
+                stream_stage,
+                core.route_pool.as_ref(),
+                l.exp_gate,
+                l.exp_up,
+                l.exp_down,
+                l.gu_stride,
+                l.gu_bytes,
+                l.d_bytes,
+                &l.ahead,
+                core.up,
+            )?;
+            core.staged_il = -1;
+            event_record(core.ev_ahead, core.up)?;
+        }
+        if !core.freeze_experts {
+            core.ahead_ms = t.elapsed().as_secs_f64() * 1000.0;
+            core.route_ms = if unsafe { event_query(core.ev)? } {
+                0.0
+            } else {
+                core.ahead_ms
+            };
+        }
+    }
+
+    let t0 = Instant::now();
+    unsafe { event_synchronize(core.ev)? };
+    if ahead && !early && !core.freeze_experts {
+        core.route_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+    core.stats.route_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+    let cb_row = core.n_expert + 1;
+    let d_tok = core.tab_dev;
+    let d_place = d_tok + (cap * size_of::<i32>()) as u64;
+    let d_bounds = d_place + (cap * size_of::<i32>()) as u64;
+    let d_rel = d_bounds + ((core.n_expert + 1) * size_of::<i32>()) as u64;
+    let d_w = d_rel + ((2 * core.n_expert + 2) * size_of::<i32>()) as u64;
+    let d_cb = d_w + (cap * size_of::<f32>()) as u64;
+    let d_sb_tab = d_cb + (K_CLASSES * cb_row * size_of::<i32>()) as u64;
+
+    if on_card {
+        let h_ids_slice = unsafe { std::slice::from_raw_parts(core.h_ids, rr) };
+        core.ids[..rr].copy_from_slice(h_ids_slice);
+    } else {
+        let n_threads = core
+            .route_pool
+            .as_ref()
+            .map_or(1, |p| p.current_num_threads().max(1));
+        let parts = n_threads.min((n + K_STAGE_ROWS - 1) / K_STAGE_ROWS).max(1);
+        let h_rl_addr = core.h_rl as usize;
+        let tok_addr = core.tok as usize;
+        let ids_addr = core.ids.as_mut_ptr() as usize;
+        let w_addr = h_w as usize;
+        let tmp_addr = core.route_tmp.as_mut_ptr() as usize;
+        let n_expert = core.n_expert;
+        let n_used = core.n_used;
+        #[derive(Clone, Copy)]
+        struct SyncRoute<'a>(&'a EngineCore, &'a dyn ArchModel);
+        unsafe impl Send for SyncRoute<'_> {}
+        unsafe impl Sync for SyncRoute<'_> {}
+        impl<'a> SyncRoute<'a> {
+            #[inline]
+            fn get(self) -> (&'a EngineCore, &'a dyn ArchModel) {
+                (self.0, self.1)
+            }
+        }
+        let sync_ctx = SyncRoute(&*core, &*model);
+        let run_route = || {
+            (0..parts).into_par_iter().for_each(|p| unsafe {
+                let (core_ref, model_ref) = sync_ctx.get();
+                let tmp = std::slice::from_raw_parts_mut(
+                    (tmp_addr as *mut f32).add(p * 2 * n_expert),
+                    2 * n_expert,
+                );
+                let start = n * p / parts;
+                let end = n * (p + 1) / parts;
+                for t in start..end {
+                    let logits =
+                        std::slice::from_raw_parts((h_rl_addr as *const f32).add(t * n_expert), n_expert);
+                    let token = if tok_addr == 0 {
+                        -1
+                    } else {
+                        *(tok_addr as *const i32).add(t)
+                    };
+                    let out_ids = std::slice::from_raw_parts_mut(
+                        (ids_addr as *mut i32).add(t * n_used),
+                        n_used,
+                    );
+                    let out_w = std::slice::from_raw_parts_mut(
+                        (w_addr as *mut f32).add(t * n_used),
+                        n_used,
+                    );
+                    model_ref.route(core_ref, il, logits, token, out_ids, out_w, tmp);
+                }
+            });
+        };
+        if let Some(ref pool) = core.route_pool {
+            pool.install(run_route);
+        } else {
+            run_route();
+        }
+    }
+
+    core.count.clear();
+    core.count.resize(core.n_expert, 0);
+    let answer = n < K_STAGE_ROWS;
+    for i in 0..rr {
+        let e = core.ids[i] as usize;
+        core.count[e] += 1;
+        let idx = il * core.n_expert + e;
+        core.use_counts[idx] += 1;
+        if answer && core.n_swap > 0 && !core.freeze_experts {
+            core.recent[idx] += 1.0;
+        }
+    }
+
+    let mut n_tail = 0i32;
+    core.left_out.clear();
+    core.left_out.resize(core.n_expert, 0);
+    if answer && core.opt.tail_skip > 0 {
+        for i in 0..rr {
+            if (i % core.n_used) < core.opt.tail_skip as usize {
+                core.left_out[core.ids[i] as usize] = 2;
+            }
+        }
+        for e in 0..core.n_expert {
+            let out = core.count[e] > 0 && core.layers[il].slot[e] == 0 && core.left_out[e] != 2;
+            core.left_out[e] = u8::from(out);
+            if out {
+                core.stats.tail_experts += core.count[e] as i64;
+                n_tail += core.count[e];
+                core.count[e] = 0;
+            }
+        }
+    }
+
+    let mut n_spare = 0usize;
+    let mut n_cpu = 0usize;
+    let size_idx = (bit_width(n as u32) - 6).clamp(0, 4) as usize;
+    core.on_cpu.clear();
+    core.on_cpu.resize(core.n_expert, 0);
+    if spare {
+        core.spare.clear();
+        for e in 0..core.n_expert {
+            if core.count[e] > 0 && core.layers[il].slot[e] == 0 {
+                core.spare.push(e as i32);
+            }
+        }
+        core.spare
+            .sort_by(|&a, &b| core.count[a as usize].cmp(&core.count[b as usize]));
+        n_spare = core.spare.len();
+        let s = if core.opt.cpu_share > 0.0 {
+            core.opt.cpu_share.min(1.0) as f64
+        } else {
+            core.share[size_idx]
+        };
+        n_cpu = (s * n_spare as f64).round() as usize;
+        for j in 0..n_cpu {
+            core.on_cpu[core.spare[j] as usize] = 1;
+        }
+    }
+
+    core.chan.clear();
+    for e in 0..core.n_expert {
+        if core.layers[il].slot[e] != 0 {
+            core.chan.push(e as i32);
+        }
+    }
+    core.chan
+        .sort_unstable_by_key(|&e| core.layers[il].slot[e as usize]);
+    let n_chan = core.chan.len();
+
+    core.group.clear();
+    for c in 0..K_CLASSES {
+        for &e in &core.chan {
+            let cnt = core.count[e as usize];
+            if cnt > 0 && tile_class(cnt) == c {
+                core.group.push(e);
+            }
+        }
+    }
+    let n_cached = core.group.len();
+    for j in 0..n_ahead {
+        core.group.push(core.layers[il].ahead[j]);
+    }
+    core.sent.clear();
+    core.sent.resize(core.n_expert, 0);
+    for j in 0..n_ahead {
+        core.sent[core.layers[il].ahead[j] as usize] = 1;
+    }
+    for e in 0..core.n_expert {
+        if core.count[e] > 0
+            && core.layers[il].slot[e] == 0
+            && core.sent[e] == 0
+            && core.on_cpu[e] == 0
+        {
+            core.group.push(e as i32);
+        }
+    }
+    let n_group = core.group.len();
+    let gu2 = 2 * core.layers[il].gu_bytes;
+    let d_bytes = core.layers[il].d_bytes;
+    let per_round = (core.stage_bytes / (gu2 + d_bytes).max(1)).max(1);
+    core.round.clear();
+    core.round.push(n_cached as i32);
+    if n_ahead > 0 {
+        core.round.push((n_cached + n_ahead) as i32);
+    }
+    while (*core.round.last().unwrap() as usize) < n_group {
+        let next_g = (*core.round.last().unwrap() as usize + per_round).min(n_group) as i32;
+        core.round.push(next_g);
+    }
+    let n_round = core.round.len() - 1;
+    let st_bounds = staged_tile_bounds();
+    let n_st = st_bounds.len() + 1;
+    core.round_row.resize(n_round + 1, 0);
+
+    let mut at = 0i32;
+    for g in 0..n_cached {
+        unsafe { *h_bounds.add(g) = at };
+        let ge = core.group[g] as usize;
+        core.first[ge] = at;
+        at += core.count[ge];
+    }
+    unsafe { *h_bounds.add(n_cached) = at };
+
+    for r in 0..n_round {
+        let g0 = core.round[r] as usize;
+        let g1 = core.round[r + 1] as usize;
+        let m = g1 - g0;
+        let r0 = at;
+        core.round_row[r] = r0;
+        if n_st == 1 {
+            for g in g0..g1 {
+                unsafe { *h_bounds.add(g) = at };
+                let ge = core.group[g] as usize;
+                core.first[ge] = at;
+                at += core.count[ge];
+            }
+            unsafe { *h_bounds.add(g1) = at };
+            for g in g0..=g1 {
+                unsafe { *h_rel.add(g - n_cached + r) = *h_bounds.add(g) - r0 };
+            }
+        } else {
+            let roff = g0 - n_cached + r;
+            for tc in 0..n_st {
+                let bg = unsafe { h_sb_tab.add(tc * sb_row + roff) };
+                let br = unsafe { h_sb_tab.add((n_st + tc) * sb_row + roff) };
+                for j in 0..m {
+                    let g = g0 + j;
+                    let ge = core.group[g] as usize;
+                    let cnt = core.count[ge];
+                    unsafe {
+                        *bg.add(j) = at;
+                        *br.add(j) = at - r0;
+                    }
+                    if cnt > 0 && staged_tile_class(cnt, st_bounds) == tc {
+                        core.first[ge] = at;
+                        at += cnt;
+                    }
+                }
+                unsafe {
+                    *bg.add(m) = at;
+                    *br.add(m) = at - r0;
+                }
+            }
+        }
+    }
+    core.round_row[n_round] = at;
+    unsafe { *h_bounds.add(n_group) = at };
+    let rg = at;
+
+    core.host_experts.clear();
+    let l_exp_gate = core.layers[il].exp_gate;
+    let l_exp_up = core.layers[il].exp_up;
+    let l_exp_down = core.layers[il].exp_down;
+    let l_gu_stride = core.layers[il].gu_stride;
+    for i in 0..rr {
+        let e = core.ids[i] as usize;
+        if core.left_out[e] != 0 {
+            unsafe { *h_w.add(i) = 0.0 };
+            continue;
+        }
+        if core.on_cpu[e] != 0 {
+            core.host_experts.push(StrataCpuExpert {
+                gate: unsafe { l_exp_gate.add(e * l_gu_stride) },
+                up: unsafe { l_exp_up.add(e * l_gu_stride) },
+                down: unsafe { l_exp_down.add(e * d_bytes) },
+                weight: unsafe { *h_w.add(i) },
+                row: (i / core.n_used) as i32,
+            });
+            unsafe { *h_w.add(i) = 0.0 };
+            continue;
+        }
+        let row = core.first[e];
+        core.first[e] += 1;
+        unsafe {
+            *h_tok.add(row as usize) = (i / core.n_used) as i32;
+            *h_place.add(row as usize) = i as i32;
+        }
+    }
+
+    let mut cat = 0i32;
+    for c in 0..K_CLASSES {
+        let b = unsafe { h_cb.add(c * cb_row) };
+        for j in 0..n_chan {
+            unsafe { *b.add(j) = cat };
+            let rows = core.count[core.chan[j] as usize];
+            if rows > 0 && tile_class(rows) == c {
+                cat += rows;
+            }
+        }
+        unsafe { *b.add(n_chan) = cat };
+    }
+
+    let tab_ints = 3 * cap
+        + 3 * core.n_expert
+        + 3
+        + K_CLASSES * cb_row
+        + if n_st > 1 { 2 * n_st * sb_row } else { 0 };
+    unsafe {
+        memcpy_h2d_async_raw(
+            core.tab_dev,
+            core.h_tab.cast(),
+            tab_ints * size_of::<i32>(),
+            core.st,
+        )?;
+    }
+
+    let rc = unsafe { *h_bounds.add(n_cached) };
+    if answer {
+        core.stats.gpu_experts += rc as i64;
+        core.stats.staged_experts += (rg - rc) as i64;
+    } else {
+        core.stats.batch_cached += rc as i64;
+        core.stats.batch_staged += (rg - rc) as i64;
+    }
+
+    let limit = core.clamp_exp[il];
+    let gt = core.layers[il].gu_type as i32;
+    let dt = core.layers[il].d_type as i32;
+    let ff = core.n_ff_exp as i64;
+    let ff2 = 2 * ff;
+    let slot_bytes = core.layers[il].slot_bytes;
+    let l_tab = core.layers[il].tab;
+    let holds: isize;
+
+    // Precompute cached expert runs & tab flags before running card work (potentially on a scoped thread).
+    core.runs.clear();
+    {
+        let l = &core.layers[il];
+        let mut j = 0usize;
+        while j < n_chan {
+            let mut m = 1usize;
+            let mut most = [0i32; K_CLASSES];
+            while j + m < n_chan
+                && l.slot[core.chan[j + m] as usize]
+                    == l.slot[core.chan[j + m - 1] as usize] + slot_bytes as u64
+            {
+                m += 1;
+            }
+            for i in j..(j + m) {
+                let rows = core.count[core.chan[i] as usize];
+                if rows > 0 {
+                    let c = tile_class(rows);
+                    most[c] = most[c].max(rows);
+                }
+            }
+            for c in 0..K_CLASSES {
+                if most[c] > 0 {
+                    core.runs.push(RunSpan {
+                        c: c as i32,
+                        j: j as i32,
+                        m: m as i32,
+                        most: most[c],
+                    });
+                }
+            }
+            j += m;
+        }
+    }
+    let mut n_run = [0usize; K_CLASSES];
+    let mut c0 = [0usize; K_CLASSES + 1];
+    for r in &core.runs {
+        n_run[r.c as usize] += 1;
+    }
+    {
+        let mut g = 0usize;
+        for c in 0..K_CLASSES {
+            c0[c] = g;
+            while g < n_cached && tile_class(core.count[core.group[g] as usize]) == c {
+                g += 1;
+            }
+        }
+        c0[K_CLASSES] = n_cached;
+    }
+    let mut by_tab = [false; K_CLASSES];
+    for c in 0..K_CLASSES {
+        by_tab[c] = l_tab
+            && c0[c + 1] > c0[c]
+            && (c0[c + 1] - c0[c] + MmqCtx::K_TAB - 1) / MmqCtx::K_TAB < n_run[c];
+    }
+
+    // Determine kept round when `mine`.
+    let mut kept: isize = -1;
+    if mine {
+        for r in 0..n_round {
+            let g0 = core.round[r] as usize;
+            let g1 = core.round[r + 1] as usize;
+            if &core.group[g0..g1] == core.staged.as_slice() {
+                kept = r as isize;
+                break;
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct CardPtrs {
+        st: strata_cuda::CudaStreamRaw,
+        up: strata_cuda::CudaStreamRaw,
+        ev_ahead: strata_cuda::CudaEventRaw,
+        ev_free: strata_cuda::CudaEventRaw,
+        h_stage: [*mut u8; 2],
+        ev_stage: [strata_cuda::CudaEventRaw; 2],
+        mmq_ptr: *mut MmqCtx,
+        stage_turn_ptr: *mut usize,
+        l_exp_gate: *const u8,
+        l_exp_up: *const u8,
+        l_exp_down: *const u8,
+    }
+    unsafe impl Send for CardPtrs {}
+    unsafe impl Sync for CardPtrs {}
+
+    impl CardPtrs {
+        #[inline]
+        fn unpack(
+            self,
+        ) -> (
+            strata_cuda::CudaStreamRaw,
+            strata_cuda::CudaStreamRaw,
+            strata_cuda::CudaEventRaw,
+            strata_cuda::CudaEventRaw,
+            [*mut u8; 2],
+            [strata_cuda::CudaEventRaw; 2],
+            *mut MmqCtx,
+            *mut usize,
+            *const u8,
+            *const u8,
+            *const u8,
+        ) {
+            (
+                self.st,
+                self.up,
+                self.ev_ahead,
+                self.ev_free,
+                self.h_stage,
+                self.ev_stage,
+                self.mmq_ptr,
+                self.stage_turn_ptr,
+                self.l_exp_gate,
+                self.l_exp_up,
+                self.l_exp_down,
+            )
+        }
+    }
+
+    let c_ptrs = CardPtrs {
+        st: core.st,
+        up: core.up,
+        ev_ahead: core.ev_ahead,
+        ev_free: core.ev_free,
+        h_stage: core.h_stage,
+        ev_stage: core.ev_stage,
+        mmq_ptr: core
+            .mmq
+            .as_mut()
+            .map(|m| m as *mut MmqCtx)
+            .unwrap_or(std::ptr::null_mut()),
+        stage_turn_ptr: &mut core.stage_turn as *mut usize,
+        l_exp_gate,
+        l_exp_up,
+        l_exp_down,
+    };
+    let dx = core.dx;
+    let xn = core.xn;
+    let mq = core.mq;
+    let gu = core.gu;
+    let hx = core.hx;
+    let mq2 = core.mq2;
+    let stage = core.stage;
+    let chunk_bytes = core.chunk_bytes;
+    let stage_overlap = core.opt.stage_overlap;
+    let gelu = core.gelu;
+    let n_embd_u = core.n_embd;
+    let n_embd = core.n_embd as i64;
+    let n_ff_exp = core.n_ff_exp as i32;
+    let iota = core.iota;
+    let device = core.device;
+    let split = core.split;
+
+    // Extract immutable/independent slices needed by card closure so `host_experts`/`h_x`/`h_cpu` stay free for main thread.
+    let runs_slice = &core.runs;
+    let chan_slice = &core.chan;
+    let group_slice = &core.group;
+    let count_slice = &core.count;
+    let round_slice = &core.round;
+    let round_row_slice = &core.round_row;
+    let l_slot_slice = &core.layers[il].slot;
+    let stage_pool_ref = core.stage_pool.as_ref();
+    let worker_pool_ref = core.route_pool.as_ref();
+
+    let run_card = move || -> Result<(isize, Option<Instant>)> {
+        let (
+            st,
+            up,
+            ev_ahead,
+            ev_free,
+            h_stage,
+            ev_stage,
+            mmq_ptr,
+            stage_turn_ptr,
+            l_exp_gate,
+            l_exp_up,
+            l_exp_down,
+        ) = c_ptrs.unpack();
+        if n_cpu > 0 && split {
+            set_device(device)?;
+        }
+        let mmq = unsafe { &mut *mmq_ptr };
+        let stage_turn = unsafe { &mut *stage_turn_ptr };
+        if n_cpu > 0 || n_tail > 0 {
+            unsafe {
+                memset_async_raw(dx, 0, rr * n_embd_u * size_of::<f32>(), st)?;
+            }
+        }
+        if rg > 0 {
+            unsafe {
+                MmqCtx::quantize(
+                    xn as *const f32,
+                    d_tok as *const i32,
+                    mq as *mut c_void,
+                    gt,
+                    n_embd,
+                    n_embd,
+                    rg as i64,
+                    st,
+                )?;
+            }
+        }
+
+        let launch_cached = |mmq: &mut MmqCtx, down: bool| -> Result<()> {
+            for r in runs_slice {
+                if by_tab[r.c as usize] {
+                    continue;
+                }
+                let b = (d_cb
+                    + (((r.c as usize) * cb_row + (r.j as usize)) * size_of::<i32>()) as u64)
+                    as *const i32;
+                let base_slot = l_slot_slice[chan_slice[r.j as usize] as usize];
+                if down {
+                    unsafe {
+                        mmq.mul(
+                            (base_slot + gu2 as u64) as *const c_void,
+                            dt,
+                            n_embd,
+                            ff,
+                            slot_bytes,
+                            r.m,
+                            mq2 as *const c_void,
+                            b,
+                            d_place as *const i32,
+                            rc as i64,
+                            r.most as i64,
+                            dx as *mut f32,
+                            n_embd,
+                            st,
+                        )?;
+                    }
+                } else {
+                    unsafe {
+                        mmq.mul(
+                            base_slot as *const c_void,
+                            gt,
+                            ff2,
+                            n_embd,
+                            slot_bytes,
+                            r.m,
+                            mq as *const c_void,
+                            b,
+                            iota as *const i32,
+                            rg as i64,
+                            r.most as i64,
+                            gu as *mut f32,
+                            ff2,
+                            st,
+                        )?;
+                    }
+                }
+            }
+            for c in 0..K_CLASSES {
+                if !by_tab[c] {
+                    continue;
+                }
+                let mut g0 = c0[c];
+                while g0 < c0[c + 1] {
+                    let m = MmqCtx::K_TAB.min(c0[c + 1] - g0);
+                    let mut tab = [std::ptr::null::<c_void>(); MmqCtx::K_TAB];
+                    let mut most = 0i32;
+                    for k in 0..m {
+                        let slot = l_slot_slice[group_slice[g0 + k] as usize];
+                        tab[k] = (slot + if down { gu2 as u64 } else { 0 }) as *const c_void;
+                        most = most.max(count_slice[group_slice[g0 + k] as usize]);
+                    }
+                    let bounds_p = (d_bounds + (g0 * size_of::<i32>()) as u64) as *const i32;
+                    let launched = unsafe {
+                        if down {
+                            mmq.mul_tab(
+                                tab.as_ptr(),
+                                dt,
+                                n_embd,
+                                ff,
+                                m as i32,
+                                mq2 as *const c_void,
+                                bounds_p,
+                                d_place as *const i32,
+                                rc as i64,
+                                most as i64,
+                                dx as *mut f32,
+                                n_embd,
+                                st,
+                            )?
+                        } else {
+                            mmq.mul_tab(
+                                tab.as_ptr(),
+                                gt,
+                                ff2,
+                                n_embd,
+                                m as i32,
+                                mq as *const c_void,
+                                bounds_p,
+                                iota as *const i32,
+                                rg as i64,
+                                most as i64,
+                                gu as *mut f32,
+                                ff2,
+                                st,
+                            )?
+                        }
+                    };
+                    if !launched {
+                        bail!("mmq: no pointer-table launch for the cached experts");
+                    }
+                    g0 += m;
+                }
+            }
+            Ok(())
+        };
+
+        launch_cached(mmq, false)?;
+        if rc > 0 {
+            if gelu {
+                check_rc(
+                    unsafe { strata_geglu_rows(gu as *const f32, hx as *mut f32, n_ff_exp, rc, st) },
+                    "strata_geglu_rows",
+                )?;
+            } else {
+                check_rc(
+                    unsafe {
+                        strata_swiglu_clamp_rows(
+                            gu as *const f32,
+                            hx as *mut f32,
+                            n_ff_exp,
+                            rc,
+                            limit,
+                            st,
+                        )
+                    },
+                    "strata_swiglu_clamp_rows",
+                )?;
+            }
+            unsafe {
+                MmqCtx::quantize(
+                    hx as *const f32,
+                    std::ptr::null(),
+                    mq2 as *mut c_void,
+                    dt,
+                    ff,
+                    ff,
+                    rc as i64,
+                    st,
+                )?;
+            }
+        }
+        launch_cached(mmq, true)?;
+
+        let from = if mine && kept < 0 { 1 } else { 0 };
+        let mut holds_out: isize = if early { 0 } else { kept };
+        for turn in 0..n_round {
+            let r = if kept < 0 {
+                (turn + from) % n_round
+            } else if turn == 0 {
+                kept as usize
+            } else {
+                turn - usize::from(turn <= kept as usize)
+            };
+            let g0 = round_slice[r] as usize;
+            let m = (round_slice[r + 1] as usize) - g0;
+            let down_at = pad_256(m * gu2);
+            let r0 = round_row_slice[r];
+            let rows = round_row_slice[r + 1] - r0;
+            if r as isize == kept {
+                // Already in buffer.
+            } else if r == 0 && early {
+                unsafe { stream_wait_event(st, ev_ahead)? };
+            } else if rows > 0 {
+                let pool = if n_cpu > 0 || answer {
+                    stage_pool_ref
+                } else {
+                    worker_pool_ref
+                };
+                if n_round == 1 && stage_overlap {
+                    unsafe {
+                        stream_wait_event(up, ev_free)?;
+                        stage_experts(
+                            stage,
+                            chunk_bytes,
+                            stage_turn,
+                            h_stage,
+                            ev_stage,
+                            stream_stage,
+                            pool,
+                            l_exp_gate,
+                            l_exp_up,
+                            l_exp_down,
+                            l_gu_stride,
+                            gu2 / 2,
+                            d_bytes,
+                            &group_slice[g0..g0 + m],
+                            up,
+                        )?;
+                        event_record(ev_ahead, up)?;
+                        stream_wait_event(st, ev_ahead)?;
+                    }
+                } else {
+                    unsafe {
+                        stage_experts(
+                            stage,
+                            chunk_bytes,
+                            stage_turn,
+                            h_stage,
+                            ev_stage,
+                            stream_stage,
+                            pool,
+                            l_exp_gate,
+                            l_exp_up,
+                            l_exp_down,
+                            l_gu_stride,
+                            gu2 / 2,
+                            d_bytes,
+                            &group_slice[g0..g0 + m],
+                            st,
+                        )?;
+                    }
+                }
+                holds_out = r as isize;
+            }
+            if rows == 0 {
+                continue;
+            }
+            if n_st == 1 {
+                let mut most = 0i32;
+                for g in g0..g0 + m {
+                    most = most.max(count_slice[group_slice[g] as usize]);
+                }
+                unsafe {
+                    mmq.mul(
+                        stage as *const c_void,
+                        gt,
+                        ff2,
+                        n_embd,
+                        gu2,
+                        m as i32,
+                        mq as *const c_void,
+                        (d_bounds + (g0 * size_of::<i32>()) as u64) as *const i32,
+                        iota as *const i32,
+                        rg as i64,
+                        most as i64,
+                        gu as *mut f32,
+                        ff2,
+                        st,
+                    )?;
+                }
+            } else {
+                let roff = g0 - n_cached + r;
+                for tc in 0..n_st {
+                    let mut top = 0i32;
+                    for g in g0..g0 + m {
+                        let cnt = count_slice[group_slice[g] as usize];
+                        if cnt > 0 && staged_tile_class(cnt, st_bounds) == tc {
+                            top = top.max(cnt);
+                        }
+                    }
+                    if top > 0 {
+                        let b_ptr = (d_sb_tab
+                            + ((tc * sb_row + roff) * size_of::<i32>()) as u64)
+                            as *const i32;
+                        unsafe {
+                            mmq.mul(
+                                stage as *const c_void,
+                                gt,
+                                ff2,
+                                n_embd,
+                                gu2,
+                                m as i32,
+                                mq as *const c_void,
+                                b_ptr,
+                                iota as *const i32,
+                                rg as i64,
+                                top as i64,
+                                gu as *mut f32,
+                                ff2,
+                                st,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            let gu_r0 = (gu + (r0 as usize * (ff2 as usize) * size_of::<f32>()) as u64) as *const f32;
+            let hx_r0 = (hx + (r0 as usize * (ff as usize) * size_of::<f32>()) as u64) as *mut f32;
+            if gelu {
+                check_rc(
+                    unsafe { strata_geglu_rows(gu_r0, hx_r0, n_ff_exp, rows, st) },
+                    "strata_geglu_rows",
+                )?;
+            } else {
+                check_rc(
+                    unsafe { strata_swiglu_clamp_rows(gu_r0, hx_r0, n_ff_exp, rows, limit, st) },
+                    "strata_swiglu_clamp_rows",
+                )?;
+            }
+            unsafe {
+                MmqCtx::quantize(
+                    hx_r0,
+                    std::ptr::null(),
+                    mq2 as *mut c_void,
+                    dt,
+                    ff,
+                    ff,
+                    rows as i64,
+                    st,
+                )?;
+            }
+            let d_place_r0 = (d_place + (r0 as usize * size_of::<i32>()) as u64) as *const i32;
+            if n_st == 1 {
+                let mut most = 0i32;
+                for g in g0..g0 + m {
+                    most = most.max(count_slice[group_slice[g] as usize]);
+                }
+                unsafe {
+                    mmq.mul(
+                        (stage + down_at as u64) as *const c_void,
+                        dt,
+                        n_embd,
+                        ff,
+                        d_bytes,
+                        m as i32,
+                        mq2 as *const c_void,
+                        (d_rel + ((g0 - n_cached + r) * size_of::<i32>()) as u64) as *const i32,
+                        d_place_r0,
+                        rows as i64,
+                        most as i64,
+                        dx as *mut f32,
+                        n_embd,
+                        st,
+                    )?;
+                }
+            } else {
+                let roff = g0 - n_cached + r;
+                for tc in 0..n_st {
+                    let mut top = 0i32;
+                    for g in g0..g0 + m {
+                        let cnt = count_slice[group_slice[g] as usize];
+                        if cnt > 0 && staged_tile_class(cnt, st_bounds) == tc {
+                            top = top.max(cnt);
+                        }
+                    }
+                    if top > 0 {
+                        let b_ptr = (d_sb_tab
+                            + (((n_st + tc) * sb_row + roff) * size_of::<i32>()) as u64)
+                            as *const i32;
+                        unsafe {
+                            mmq.mul(
+                                (stage + down_at as u64) as *const c_void,
+                                dt,
+                                n_embd,
+                                ff,
+                                d_bytes,
+                                m as i32,
+                                mq2 as *const c_void,
+                                b_ptr,
+                                d_place_r0,
+                                rows as i64,
+                                top as i64,
+                                dx as *mut f32,
+                                n_embd,
+                                st,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { event_record(ev_free, st)? };
+        if n_cpu > 0 {
+            unsafe { stream_synchronize(st)? };
+            Ok((holds_out, Some(Instant::now())))
+        } else {
+            Ok((holds_out, None))
+        }
+    };
+
+    if n_cpu == 0 {
+        (holds, _) = run_card()?;
+    } else {
+        let start = Instant::now();
+        let workers_ptr = core
+            .workers
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |w| w.as_raw());
+        let host_ptr = core.host_experts.as_ptr();
+        let host_len = core.host_experts.len() as i32;
+        let h_x = core.h_x;
+        let h_cpu = core.h_cpu;
+        let n_embd_i = core.n_embd as i32;
+        let (card_res, cpu_ms) = std::thread::scope(|scope| {
+            let h = scope.spawn(run_card);
+            let cpu_rc = unsafe {
+                strata_cpu_experts_run(
+                    workers_ptr,
+                    host_ptr,
+                    host_len,
+                    n as i32,
+                    gt,
+                    dt,
+                    n_embd_i,
+                    n_ff_exp,
+                    h_x,
+                    limit,
+                    i32::from(gelu),
+                    h_cpu,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                )
+            };
+            let cpu_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let card_res = match h.join() {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("panic in moe_rows card thread")),
+            };
+            let res = card_res.and_then(|v| {
+                check_rc(cpu_rc, "strata_cpu_experts_run")?;
+                Ok(v)
+            });
+            (res, cpu_ms)
+        });
+        let (h_out, done_opt) = card_res?;
+        holds = h_out;
+        let gpu_ms = done_opt
+            .map(|d| d.duration_since(start).as_secs_f64() * 1000.0)
+            .unwrap_or(cpu_ms);
+        core.stats.cpu_ms += cpu_ms;
+        core.stats.cpu_experts += host_len as i64;
+        if core.opt.cpu_share < 0.0 && n_cpu < n_spare && !core.freeze_experts {
+            let s = (n_cpu as f64) / (n_spare as f64);
+            let c = cpu_ms / s;
+            let g = gpu_ms / (1.0 - s);
+            if c + g > 0.0 {
+                core.share[size_idx] = (0.5 * core.share[size_idx] + 0.5 * g / (c + g)).clamp(0.05, 0.95);
+            }
+        }
+    }
+
+    check_rc(
+        unsafe {
+            strata_moe_sum(
+                dx as *const f32,
+                d_w as *const f32,
+                core.fo as *mut f32,
+                core.n_embd as i32,
+                core.n_used as i32,
+                n as i32,
+                core.st,
+            )
+        },
+        "strata_moe_sum",
+    )?;
+    if n_cpu > 0 {
+        moe_add(core, n)?;
+    }
+    if ahead && holds >= 0 {
+        let r = holds as usize;
+        let g0 = core.round[r] as usize;
+        let g1 = core.round[r + 1] as usize;
+        core.staged = core.group[g0..g1].to_vec();
+        core.staged_il = il as isize;
+    }
+    Ok(())
+}
+
+pub fn moe_add(core: &mut EngineCore, n: usize) -> Result<()> {
+    check_rc(
+        unsafe {
+            strata_axpy(
+                core.h_cpu,
+                1.0,
+                core.fo as *mut f32,
+                (n * core.n_embd) as i32,
+                1,
+                core.st,
+            )
+        },
+        "strata_axpy(moe_add)",
+    )
+    .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[test]
+    fn first_fn_trampoline_handles_ok_err_and_panic() {
+        let mut ok_called = false;
+        let mut ok_cb = || -> Result<()> {
+            ok_called = true;
+            Ok(())
+        };
+        let mut ctx_ok = FirstFnCtx {
+            cb: &mut ok_cb,
+            err: None,
+        };
+        let rc_ok = unsafe { first_fn_trampoline((&mut ctx_ok as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        assert_eq!(rc_ok, 0);
+        assert!(ctx_ok.err.is_none());
+        drop(ctx_ok);
+        drop(ok_cb);
+        assert!(ok_called);
+
+        let mut err_cb = || -> Result<()> { anyhow::bail!("boom") };
+        let mut ctx_err = FirstFnCtx {
+            cb: &mut err_cb,
+            err: None,
+        };
+        let rc_err =
+            unsafe { first_fn_trampoline((&mut ctx_err as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        assert_eq!(rc_err, -1);
+        assert!(ctx_err.err.is_some());
+
+        let mut panic_cb = || -> Result<()> { panic!("unexpected panic") };
+        let mut ctx_panic = FirstFnCtx {
+            cb: &mut panic_cb,
+            err: None,
+        };
+        let rc_panic = unsafe {
+            first_fn_trampoline((&mut ctx_panic as *mut FirstFnCtx<'_>).cast::<c_void>())
+        };
+        assert_eq!(rc_panic, -1);
+        assert_eq!(
+            unsafe { first_fn_trampoline(std::ptr::null_mut::<c_void>()) },
+            -1
+        );
+    }
+}

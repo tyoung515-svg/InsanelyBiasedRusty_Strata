@@ -70,4 +70,46 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                  int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile = nullptr);
 
+using CpuNoexceptFn = int32_t (*)(void*);
+
+/// Flat C-ABI-compatible description of GPU-cached routed experts for one moe() sub-batch.
+struct GpuCachedBatch {
+    int32_t device;
+    int32_t split;
+    int32_t gu_type;
+    int32_t d_type;
+    int32_t n_embd;
+    int32_t n_ff_exp;
+    int32_t per;
+    int32_t n_cached;
+    float limit;
+    int32_t gelu;
+    int32_t _pad;
+    int32_t _pad1;
+    size_t gu_bytes;
+    size_t xq_row;
+    const uint8_t* const* slots;
+    const float* weights;
+    const int32_t* rows;
+    const void* xq;
+    float* g;
+    float* h;
+    void* q8;
+    float* d;
+    float* fo;
+    void* stream;
+};
+
+#ifdef STRATA_KERNELS_BUILDING_DLL
+/// Runs host experts on `workers` while worker task 0 invokes optional `first_fn(first_ctx)` (a non-throwing
+/// callback, called once on task 0 of the invocation when non-null after `cudaSetDevice` when
+/// `gpu_batch && gpu_batch->split`; the caller must only pass `first_fn` on the sub-batch where it should run, i.e.,
+/// `at == 0`) and launches `gpu_batch` cached experts directly in C++ (zero Rust<->C++ re-entrancy for GPU-cached
+/// expert launches).  When `n_host == 0`, launches on the calling thread and zeroes `out[0..rows * n_embd]` without
+/// waking workers.
+void cpu_experts_run_with_gpu(Workers* workers, const CpuExpert* experts, int n_host, int rows, int gu_type, int d_type,
+                              int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
+                              const GpuCachedBatch* gpu_batch, CpuNoexceptFn first_fn, void* first_ctx);
+#endif
+
 }  // namespace strata::poly

@@ -477,10 +477,7 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        static const bool allow_card_picks = [] {
-            const char* v = std::getenv("STRATA_POLY_CARD_PICKS");
-            return !v || !*v || v[0] != '0';
-        }();
+        const bool allow_card_picks = engine.card_picks_enabled();
         const bool card_picks =
             allow_card_picks && s.temperature <= 0.f && !Sampler::penalizes(s) && !follow && !need_logits;
         if (max_new > 0) {
@@ -1157,56 +1154,33 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--model") o.model = val();
-        else if (a == "--serve") want_serve = true;
-        else if (a == "--max-context") o.max_context = std::atoi(val());
-        else if (a == "--threads") o.threads = std::atoi(val());
-        else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
-        else if (a == "--expert-profile") o.profile = val();
-        else if (a == "--no-gpu-experts") o.gpu_experts = false;
-        else if (a == "--any-node") o.stay_near = false;
-        else if (a == "--no-graphs") o.graphs = false;
-        else if (a == "--kv-whole") o.kv_grow = false;
-        else if (a == "--kv") {
-            const std::string fmt = val();
-            if (fmt == "fp16" || fmt == "f16") o.kv_format = KvFmt::kFp16;
-            else if (fmt == "q8_0" || fmt == "q8") o.kv_format = KvFmt::kQ8_0;
-            else if (fmt == "q4_0" || fmt == "q4") o.kv_format = KvFmt::kQ4_0;
-            else if (fmt == "iq4_nl" || fmt == "iq4nl") o.kv_format = KvFmt::kIQ4_NL;
-            else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, or iq4_nl)\n",
-                             fmt.c_str());
+        auto set_opt = [&](const char* key, const char* v) {
+            std::string err;
+            if (!strata::poly::apply_option_kv(o, key, v, &err)) {
+                std::fprintf(stderr, "strata-poly: %s\n", err.c_str());
                 std::exit(2);
             }
+        };
+        if (a == "--serve") want_serve = true;
+        else if (a == "--no-gpu-experts" || a == "--any-node" || a == "--no-graphs" || a == "--kv-whole" ||
+                 a == "--no-draft" || a == "--draft-head-q4" || a == "--dump-layers") {
+            set_opt(a.c_str(), "1");
+        } else if (a == "--model" || a == "--max-context" || a == "--threads" || a == "--vram-reserve-mib" ||
+                   a == "--expert-profile" || a == "--kv" || a == "--window" || a == "--draft-model" ||
+                   a == "--expert-swaps" || a == "--tail-skip" || a == "--loop-count" || a == "--layer-split" ||
+                   a == "--batch" || a == "--slots" || a == "--draft-vocab" || a == "--draft-vocab-file" ||
+                   a == "--prompt-batch" || a == "--stage-mib" || a == "--stage-read-mib" || a == "--stage-ahead" ||
+                   a == "--stage-rows" || a == "--stage-overlap" || a == "--mmq-tab" || a == "--cpu-share") {
+            set_opt(a.c_str(), val());
         }
-        else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
-        else if (a == "--no-draft") o.draft = false;
-        else if (a == "--draft-model") o.draft_model = val();
-        else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
-        else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
-        else if (a == "--loop-count") o.loop_count = std::atoi(val());
-        else if (a == "--layer-split") o.layer_split = val();
-        else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--check-batch") check = std::atoi(val());
-        else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
-        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
-        else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
-        else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
-        else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
-        else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-rows") o.stage_rows = std::atoi(val());
-        else if (a == "--stage-overlap") o.stage_overlap = std::atoi(val()) != 0;
-        else if (a == "--mmq-tab") o.mmq_tab = std::atoi(val()) != 0;
-        else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
         else if (a == "--conversation-cache-mib") cache.o.park_mib = std::atoll(val());
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
-        else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
