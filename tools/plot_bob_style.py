@@ -12,24 +12,24 @@ from matplotlib.gridspec import GridSpec
 DEPTHS = ["1k", "2k", "4k", "8k", "16k"]
 X = list(range(len(DEPTHS)))
 
-# Phase 4.1 (f12ed04): Same-session median of 3 reps per depth, 256 output tokens, batch 1, greedy (--follow, --lookup 0),
-# q8_0/q8_0 KV, embedded blk.40 MTP (Q5_K), RTX 4070 Ti SUPER (16 GB, Windows).
+# Phase 4.1.1 (6a6c545): Interleaved median of 5 reps at 4k & 16k (3 reps at 1k, 2k, 8k), 256 output tokens, batch 1,
+# greedy (--follow, --lookup 0), q8_0/q8_0 KV, embedded blk.40 MTP (Q5_K), RTX 4070 Ti SUPER (16 GB, Windows).
 MTP_DATA = {
-    "InsanelyBiasedRusty_Strata": [147.2, 143.0, 143.8, 143.8, 142.8],
-    "PolyStrata":                 [137.2, 137.5, 127.8, 139.2, 139.5],
+    "InsanelyBiasedRusty_Strata": [141.2, 141.2, 136.4, 146.3, 143.0],
+    "PolyStrata":                 [126.0, 133.5, 123.9, 136.4, 135.3],
     "InsanelyBiasedStrata (old)": [107.3, 102.7,  91.3,  90.2,  95.7],
 }
 
 NODRAFT_DATA = {
-    "InsanelyBiasedRusty_Strata": [114.5, 111.2, 109.2, 110.3, 109.0],
-    "PolyStrata":                 [104.1, 103.8,  99.0, 103.5, 103.2],
+    "InsanelyBiasedRusty_Strata": [108.1, 104.2, 100.8, 102.7, 108.3],
+    "PolyStrata":                 [ 96.8, 100.4,  94.8, 100.0, 102.0],
     "InsanelyBiasedStrata (old)": [ 91.8,  83.6,  81.2,  84.9,  85.2],
 }
 
 # Total end-to-end wall clock (seconds, lower is better: load + prefill + 256 decode tokens)
 WALL_MTP_DATA = {
-    "InsanelyBiasedRusty_Strata": [ 9.09,  9.65,  9.77, 10.71, 12.90],
-    "PolyStrata":                 [10.17, 10.47, 10.89, 11.60, 13.54],
+    "InsanelyBiasedRusty_Strata": [ 9.52,  9.60, 10.26, 10.86, 13.17],
+    "PolyStrata":                 [10.67, 10.74, 11.47, 11.88, 13.72],
     "InsanelyBiasedStrata (old)": [10.10, 10.63, 12.80, 16.23, 23.33],
 }
 
@@ -41,14 +41,14 @@ STYLES = {
 
 # (Engine, commit, quant, kv, mode_label, values, lower_is_better, fmt)
 TABLE_ROWS = [
-    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [147.2, 143.0, 143.8, 143.8, 142.8], False, "{:.1f}"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [137.2, 137.5, 127.8, 139.2, 139.5], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [141.2, 141.2, 136.4, 146.3, 143.0], False, "{:.1f}"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [126.0, 133.5, 123.9, 136.4, 135.3], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [107.3, 102.7,  91.3,  90.2,  95.7], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [114.5, 111.2, 109.2, 110.3, 109.0], False, "{:.1f}"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [104.1, 103.8,  99.0, 103.5, 103.2], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [108.1, 104.2, 100.8, 102.7, 108.3], False, "{:.1f}"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [ 96.8, 100.4,  94.8, 100.0, 102.0], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [ 91.8,  83.6,  81.2,  84.9,  85.2], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [ 9.09,  9.65,  9.77, 10.71, 12.90], True,  "{:.2f}s"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.17, 10.47, 10.89, 11.60, 13.54], True,  "{:.2f}s"),
+    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [ 9.52,  9.60, 10.26, 10.86, 13.17], True,  "{:.2f}s"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.67, 10.74, 11.47, 11.88, 13.72], True,  "{:.2f}s"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.10, 10.63, 12.80, 16.23, 23.33], True,  "{:.2f}s"),
 ]
 
@@ -116,12 +116,12 @@ def main() -> None:
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.515, 0.502),
                ncol=3, frameon=False, fontsize=10.3, handlelength=2.6, columnspacing=2.4)
 
-    # Settings & Phase 4.1 highlights callout
-    fig.text(0.028, 0.452, "Benchmark controls & Phase 4.1 highlights (15-0 sweep over PolyStrata · >142 tok/s MTP up to 16k)",
-             fontsize=10.2, fontweight="bold", color="#111111", ha="left", va="top")
+    # Settings & Phase 4.1.1 highlights callout
+    fig.text(0.028, 0.452, "Phase 4.1.1 verified results (15-0 non-overlapping decode & wall-clock sweep vs PolyStrata · 149.3 tok/s 4k unfollowed w/ GPU picks)",
+             fontsize=10.0, fontweight="bold", color="#111111", ha="left", va="top")
     fig.text(0.028, 0.427,
              "default settings   --kv q8_0   --lookup 0   --follow     |     "
-             "MTP: 5/5 (+2.4% to +12.5%)   |   No-draft: 5/5 (+5.6% to +10.3%)   |   Wall clock: 5/5 (-0.64s to -1.12s)",
+             "MTP: 5/5 (+5.7% to +12.1%)   |   No-draft: 5/5 (+2.7% to +11.7%)   |   Wall clock: 5/5 (-0.55s to -1.21s)",
              fontsize=8.9, family="DejaVu Sans Mono", color="#333333", ha="left", va="top")
 
     # Summary table (9 rows across 3 grouped sections)
@@ -185,16 +185,16 @@ def main() -> None:
 
     # Footer (Bob style)
     fig.text(0.028, 0.018,
-             "Median of 3 reps per depth · 256 output tokens · batch 1 · greedy (--follow, --lookup 0) · "
-             "decode speed excludes prefill; wall clock includes load + prefill + 256 decode · bold = best per depth/metric · 1k = 1,024 tokens.",
-             fontsize=8.5, color="#6b7280", ha="left", va="bottom")
+             "Interleaved median (5 reps at 4k & 16k; 3 reps at 1k, 2k, 8k) · 256 output tokens · batch 1 · greedy (--follow, --lookup 0; GPU picks off under --follow) · "
+             "Rusty leads prefill at 1k-2k, Poly leads prefill at 4k-16k (~2-9%) · bold = best.",
+             fontsize=8.3, color="#6b7280", ha="left", va="bottom")
 
-    out_path = Path(r"C:\Users\Travis\bob-tree\projects\InsanelyBiasedRusty_Strata\runs\bench-qwen4-20261208\qwen4_rusty_vs_poly_phase4_1.png")
+    out_path = Path(r"C:\Users\Travis\bob-tree\projects\InsanelyBiasedRusty_Strata\runs\qwen4_rusty_vs_poly_phase4_1_1.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, facecolor="white")
     plt.close(fig)
 
-    art_path = Path(r"C:\Users\Travis\.gemini\antigravity\brain\f5451bf6-625f-4bfe-b069-a980d54577c5\qwen4_rusty_vs_poly_phase4_1.png")
+    art_path = Path(r"C:\Users\Travis\.gemini\antigravity\brain\f5451bf6-625f-4bfe-b069-a980d54577c5\qwen4_rusty_vs_poly_phase4_1_1.png")
     shutil.copy2(out_path, art_path)
     print(f"Saved: {out_path}")
     print(f"Copied: {art_path}")
