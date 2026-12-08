@@ -1,4 +1,42 @@
-# InsanelyBiased Strata
+# InsanelyBiasedRusty_Strata
+
+A Rust-powered fork of [InsanelyBiasedStrata](https://github.com/tyoung515-svg/InsanelyBiasedStrata) (which forks [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) → [PolyStrata](https://github.com/VecSzn/PolyStrata) → [Strata](https://github.com/Niko1221/Strata) — **five forks deep now**), replacing the C++/`llama.cpp` HTTP server, tokenizer, chat template engine, tool-call parsers, offline Python GGUF/benchmark tooling, and host control plane with a 7-crate Rust workspace while keeping the hand-tuned CUDA/PTX kernels (`strata-poly`) intact:
+
+- **Rust Workspace (`rust/crates/*`):**
+  - `strata-gguf`: Zero-copy mmap GGUF v2/v3 reader, writer, and multi-shard splicer supporting all GGML + Strata quant types (`Q2_0`, `NVFP4`, `MXFP4`, `TQ1_0`/`TQ2_0`, `IQ*`, `K`-quants).
+  - `strata-protocol`: Typed `GEN`/`GENI`/`STOP`/`QUIT`/`CACHE` engine line protocol, `SVE1` vision record codec, and async child process supervisor with Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) VRAM cleanup.
+  - `strata-tokenizer`: Native GGUF BPE/SentencePiece tokenizer (exact token-for-token parity with `llama.cpp`), `minijinja` chat templates (`tools/bailing_v3.jinja`, Qwen4, DeepSeek, Gemma 4), and fault-tolerant streaming `<think>` + tool-call parsers (Qwen XML, Bailing/GLM, DeepSeek DSML, Gemma 4).
+  - `strata-server`: Drop-in Rust `axum`/`tokio` OpenAI/SSE HTTP server (`6.46 MiB`, zero `llama.cpp` linkage) with `PictureCache`, vision worker swap support, and Prometheus `/metrics`.
+  - `strata-cli`: Fast native CLI (`6.44 MiB`) replacing Python offline tooling (`inspect`, `convert-dflash`, `gguf-check`, `profile-inspect/merge`, `bench-http`).
+  - `strata-host` + `strata-poly-sys`: Pure-Rust `Conversations` (prefix cache & LRU host parking), `SuffixDrafter`, `DraftPolicy`/`Guesses`, `Sampler` + `TokenConstraint` logit masking, and additive `strata_poly_core` C ABI (`src/poly/poly_c_api.h`).
+
+### Quick Start (Rust Stack + CUDA Engine)
+
+```powershell
+.\build.ps1 rust          # builds rust\target\release\strata-server.exe and strata-cli.exe
+.\build.ps1 rust-test     # runs all Rust workspace tests + Windows E2E HTTP gate
+.\build.ps1 rust-poly     # builds CUDA strata_poly_core + strata-poly.exe + Rust release workspace
+```
+
+### Measured Base-Model A/B: Old (`unbiased-strata.exe`) vs. New Rust (`strata-server.exe`) on RTX 4070 Ti SUPER 16 GB
+
+| Base Model | Frontend | RSS | `/tokenize` Parity | Math (`17*23`) | Tool Call (`get_weather`) | `bench-http` (3×64 stream) |
+|---|---|---:|---|---|---|---|
+| **Ling-3.0-tiny-Q6_K** (`bailingmoe3` + DFlash) | OLD (`unbiased-strata.exe`) | 59.3 MiB | 3/3 | `'391'` (`340.7 tok/s`) | `get_weather({"city":"Tokyo"})` | `300.4 tok/s` decode |
+| **Ling-3.0-tiny-Q6_K** (`bailingmoe3` + DFlash) | **NEW (`strata-server.exe`)** | **51.6 MiB** | **EXACT (3/3)** | **`'391'` (`351.4 tok/s`)** | **EXACT (`finish=tool_calls`)** | **`320.5 tok/s` decode** |
+| **Qwen4-35B-A3B-UD-IQ4_NL** (`qwen4exp`, 2 shards + MTP) | OLD (`unbiased-strata.exe`) | 88.3 MiB | 3/3 | `'391'` (`26.5 tok/s` cold) | `get_weather({"city":"Tokyo"})` | `104.8 tok/s` decode |
+| **Qwen4-35B-A3B-UD-IQ4_NL** (`qwen4exp`, 2 shards + MTP) | **NEW (`strata-server.exe`)** | **85.1 MiB** | **EXACT (3/3)** | **`'391'` (`57.5 tok/s`)** | **EXACT (`finish=tool_calls`)** | **`123.2 tok/s` decode** |
+
+Re-run the live A/B or looped-model smoke suites anytime:
+
+```powershell
+python tools\ab_old_vs_rust.py --models ling-base,qwen4-base
+python tools\smoke_rust_models.py --models ling,qwen4
+```
+
+---
+
+## Inherited from InsanelyBiased Strata
 
 A fork of [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) (which is a fork of [PolyStrata](https://github.com/VecSzn/PolyStrata), which is a fork of [Strata](https://github.com/Niko1221/Strata) — we're four forks deep now), adding:
 
