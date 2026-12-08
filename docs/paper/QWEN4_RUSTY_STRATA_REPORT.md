@@ -1,7 +1,7 @@
 # InsanelyBiasedRusty_Strata: Porting & Optimizing Qwen4-35B-A3B on a Single 16 GB Windows GPU
 
 **Date:** 2026-12-08  
-**Engine Checkpoint:** `InsanelyBiasedRusty_Strata` `main` @ `6a6c545` (tag `checkpoint-qwen4-phase4.1.1-20261208`)  
+**Engine Checkpoint:** `InsanelyBiasedRusty_Strata` `main` @ `0e32a97` (tag `checkpoint-qwen4-phase4.1.1-20261208`)  
 **Target Model:** `Qwen4-35B-A3B-UD-IQ4_NL` (`q8_0 / q8_0` KV cache, embedded Q5_K `blk.40` MTP drafter)  
 **Test Hardware:** Single NVIDIA RTX 4070 Ti SUPER (16 GB VRAM, `sm_89` Ada Lovelace) · Windows 11 · 16C/32T Desktop CPU  
 
@@ -115,14 +115,14 @@ Eliminating the 4 MB D2H logits copy per 4-token verify window adds **+5.6 tok/s
 - **Adaptive `halves_` Gating:** On 16 GB cards (~91–93% dynamic VRAM hit rate), splitting a 4-token verify window into two halves doubles host router syncs and breaks contiguous multi-layer CUDA graph fusion for minimal CPU overlap. Gating `halves_` off at low CPU-miss rates keeps whole-window CUDA graphs active while automatically re-enabling `pick_way()` on lower-VRAM GPUs or topic shifts.
 - **SSE2 Non-Temporal Streaming Stage Copy (`stage_copy.hpp`):** Uses `_mm_stream_si128` + `_mm_sfence` for staging and background swap copies into pinned memory so PCIe uploads do not evict hot CPU expert weights from L2/L3 cache.
 
-### Phase 4.1 (`f12ed04`) — Prefill & Audit Hardening
+### Phase 4.1 (`571fb65`) — Prefill & Audit Hardening
 - Vectorized 4-wide `int32_t` `load_v` in both split and batch Q8 QSA attention kernels (`qwen4_fused.cu`).
 - Staged-expert MMQ tile classes (`STRATA_POLY_STAGED_TILES=16,32,64`).
 - Prefill `lin(..., reuse_mqx)` across `lin_pair`, `run_gdn`, `run_qsa`, `qsa_store`, and `run_ple` (eliminating redundant `Mmq::quantize` passes on shared `xn_`).
 - Parallel pinned `grow_cache()` uploads using `workers_` + streaming stores, plus `draft()` redundant-sync trim and `--stage-rows < 32` VMM safety guard.
 
-### Phase 4.1.1 (`6a6c545`) — Adversarial Verification Fixes & The MTP Front-Pinning Breakthrough
-An independent code & benchmark verification pass (`runs/verify-phase4.1-20261208.md`) surfaced several real bugs and a hidden 16k MTP bottleneck that we fixed and re-verified:
+### Phase 4.1.1 (`0e32a97`) — Adversarial Verification Fixes & The MTP Front-Pinning Breakthrough
+An independent code & benchmark verification pass surfaced several real bugs and a hidden 16k MTP bottleneck that we fixed and re-verified:
 
 1. **Closed `grow_cache()` vs. `swap_st_` async race (Finding A):** `grow_cache()`'s parallel pinned uploads ran asynchronously on `st_` without syncing before `follow()` could hand a freshly grown slot to the background swap thread (`swap_st_`). Added `cudaStreamSynchronize(st_)` after the upload loop.
 2. **MTP Layer 40 Front-Pinning Breakthrough (Finding B):**
@@ -138,7 +138,7 @@ An independent code & benchmark verification pass (`runs/verify-phase4.1-2026120
 
 ## Verification Status & Honest Caveats
 
-### Automated & Parity Verification (All Passing at `6a6c545`)
+### Automated & Parity Verification (All Passing at `0e32a97`)
 - **`.\build.ps1 gpu-test`:** **PASS** — `poly_route_test`, `poly_norm_q8_test`, `poly_workers_test`, `poly_bailing_test`, **37/37** `poly_qwen4_test` (including both vectorized Q8 QSA kernels `q4_qsa_attend_q8_r3` and `_r20`), and all `test_bailingmoe3_parity.py` checks (`bailingmoe3` and `bailingmoe3_loop`).
 - **`.\build.ps1 rust-test`:** **PASS** — all Rust workspace crates (`strata-cli`, `strata-gguf`, `strata-host`, `strata-poly-sys`, `strata-protocol`, `strata-server`, `strata-tokenizer`) + `e2e_win`.
 - **Frozen Greedy Parity:** `STRATA_POLY_CARD_PICKS=1` vs. `0` is **bit-identical** at both 1k and 4k; 1k frozen `--no-draft` vs. MTP is **identical**.

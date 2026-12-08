@@ -1,8 +1,28 @@
 # InsanelyBiasedRusty_Strata
 
-A Rust-powered fork of [InsanelyBiasedStrata](https://github.com/tyoung515-svg/InsanelyBiasedStrata) (which forks [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) → [PolyStrata](https://github.com/VecSzn/PolyStrata) → [Strata](https://github.com/Niko1221/Strata) — **five forks deep now**), replacing the C++/`llama.cpp` HTTP server, tokenizer, chat template engine, tool-call parsers, offline Python GGUF/benchmark tooling, and host control plane with a 7-crate Rust workspace while keeping the hand-tuned CUDA/PTX kernels (`strata-poly`) intact:
+> **Shoutout to Discord member Eyegor:** This port happened because **Eyegor** suggested someone should try pushing the Qwen4 engine work forward when I initially doubted it would be worth the effort.
 
-- **Rust Workspace (`rust/crates/*`):**
+## TL;DR — Why Use `InsanelyBiasedRusty_Strata`?
+
+If you want to run **Qwen4-35B-A3B** (or **Ling-3.0-tiny** / looped-depth MoE models) on a **single 16 GB Windows GPU** with **zero Python runtime**, **zero `llama.cpp` server linkage**, and **100% lossless decoding**:
+
+- **15–0 non-overlapping decode & wall-clock sweep vs. `PolyStrata` (`1k–16k`):** **136.4–146.3 tok/s** MTP decode (**+5.7% to +12.1%**), **100.8–108.3 tok/s** no-draft decode (**+2.7% to +11.7%**), and **9.52s–13.17s** end-to-end wall clock (**−0.55s to −1.21s** faster at every depth, including **143.0 vs. 135.3 tok/s** at 16k).
+- **149.3 tok/s real-world greedy 4k MTP:** Unfollowed greedy generation enables GPU argmax verification (`eval_picks()`, eliminating the 4 MB D2H logits copy per verify window for an extra **+3.9%** over CPU picks).
+- **Up to 3.0× faster prefill & 1.6× faster decode than `InsanelyBiasedStrata (old)`:** 16k prefill jumps from **1,190 → 3,543 tok/s** and 16k wall clock drops from **23.33s → 13.17s** *(honest note: `PolyStrata` still leads prefill at 4k–16k by ~1.6%–9.8%; Rusty leads prefill at 1k–2k)*.
+- **Tiny native Rust control plane + hand-tuned CUDA/PTX engine:** Drop-in OpenAI/SSE `strata-server.exe` (`6.46 MiB`) and `strata-cli.exe` (`6.44 MiB`) with exact `llama.cpp` tokenizer parity, fault-tolerant streaming `<think>` + tool-call parsers, and Windows Job Object VRAM cleanup.
+- **Full modern MoE feature set:** `qwen4exp` + `qwen4exp_loop`, `bailingmoe3` + `bailingmoe3_loop`, 0-VRAM CPU Engram PLE, native Qwen4 Vision (`--mmproj`), quantized KV (`fp16|q8_0|q4_0|iq4_nl`), and GPU-graphed MTP / DFlash speculative drafting.
+
+![Qwen4-35B-A3B 4-panel benchmark chart (MTP Decode, No-Draft Decode, MTP Prefill PP, MTP Wall Clock)](docs/paper/qwen4_rusty_vs_poly_phase4_1_1_pp.png)
+
+📄 **Full benchmark & engineering write-up (methodology, ablations, lineage & credits):** [docs/paper/QWEN4_RUSTY_STRATA_REPORT.md](docs/paper/QWEN4_RUSTY_STRATA_REPORT.md)
+
+**Lineage & Credits:** Built on [InsanelyBiasedStrata](https://github.com/tyoung515-svg/InsanelyBiasedStrata) → [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) → [PolyStrata](https://github.com/VecSzn/PolyStrata) → [Strata](https://github.com/Niko1221/Strata), with Ada/Windows optimization ideas also credited to [Basalt](https://github.com/jesdga95/basalt) and [Adamant](https://github.com/nixcat-dev/adamant).
+
+---
+
+### Rust Workspace (`rust/crates/*`) & CUDA Engine (`strata-poly`)
+
+Replaces the C++/`llama.cpp` HTTP server, tokenizer, chat template engine, tool-call parsers, offline Python GGUF/benchmark tooling, and host control plane with a 7-crate Rust workspace while keeping the hand-tuned CUDA/PTX kernels (`strata-poly`) intact:
   - `strata-gguf`: Zero-copy mmap GGUF v2/v3 reader, writer, and multi-shard splicer supporting all GGML + Strata quant types (`Q2_0`, `NVFP4`, `MXFP4`, `TQ1_0`/`TQ2_0`, `IQ*`, `K`-quants).
   - `strata-protocol`: Typed `GEN`/`GENI`/`STOP`/`QUIT`/`CACHE` engine line protocol, `SVE1` vision record codec, and async child process supervisor with Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) VRAM cleanup.
   - `strata-tokenizer`: Native GGUF BPE/SentencePiece tokenizer (exact token-for-token parity with `llama.cpp`), `minijinja` chat templates (`tools/bailing_v3.jinja`, Qwen4, DeepSeek, Gemma 4), and fault-tolerant streaming `<think>` + tool-call parsers (Qwen XML, Bailing/GLM, DeepSeek DSML, Gemma 4).

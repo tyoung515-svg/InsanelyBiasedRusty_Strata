@@ -12,7 +12,7 @@ from matplotlib.gridspec import GridSpec
 DEPTHS = ["1k", "2k", "4k", "8k", "16k"]
 X = list(range(len(DEPTHS)))
 
-# Phase 4.1.1 (6a6c545): Interleaved median of 5 reps at 4k & 16k (3 reps at 1k, 2k, 8k), 256 output tokens, batch 1,
+# Phase 4.1.1 (0e32a97): Interleaved median of 5 reps at 4k & 16k (3 reps at 1k, 2k, 8k), 256 output tokens, batch 1,
 # greedy (--follow, --lookup 0), q8_0/q8_0 KV, embedded blk.40 MTP (Q5_K), RTX 4070 Ti SUPER (16 GB, Windows).
 MTP_DATA = {
     "InsanelyBiasedRusty_Strata": [141.2, 141.2, 136.4, 146.3, 143.0],
@@ -48,16 +48,16 @@ STYLES = {
 
 # (Engine, commit, quant, kv, mode_label, values, lower_is_better, fmt)
 TABLE_ROWS = [
-    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Decode (tok/s)", [141.2, 141.2, 136.4, 146.3, 143.0], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "0e32a97",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Decode (tok/s)", [141.2, 141.2, 136.4, 146.3, 143.0], False, "{:.1f}"),
     ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Decode (tok/s)", [126.0, 133.5, 123.9, 136.4, 135.3], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP Decode (tok/s)", [107.3, 102.7,  91.3,  90.2,  95.7], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "No-Draft (tok/s)",   [108.1, 104.2, 100.8, 102.7, 108.3], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "0e32a97",  "UD-IQ4_NL", "q8_0 / q8_0", "No-Draft (tok/s)",   [108.1, 104.2, 100.8, 102.7, 108.3], False, "{:.1f}"),
     ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "No-Draft (tok/s)",   [ 96.8, 100.4,  94.8, 100.0, 102.0], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "No-Draft (tok/s)",   [ 91.8,  83.6,  81.2,  84.9,  85.2], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Prefill (PP)",   [ 1046,  1882,  2626,  3236,  3543], False, "{:,.0f}"),
+    ("InsanelyBiasedRusty_Strata", "0e32a97",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Prefill (PP)",   [ 1046,  1882,  2626,  3236,  3543], False, "{:,.0f}"),
     ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Prefill (PP)",   [  948,  1839,  2668,  3542,  3889], False, "{:,.0f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP Prefill (PP)",   [  935,  1388,  1263,  1221,  1190], False, "{:,.0f}"),
-    ("InsanelyBiasedRusty_Strata", "6a6c545",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",       [ 9.52,  9.60, 10.26, 10.86, 13.17], True,  "{:.2f}s"),
+    ("InsanelyBiasedRusty_Strata", "0e32a97",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",       [ 9.52,  9.60, 10.26, 10.86, 13.17], True,  "{:.2f}s"),
     ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",       [10.67, 10.74, 11.47, 11.88, 13.72], True,  "{:.2f}s"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",       [10.10, 10.63, 12.80, 16.23, 23.33], True,  "{:.2f}s"),
 ]
