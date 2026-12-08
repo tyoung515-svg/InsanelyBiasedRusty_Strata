@@ -610,11 +610,11 @@ fn merge_template_kwargs(base: Option<&Value>, extra: Option<&Value>) -> Option<
 }
 
 fn map_finish_reason(raw: &str, has_tool_calls: bool, stop_matched: bool) -> String {
+    if has_tool_calls && (stop_matched || raw == "stop" || raw == "cancel") {
+        return "tool_calls".to_string();
+    }
     if stop_matched {
         return "stop".to_string();
-    }
-    if has_tool_calls && raw == "stop" {
-        return "tool_calls".to_string();
     }
     match raw {
         "length" => "length".to_string(),
