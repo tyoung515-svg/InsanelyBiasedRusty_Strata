@@ -1,6 +1,6 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean")]
+    [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean", "rust", "rust-test", "rust-poly")]
     [string]$Target = "poly",
 
     [string]$CudaArchs = "89",
@@ -72,6 +72,23 @@ try {
         return
     }
 
+    if ($Target -eq "rust" -or $Target -eq "rust-test") {
+        Import-MsvcEnv
+        $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
+        if ($Target -eq "rust") {
+            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+        } else {
+            Run-Checked cargo @("test", "--workspace", "--manifest-path", $manifest)
+            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+            $srv = Join-Path $RepoRoot "rust\target\release\strata-server.exe"
+            $vocab = Join-Path $RepoRoot "third_party\llama.cpp\models\ggml-vocab-qwen35.gguf"
+            if (Test-Path $vocab) {
+                Run-Checked python @("frontend\tests\e2e_win.py", $srv, $vocab)
+            }
+        }
+        return
+    }
+
     if (-not (Test-Path "third_party/llama.cpp/ggml/CMakeLists.txt")) {
         throw "third_party/llama.cpp is empty: run 'git submodule update --init' first"
     }
@@ -135,6 +152,11 @@ try {
 
     switch ($Target) {
         "poly"     { Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata") }
+        "rust-poly" {
+            Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata_poly_core", "strata-poly")
+            $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
+            Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
+        }
         "gpu-test" {
             Run-Checked cmake @("--build", $BuildDir, "-j", "$Jobs", "--target", "strata-poly", "unbiased-strata", "poly_route_test", "poly_norm_q8_test", "poly_workers_test", "poly_bailing_test", "poly_qwen4_test")
             Run-Checked "$BuildDir\bin\poly_route_test.exe" @()
