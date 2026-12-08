@@ -1416,8 +1416,8 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
     out[(static_cast<size_t>(qi) * n_head + h) * dim + d] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
 }
 
-template <bool IS_Q8, int G_MAX, bool G8 = false>
-__global__ void __launch_bounds__(256)
+template <bool IS_Q8, int G_MAX, bool G8 = false, bool VEC_V = false>
+__global__ void __launch_bounds__(256, 2)
 q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
@@ -1448,15 +1448,16 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     }
     __syncthreads();
 
-    float acc[G_MAX];
-#pragma unroll
-    for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
-
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
+    static_assert(!VEC_V || (IS_Q8 && G8), "VEC_V requires Q8 and G8");
     constexpr bool g8 = G8;
-    const bool vec_v = IS_Q8 && g8 && (dim == 256);
-    float acc4[8][4];
-    if (vec_v) {
+    float acc[VEC_V ? 1 : G_MAX];
+    if constexpr (!VEC_V) {
+#pragma unroll
+        for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
+    }
+    float acc4[VEC_V ? 8 : 1][4];
+    if constexpr (VEC_V) {
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
             acc4[h][0] = 0.0f;
@@ -1465,8 +1466,8 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             acc4[h][3] = 0.0f;
         }
     }
-    float qr[8][8];
-    if constexpr (g8) {
+    float qr[(g8 && !VEC_V) ? 8 : 1][8];
+    if constexpr (g8 && !VEC_V) {
         const int d0 = lane * 8;
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
@@ -1496,8 +1497,15 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                     load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
 #pragma unroll
                     for (int h = 0; h < 8; ++h) {
-                        dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
-                                  k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+                        if constexpr (VEC_V) {
+                            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
+                            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
+                            dot[h] += k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                                      k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                        } else {
+                            dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
+                                      k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+                        }
                     }
                 }
                 const bool b16 = (lane & 16) != 0;
@@ -1567,7 +1575,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         }
         __syncthreads();
 
-        if (vec_v) {
+        if constexpr (VEC_V) {
             const int cg = tid >> 6;
             const int dq = tid & 63;
             const int d0 = dq * 4;
@@ -1636,7 +1644,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         __syncthreads();
     }
 
-    if (vec_v) {
+    if constexpr (VEC_V) {
         const int cg = tid >> 6;
         const int dq = tid & 63;
         const int d0 = dq * 4;
@@ -2041,12 +2049,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     } else {
         const dim3 blocks(n_kv, rows);
         if (G == 8) {
-            if (is_q8)
-                q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+            if (is_q8 && dim == 256)
+                q4_qsa_attend_batch_kernel<true, 8, true, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+            else if (is_q8)
+                q4_qsa_attend_batch_kernel<true, 8, true, false><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
             else
-                q4_qsa_attend_batch_kernel<false, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                q4_qsa_attend_batch_kernel<false, 8, true, false><<<blocks, 256, 0, cs(stream)>>>(
                     q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
         } else if (is_q8) {

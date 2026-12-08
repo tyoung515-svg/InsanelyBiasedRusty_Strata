@@ -728,7 +728,7 @@ protected:
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     double win_miss_ema_ = -1.0; ///< EMA of CPU-miss fraction across windows (gates halves_ adaptively)
-    int64_t win_prev_gpu_ = 0, win_prev_cpu_ = 0;
+    bool halves_gated_ = false;  ///< hysteresis latch: true when low CPU-miss fraction suppresses halves_
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr; ///< greedy argmax per row: VRAM and pinned (eval_picks())
     bool eval_picks_ = false;                           ///< next eval(n=1) or window() writes h_picks_ instead of full logits

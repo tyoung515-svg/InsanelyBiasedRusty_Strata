@@ -180,7 +180,19 @@ int32_t strata_poly_eval(strata_poly_engine_t* engine, const int32_t* tokens, in
 }
 
 const float* strata_poly_logits(const strata_poly_engine_t* engine) {
-    return (engine && engine->inner) ? engine->inner->logits() : nullptr;
+    if (!engine || !engine->inner) {
+        set_error("null engine");
+        return nullptr;
+    }
+    try {
+        return engine->inner->logits();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("unknown error");
+        return nullptr;
+    }
 }
 
 int32_t strata_poly_max_window(const strata_poly_engine_t* engine) {
@@ -196,7 +208,23 @@ int32_t strata_poly_window(strata_poly_engine_t* engine, const int32_t* tokens, 
 }
 
 const float* strata_poly_logits_of(const strata_poly_engine_t* engine, int32_t i) {
-    return (engine && engine->inner) ? engine->inner->logits_of(i) : nullptr;
+    if (!engine || !engine->inner) {
+        set_error("null engine");
+        return nullptr;
+    }
+    if (i < 0) {
+        set_error("negative logit row index");
+        return nullptr;
+    }
+    try {
+        return engine->inner->logits_of(i);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("unknown error");
+        return nullptr;
+    }
 }
 
 int32_t strata_poly_keep(strata_poly_engine_t* engine, int32_t n) {

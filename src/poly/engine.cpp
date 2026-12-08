@@ -1291,7 +1291,7 @@ void Engine::fill_expert_cache() {
     };
     std::vector<Cand> cands;
     std::vector<size_t> sizes;   // the slot sizes there are; a layer's place among them is its trade number
-    size_t all = 0;
+    size_t all = 0, mtp_bytes = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
         if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
@@ -1305,6 +1305,7 @@ void Engine::fill_expert_cache() {
                                      size_t(8));
         const size_t bytes = (2 * L.gu_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
+        if (draft_ && il == n_layer_) mtp_bytes = (size_t) n_expert_ * bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
         slot_max_ = std::max(slot_max_, bytes);
@@ -1341,15 +1342,31 @@ void Engine::fill_expert_cache() {
     }
     zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
     // Which experts is by value; where they go is by layer, a layer's side by side in the experts' order.
+    // When MTP drafting is active and the arena comfortably holds the draft layer (>= 2x its size), pin all
+    // n_expert_ draft-layer slots and place them at offset 0 of exp_ so tail cuts in shrink_cache() never evict
+    // the draft layer off the GPU-routed draft_graphs_ path.
     std::vector<Cand> taken;
     size_t room = arena;
+    const bool pin_mtp = draft_ && mtp_bytes > 0 && arena >= 2 * mtp_bytes;
+    if (pin_mtp) {
+        for (const Cand& c : cands) {
+            if (c.il != n_layer_ || c.bytes > room) continue;
+            room -= c.bytes;
+            taken.push_back(c);
+        }
+    }
     for (const Cand& c : cands) {
+        if (pin_mtp && c.il == n_layer_) continue;
         if (c.bytes > room) continue;   // a smaller expert of another layer may still fit
         room -= c.bytes;
         taken.push_back(c);
     }
-    std::sort(taken.begin(), taken.end(),
-              [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    std::sort(taken.begin(), taken.end(), [this](const Cand& a, const Cand& b) {
+        const bool am = draft_ && a.il == n_layer_;
+        const bool bm = draft_ && b.il == n_layer_;
+        if (am != bm) return am;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    });
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
@@ -1506,6 +1523,7 @@ int Engine::grow_cache(size_t bytes) {
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
     struct Cand {
         int il, e;
+        bool pri;
         double value;
     };
     std::vector<Cand> cands;
@@ -1517,7 +1535,7 @@ int Engine::grow_cache(size_t bytes) {
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
             double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
             if (draft_ && il == n_layer_ && used < 1.0) used = 1.0;
-            cands.push_back({il, e, used / (double) L.slot_bytes});
+            cands.push_back({il, e, false, used / (double) L.slot_bytes});
         }
     }
     if (cands.empty()) return 0;
@@ -1527,8 +1545,15 @@ int Engine::grow_cache(size_t bytes) {
     }
     if (arena_.mapped < exp_at_ + kTail) return 0;
     zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
-    std::stable_sort(cands.begin(), cands.end(),
-                     [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+    if (draft_ && n_layer_ < (int) layers_.size() && layers_[(size_t) n_layer_].trade >= 0 &&
+        arena_.mapped >= 2 * (size_t) n_expert_ * layers_[(size_t) n_layer_].slot_bytes) {
+        for (Cand& c : cands)
+            if (c.il == n_layer_) c.pri = true;
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.pri != b.pri) return a.pri;
+        return a.value != b.value ? a.value > b.value : a.e < b.e;
+    });
     std::vector<Cand> taken;
     size_t room = arena_.mapped - kTail - exp_at_;
     for (const Cand& c : cands) {
@@ -1590,6 +1615,8 @@ int Engine::grow_cache(size_t bytes) {
             ck(cudaEventRecord(left, cs(st_)), "the expert cache");
             ti = tj;
         }
+        // Order freshly grown expert slots ahead of any subsequent swap_st_ upload from follow().
+        ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     } else {
         for (const Cand& c : taken) {
             Layer& L = layers_[(size_t) c.il];
@@ -1805,8 +1832,9 @@ void Engine::follow(int written) {
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
-        // Keep fully-cached GPU-routable main layers intact so they stay on the sync-free moe_card() + graph path.
-        const bool keep_full = il < n_layer_ && L.moe && L.card != 0 && !L.slot.empty() &&
+        // Keep fully-cached GPU-routable layers (including the MTP draft layer) intact so they stay on the sync-free
+        // moe_card() + graph path.
+        const bool keep_full = L.moe && L.card != 0 && !L.slot.empty() &&
                                std::all_of(L.slot.begin(), L.slot.end(), [](const uint8_t* p) { return p != nullptr; });
         Pick* in = in_.data() + (size_t) L.trade * most;
         Pick* out = out_.data() + (size_t) L.trade * most;
@@ -2062,7 +2090,7 @@ void Engine::load_drafter() {
 // Per-token buffers hold buf_rows_ tokens, row after row.
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
-    const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
+    const size_t ff = std::max(n, (size_t) kSumRows) * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
     r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (buf_rows_ >= kStageRows && read_rows_ > rows_ ? 2 : 1) *
               n * n_embd_);
@@ -4013,16 +4041,17 @@ void Engine::window(const int32_t* tokens, int t) {
         } else {
             if (win_miss_ema_ < 0.0) {
                 const int64_t total_ex = std::max<int64_t>(1, (int64_t) n_moe_ * (int64_t) n_expert_);
-                // Power-law routing means >= 50% resident yields ~10% runtime miss rate; start below 0.25 and let
+                // Power-law routing means >= 50% resident yields ~10% runtime miss rate; start gated and let
                 // live d_cpu/(d_gpu+d_cpu) observations adapt upward automatically if misses ever rise.
-                win_miss_ema_ = (cached_ * 2 >= total_ex) ? 0.10 : 0.50;
-                win_prev_gpu_ = stats_.gpu_experts;
-                win_prev_cpu_ = stats_.cpu_experts;
+                halves_gated_ = (cached_ * 2 >= total_ex);
+                win_miss_ema_ = halves_gated_ ? 0.10 : 0.50;
             }
-            // Adaptive miss-rate gate: when CPU-expert miss fraction is low (< 25%), halves_ breaks contiguous
-            // full-VRAM CUDA graph fusion and doubles attention/GDN/HC/router bandwidth for minimal CPU overlap.
-            // If miss rate rises (low-VRAM cards, topic shift, or VRAM pressure), pick_way() automatically engages.
-            if (win_miss_ema_ < 0.25) {
+            // Adaptive miss-rate gate with hysteresis (< 0.20 gates off, > 0.30 re-enables pick_way()):
+            // when CPU-expert miss fraction is low, halves_ breaks contiguous full-VRAM CUDA graph fusion
+            // and doubles attention/GDN/HC/router bandwidth for minimal CPU overlap.
+            if (win_miss_ema_ < 0.20) halves_gated_ = true;
+            else if (win_miss_ema_ > 0.30) halves_gated_ = false;
+            if (halves_gated_) {
                 halves_ = false;
                 timed = false;
             } else {
@@ -4030,6 +4059,8 @@ void Engine::window(const int32_t* tokens, int t) {
             }
         }
     }
+    const int64_t win_gpu0 = stats_.gpu_experts;
+    const int64_t win_cpu0 = stats_.cpu_experts;
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
@@ -4046,10 +4077,8 @@ void Engine::window(const int32_t* tokens, int t) {
     windowed_ = false;
     snap_bits_ = 0;
     if (win_miss_ema_ >= 0.0) {
-        const int64_t dg = stats_.gpu_experts - win_prev_gpu_;
-        const int64_t dc = stats_.cpu_experts - win_prev_cpu_;
-        win_prev_gpu_ = stats_.gpu_experts;
-        win_prev_cpu_ = stats_.cpu_experts;
+        const int64_t dg = stats_.gpu_experts - win_gpu0;
+        const int64_t dc = stats_.cpu_experts - win_cpu0;
         if (dg + dc > 0) win_miss_ema_ = 0.75 * win_miss_ema_ + 0.25 * ((double) dc / (double) (dg + dc));
     }
     std::copy(tokens, tokens + t, win_tok_);
