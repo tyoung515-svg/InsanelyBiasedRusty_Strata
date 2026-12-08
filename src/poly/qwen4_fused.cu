@@ -7,6 +7,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -1948,6 +1949,178 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
     }
     launched("q4_qsa_attend");
+}
+
+// =================================================================================================
+// 5. DiffLing In-Model Self-Drafting & Draft-Only Shared Expert Kernels
+// =================================================================================================
+
+namespace {
+
+__global__ void q4_fill_mask_embed_kernel(float* __restrict__ dst, const float* __restrict__ mask_embed,
+                                          int hc_dim, int src_dim, int rows) {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hc_dim);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+         idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const int col = static_cast<int>(idx % static_cast<size_t>(hc_dim));
+        dst[idx] = mask_embed[col % src_dim];
+    }
+}
+
+__global__ void q4_rms_weightless_kernel(const float* __restrict__ x, float* __restrict__ y,
+                                         int dim, float eps) {
+    __shared__ float s_sum[8];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP - 1);
+    const int wid = tid >> 5;
+    const int n_warps = blockDim.x >> 5;
+    const float* xr = x + static_cast<size_t>(t) * dim;
+    float* yr = y + static_cast<size_t>(t) * dim;
+
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float v = xr[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) s_sum[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) s_sum[0] = rsqrtf(tot / float(dim) + eps);
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+    for (int i = tid; i < dim; i += blockDim.x) yr[i] = xr[i] * inv;
+}
+
+__global__ void q4_diff_mixer_apply_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                           const float* __restrict__ g, const uint8_t* __restrict__ valid,
+                                           int x_dim, int y_dim, float eps) {
+    __shared__ float s_y[8];
+    __shared__ float s_x[8];
+    const int t = blockIdx.x;
+    const int c = blockIdx.y;
+    if (valid && valid[t] == 0) return;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP - 1);
+    const int wid = tid >> 5;
+    const int n_warps = blockDim.x >> 5;
+    const float* yr = y + static_cast<size_t>(t) * y_dim;
+    float* xr = x + static_cast<size_t>(t) * x_dim + static_cast<size_t>(c) * y_dim;
+
+    float y_ss = 0.0f, x_ss = 0.0f;
+    for (int i = tid; i < y_dim; i += blockDim.x) {
+        const float yv = yr[i];
+        const float xv = xr[i];
+        y_ss = fmaf(yv, yv, y_ss);
+        x_ss = fmaf(xv, xv, x_ss);
+    }
+    y_ss = warp_sum(y_ss);
+    x_ss = warp_sum(x_ss);
+    if (lane == 0) {
+        s_y[wid] = y_ss;
+        s_x[wid] = x_ss;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float yt = (lane < n_warps) ? s_y[lane] : 0.0f;
+        float xt = (lane < n_warps) ? s_x[lane] : 0.0f;
+        yt = warp_sum(yt);
+        xt = warp_sum(xt);
+        if (lane == 0) s_y[0] = rsqrtf(yt / float(y_dim) + eps) * sqrtf(xt / float(y_dim));
+    }
+    __syncthreads();
+    const float scale = s_y[0];
+    for (int i = tid; i < y_dim; i += blockDim.x) {
+        xr[i] = fmaf(tanhf(g[i]), yr[i] * scale, xr[i]);
+    }
+}
+
+__global__ void q4_broadcast_route_kernel(int32_t* __restrict__ ids, float* __restrict__ w, int n_used, int rows) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = (rows - 1) * n_used;
+    if (idx >= total) return;
+    const int r = 1 + idx / n_used;
+    const int k = idx % n_used;
+    ids[r * n_used + k] = ids[k];
+    w[r * n_used + k] = w[k];
+}
+
+__global__ void q4_qsa_append_block_kernel(int32_t* __restrict__ sel_ids, int32_t* __restrict__ sel_count,
+                                           int sel_stride, int32_t block_start, int block_len, int rows) {
+    const int t = blockIdx.x;
+    const int j = threadIdx.x;
+    if (t >= rows || j >= block_len) return;
+    const int c = sel_count[t];
+    sel_ids[static_cast<size_t>(t) * sel_stride + c + j] = block_start + j;
+    __syncthreads();
+    if (j == 0) sel_count[t] = c + block_len;
+}
+
+}  // namespace
+
+void q4_fill_mask_embed(float* dst, const float* mask_embed, int hc_dim, int src_dim, int rows, void* stream) {
+    if (rows <= 0 || hc_dim <= 0) return;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hc_dim);
+    const int blocks = std::min(grid_div(total, 256), 1024);
+    q4_fill_mask_embed_kernel<<<blocks, 256, 0, cs(stream)>>>(dst, mask_embed, hc_dim, src_dim, rows);
+    launched("q4_fill_mask_embed");
+}
+
+void q4_rms_weightless(const float* x, float* y, int dim, int rows, float eps, void* stream) {
+    if (rows <= 0 || dim <= 0) return;
+    q4_rms_weightless_kernel<<<rows, 256, 0, cs(stream)>>>(x, y, dim, eps);
+    launched("q4_rms_weightless");
+}
+
+void q4_diff_mixer_apply(float* x, const float* y, const float* g, const uint8_t* valid,
+                         int x_dim, int y_dim, int rows, float eps, void* stream) {
+    if (rows <= 0 || x_dim <= 0 || y_dim <= 0) return;
+    const int n_streams = x_dim / y_dim;
+    q4_diff_mixer_apply_kernel<<<dim3(rows, n_streams), 256, 0, cs(stream)>>>(x, y, g, valid, x_dim, y_dim, eps);
+    launched("q4_diff_mixer_apply");
+}
+
+void q4_lora_add(void* blas, const float* x, const float* A, const float* B, float* tmp, float* y,
+                 int in_f, int rank, int out_f, int rows, float scale, void* stream) {
+    if (rows <= 0 || rank <= 0 || !A || !B) return;
+    auto handle = static_cast<cublasHandle_t>(blas);
+    cublasSetStream(handle, cs(stream));
+    const float one = 1.0f, zero = 0.0f;
+    // Row-major: tmp[rows, rank] = x[rows, in_f] @ A[rank, in_f]^T
+    // Col-major: tmp^T[rank, rows] = A_col[in_f, rank]^T @ x^T[in_f, rows]
+    cublasStatus_t st = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    rank, rows, in_f,
+                                    &one, A, in_f, x, in_f,
+                                    &zero, tmp, rank);
+    if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("q4_lora_add: cublasSgemm A failed");
+    // Row-major: y[rows, out_f] += scale * tmp[rows, rank] @ B[out_f, rank]^T
+    // Col-major: y^T[out_f, rows] += scale * B_col[rank, out_f]^T @ tmp^T[rank, rows]
+    st = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                     out_f, rows, rank,
+                     &scale, B, rank, tmp, rank,
+                     &one, y, out_f);
+    if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("q4_lora_add: cublasSgemm B failed");
+}
+
+void q4_broadcast_route(int32_t* ids, float* w, int n_used, int rows, void* stream) {
+    if (rows <= 1 || n_used <= 0) return;
+    const int total = (rows - 1) * n_used;
+    q4_broadcast_route_kernel<<<grid_div(static_cast<size_t>(total), 128), 128, 0, cs(stream)>>>(ids, w, n_used, rows);
+    launched("q4_broadcast_route");
+}
+
+void q4_qsa_append_block(int32_t* sel_ids, int32_t* sel_count, int sel_stride,
+                         int32_t block_start, int block_len, int rows, void* stream) {
+    if (rows <= 0 || block_len <= 0) return;
+    const int threads = std::max(32, ((block_len + 31) / 32) * 32);
+    q4_qsa_append_block_kernel<<<rows, threads, 0, cs(stream)>>>(sel_ids, sel_count, sel_stride, block_start,
+                                                                 block_len, rows);
+    launched("q4_qsa_append_block");
 }
 
 }  // namespace strata::poly
