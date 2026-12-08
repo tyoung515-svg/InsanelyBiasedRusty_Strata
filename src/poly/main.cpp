@@ -1050,6 +1050,8 @@ void usage() {
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "  --draft-head-q4        pack a planar Q4_0 copy of the draft LM head for faster drafting (lossless)\n"
+                 "  --draft-vocab-file F   curated little-endian int32 draft vocabulary token ID list\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -1174,6 +1176,8 @@ int main(int argc, char** argv) {
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
+        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
+        else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());

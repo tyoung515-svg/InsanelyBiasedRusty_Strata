@@ -1623,8 +1623,8 @@ void Engine::load(const Options& o) {
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.stage_rows < 1 || opt_.stage_rows > kStageRows)
         throw std::runtime_error("--stage-rows takes 1 to " + std::to_string(kStageRows));
-    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 64)
-        throw std::runtime_error("0 to 64 experts can be on their way into the cache at a time");
+    if (opt_.expert_swaps < 0 || opt_.expert_swaps > 256)
+        throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time");
     if (opt_.window < 0 || opt_.window > 8)
         throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
@@ -2341,13 +2341,15 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, kernels::native_q8_1_bytes(n_embd_), n_used_, g_,
                                    2 * (size_t) n_ff_exp_};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
+    const bool fused_swiglu_q8 = swiglu_q8_ && !gelu_ && (n_ff_exp_ % 32 == 0);
     if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_);
+    else if (fused_swiglu_q8) swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_);
     else swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_);
-    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+    if (!fused_swiglu_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
     const kernels::MmvqIds down{table, d_ids_, 2 * L.gu_bytes, q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
-    moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+    if (!moe_sum_later(L, n)) moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;
 }
 
@@ -2474,11 +2476,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     });
     count_.assign((size_t) n_expert_, 0);
     const bool answer = n < kStageRows;   // an answer's window through this path (--stage-rows), not a prompt batch
+    const float rw = answer ? 1.f : (16.0f / float(std::max(n, 16)));
     for (int i = 0; i < rr; ++i) {
-        ++count_[(size_t) ids_[(size_t) i]];
-        ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
-        // what moe() counts for follow(): the cache keeps trading for the experts the answer uses
-        if (answer && n_swap_ > 0) recent_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
+        const size_t e = (size_t) ids_[(size_t) i];
+        ++count_[e];
+        const size_t idx = (size_t) il * n_expert_ + e;
+        ++use_[idx];
+        // what moe() counts for follow(): both answers and prompt batches warm the expert cache
+        if (n_swap_ > 0 && !freeze_experts_) recent_[idx] += rw;
     }
     // Options::tail_skip, as moe() applies it to the calls that went through it before --stage-rows was lowered: an
     // expert outside VRAM that every token of the window ranks at tail_skip or later is left out.  Its rows keep no
@@ -3005,9 +3010,11 @@ void Engine::run(const int32_t* tokens, int n) {
                             Layer& L = layers_[(size_t) st.il];
                             layer_head(L, st.il, n);
                             if (L.moe) {
+                                in_card_moe_ = true;
                                 moe_shared(L, st.il, n);
                                 moe_card(L, st.il, n);
                                 layer_tail(L, st.il, n);
+                                in_card_moe_ = false;
                             }
                             if (st.layer_done) on_loop_layer_done(st.il, st.pass, n);
                         }
@@ -3139,6 +3146,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
             moe_rows(L, il, n);
         } else {
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            const bool will_card = card && L.full_cached && L.card != 0 &&
+                                   kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                   kernels::native_mmvq_ids_supported((int) L.d_type);
+            in_card_moe_ = will_card;
             if (step_replay) replayed(L.shared, rec, [&] { moe_shared(L, il, n); });
             else moe_shared(L, il, n);
             if (card && L.full_cached && L.card == 1 && step_replay) {
@@ -3146,12 +3157,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                 stats_.gpu_experts += n * n_used_;
             } else if (card && L.full_cached && moe_card(L, il, n)) {
                 stats_.gpu_experts += n * n_used_;
-            } else if (moe(L, il, n)) {
-                moe_add(n);
+            } else {
+                in_card_moe_ = false;
+                if (moe(L, il, n)) moe_add(n);
             }
         }
         if (step_replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
         else layer_tail(L, il, n);
+        in_card_moe_ = false;
     };
     if (!has_loop()) {
         for (int il = lo_; il < hi_; ++il) step_layer(il);
@@ -3236,6 +3249,7 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     OnCard here(device_, split_);
     run(tokens, n);
+    if (n >= kStageRows && n_swap_ > 0 && !freeze_experts_ && !all_cached()) follow(1);
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
@@ -3335,7 +3349,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || has_loop() || has_ple()) {
+    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead || has_loop()) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -3436,9 +3450,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 tok_ = tokens + call.at;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
                 if (il < n_layer_) {
+                    on_read_layer_call(il, tokens + call.at, pos0 + call.at, call.m);
                     layer(il, call.m);
                 } else {
-                    output_rows(0, call.m, hn_ + n_embd_);
+                    output_rows(0, call.m, draft_hidden_floats() > (size_t) n_embd_ ? nullptr : hn_ + n_embd_);
                     draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
                     ++read_draft_calls_;
                 }
@@ -3494,6 +3509,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     pos_ = pos0 + n;
     stats_.tokens += n;
+    if (n_swap_ > 0 && !freeze_experts_ && !all_cached()) follow(1);
     return true;
 }
 
@@ -3697,10 +3713,12 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         return cached_tok;
     }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
-    draft_step(token, i);
-    // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
-    // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    if (!draft_step_pick(token, i)) {
+        draft_step(token, i);
+        // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
+        // where the block is unsure, four times what the block takes.
+        likeliest(logits_, draft_rows(), h_guess_, st_);
+    }
     ck(cudaStreamSynchronize(cs(st_)), "draft");
     if (i == 0) {
         ahead_pos_ = pos_;

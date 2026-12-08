@@ -1,6 +1,9 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -937,6 +940,33 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     const float g = fminf(row[i], limit);
     const float u = fminf(fmaxf(row[n + i], -limit), limit);
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
+}
+
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "q8_1 block");
+
+__global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
+                                            float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float g = fminf(row[i], limit);
+    const float u = fminf(fmaxf(row[n + i], -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(h, d, amax);
+    const size_t idx = size_t(blockIdx.y) * n + i;
+    q8[idx >> 5].qs[idx & 31] = q;
+    if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
 __device__ __forceinline__ float gelu(float x) {
@@ -2510,6 +2540,13 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit);
 }
 
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, static_cast<Q81Block*>(q8), n,
+                                                                                 limit);
+}
+
 void geglu(const float* gate, const float* up, float* out, int n, void* stream) {
     geglu_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(gate, up, out, n);
 }
@@ -2821,3 +2858,5 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
 }
 
 }  // namespace strata::poly
+
+#include "draft_head_q4.cuh"

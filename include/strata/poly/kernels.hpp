@@ -125,6 +125,8 @@ void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stri
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream);
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream);
+/// Fused swiglu_clamp_rows + Q8_1 quantization directly into q8 (n % 32 == 0).
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream);
 /// out = gelu(gate) * up, with the tanh form of GELU that ggml's CUDA backend computes.
 void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 /// geglu for rows that each hold n gate values and then n up values; out has n values a row.

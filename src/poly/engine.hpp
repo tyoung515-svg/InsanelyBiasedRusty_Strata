@@ -54,9 +54,8 @@ struct Options {
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
     // that the expert cache, and so decoding, does without.
     int prompt_batch = 1024;      ///< prompt tokens one eval() takes; the scratch is about 1.4 MiB of VRAM a token
-    int stage_mib = 2048;         ///< the buffer the experts that are not cached pass through: by default about
-                                  ///< what a layer of Q2_K experts leaves out of the cache, and never more than
-                                  ///< a layer's experts take
+    int stage_mib = 192;          ///< the buffer the experts that are not cached pass through (default 192 MiB:
+                                  ///< fits a layer's uncached experts in one round for layer-major read() reuse)
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -72,7 +71,7 @@ struct Options {
     bool stage_overlap = false;   ///< opt-in: copy a single staging round under the cached experts' kernels
     bool mmq_tab = false;         ///< opt-in: a layer's cached experts in launches of up to Mmq::kTab wherever their slots lie,
                                   ///< when that is fewer launches than one per run of adjacent slots
-    int expert_swaps = 64;        ///< experts on their way into the cache at a time while an answer is written, each
+    int expert_swaps = 192;       ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded
     bool stay_near = true;        ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
@@ -84,6 +83,8 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    bool draft_head_q4 = false;   ///< opt-in: planar Q4_0 dp4a draft LM head (leaves target output.weight untouched)
+    std::string draft_vocab_file; ///< opt-in: raw little-endian int32 curated draft vocabulary token ID list
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -341,6 +342,12 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// Optional combined draft_step + argmax/prob pick into h_guess_ (allows capturing likeliest inside the draft graph
+    /// and remapping curated draft vocab IDs). Returns false to fall back to draft_step() + likeliest().
+    virtual bool draft_step_pick(int32_t token, int i) {
+        (void) token; (void) i;
+        return false;
+    }
     /// Optional fast path for parallel block drafters (e.g. DFlash) that compute and cache all guesses on i == 0.
     virtual bool draft_cached(int32_t token, int i, int32_t* out_tok, float* out_prob) {
         (void) token; (void) i; (void) out_tok; (void) out_prob;
@@ -386,6 +393,8 @@ protected:
     }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
+    /// True when the architecture fuses moe_sum() into layer_tail() (e.g. q4_moe_combine_gr_write on moe_card() path).
+    virtual bool moe_sum_later(const Layer& L, int n) const { (void) L; (void) n; return false; }
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);
@@ -451,6 +460,9 @@ protected:
     /// Architectures with per-layer token embeddings (e.g. qwen4exp Engram PLE) receive each call's tokens before layers run.
     virtual bool has_ple() const { return false; }
     virtual void on_run_tokens(const int32_t* tokens, int64_t pos, int n) { (void) tokens, (void) pos, (void) n; }
+    virtual void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) {
+        (void) il, (void) tokens, (void) pos, (void) n;
+    }
     virtual void on_reset() {}
     virtual void on_copy_seq(int from, int to) { (void) from, (void) to; }
 
@@ -610,6 +622,8 @@ protected:
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half
     float rms_eps_ = 0;
     bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
+    bool swiglu_q8_ = false;  ///< moe_card() fuses swiglu_clamp_rows + Q8_1 quantization directly into q8_
+    bool in_card_moe_ = false;///< true only during Engine::run() / draft_step() when moe_card() is active for this layer
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
