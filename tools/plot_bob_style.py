@@ -12,24 +12,24 @@ from matplotlib.gridspec import GridSpec
 DEPTHS = ["1k", "2k", "4k", "8k", "16k"]
 X = list(range(len(DEPTHS)))
 
-# Phase 4 (4948192): Same-session median of 3 reps per depth, 256 output tokens, batch 1, greedy (--follow, --lookup 0),
+# Phase 4.1 (f12ed04): Same-session median of 3 reps per depth, 256 output tokens, batch 1, greedy (--follow, --lookup 0),
 # q8_0/q8_0 KV, embedded blk.40 MTP (Q5_K), RTX 4070 Ti SUPER (16 GB, Windows).
 MTP_DATA = {
-    "InsanelyBiasedRusty_Strata": [142.4, 139.3, 138.6, 134.0, 132.7],
-    "PolyStrata":                 [134.6, 125.9, 125.7, 130.6, 132.5],
+    "InsanelyBiasedRusty_Strata": [147.2, 143.0, 143.8, 143.8, 142.8],
+    "PolyStrata":                 [137.2, 137.5, 127.8, 139.2, 139.5],
     "InsanelyBiasedStrata (old)": [107.3, 102.7,  91.3,  90.2,  95.7],
 }
 
 NODRAFT_DATA = {
-    "InsanelyBiasedRusty_Strata": [110.2, 103.8, 104.7, 107.0, 106.8],
-    "PolyStrata":                 [103.8,  98.5,  94.9,  99.5, 102.0],
+    "InsanelyBiasedRusty_Strata": [114.5, 111.2, 109.2, 110.3, 109.0],
+    "PolyStrata":                 [104.1, 103.8,  99.0, 103.5, 103.2],
     "InsanelyBiasedStrata (old)": [ 91.8,  83.6,  81.2,  84.9,  85.2],
 }
 
 # Total end-to-end wall clock (seconds, lower is better: load + prefill + 256 decode tokens)
 WALL_MTP_DATA = {
-    "InsanelyBiasedRusty_Strata": [ 9.66,  9.93, 10.28, 11.29, 13.33],
-    "PolyStrata":                 [10.54, 10.95, 11.50, 12.07, 13.80],
+    "InsanelyBiasedRusty_Strata": [ 9.09,  9.65,  9.77, 10.71, 12.90],
+    "PolyStrata":                 [10.17, 10.47, 10.89, 11.60, 13.54],
     "InsanelyBiasedStrata (old)": [10.10, 10.63, 12.80, 16.23, 23.33],
 }
 
@@ -41,14 +41,14 @@ STYLES = {
 
 # (Engine, commit, quant, kv, mode_label, values, lower_is_better, fmt)
 TABLE_ROWS = [
-    ("InsanelyBiasedRusty_Strata", "4948192",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [142.4, 139.3, 138.6, 134.0, 132.7], False, "{:.1f}"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [134.6, 125.9, 125.7, 130.6, 132.5], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [147.2, 143.0, 143.8, 143.8, 142.8], False, "{:.1f}"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [137.2, 137.5, 127.8, 139.2, 139.5], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP (tok/s)",      [107.3, 102.7,  91.3,  90.2,  95.7], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "4948192",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [110.2, 103.8, 104.7, 107.0, 106.8], False, "{:.1f}"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [103.8,  98.5,  94.9,  99.5, 102.0], False, "{:.1f}"),
+    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [114.5, 111.2, 109.2, 110.3, 109.0], False, "{:.1f}"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [104.1, 103.8,  99.0, 103.5, 103.2], False, "{:.1f}"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "No-draft (tok/s)", [ 91.8,  83.6,  81.2,  84.9,  85.2], False, "{:.1f}"),
-    ("InsanelyBiasedRusty_Strata", "4948192",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [ 9.66,  9.93, 10.28, 11.29, 13.33], True,  "{:.2f}s"),
-    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.54, 10.95, 11.50, 12.07, 13.80], True,  "{:.2f}s"),
+    ("InsanelyBiasedRusty_Strata", "f12ed04",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [ 9.09,  9.65,  9.77, 10.71, 12.90], True,  "{:.2f}s"),
+    ("PolyStrata",                 "4918713",  "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.17, 10.47, 10.89, 11.60, 13.54], True,  "{:.2f}s"),
     ("InsanelyBiasedStrata (old)", "3604824b", "UD-IQ4_NL", "q8_0 / q8_0", "MTP Wall (s)",     [10.10, 10.63, 12.80, 16.23, 23.33], True,  "{:.2f}s"),
 ]
 
@@ -97,8 +97,8 @@ def main() -> None:
         for name, vals in data.items():
             ax.plot(X, vals, label=name, **STYLES[name])
         style_axes(ax)
-        ax.set_ylim(60, 150)
-        ax.set_yticks(range(60, 155, 20))
+        ax.set_ylim(60, 160)
+        ax.set_yticks(range(60, 165, 20))
 
     ax_mtp.set_ylabel("Decode speed (tokens/s)", fontsize=10.2, color="#222222", labelpad=6)
     plt.setp(ax_nd.get_yticklabels(), visible=True)
@@ -116,13 +116,13 @@ def main() -> None:
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.515, 0.502),
                ncol=3, frameon=False, fontsize=10.3, handlelength=2.6, columnspacing=2.4)
 
-    # Settings & Phase 4 highlights callout
-    fig.text(0.028, 0.452, "Benchmark controls & Phase 4 highlights (15-0 sweep over PolyStrata)",
+    # Settings & Phase 4.1 highlights callout
+    fig.text(0.028, 0.452, "Benchmark controls & Phase 4.1 highlights (15-0 sweep over PolyStrata · >142 tok/s MTP up to 16k)",
              fontsize=10.2, fontweight="bold", color="#111111", ha="left", va="top")
     fig.text(0.028, 0.427,
              "default settings   --kv q8_0   --lookup 0   --follow     |     "
-             "MTP: 5/5 (up to +10.6%)   |   No-draft: 5/5 (+4.7% to +10.3%)   |   Wall clock: 5/5 (-0.47s to -1.22s)",
-             fontsize=9.0, family="DejaVu Sans Mono", color="#333333", ha="left", va="top")
+             "MTP: 5/5 (+2.4% to +12.5%)   |   No-draft: 5/5 (+5.6% to +10.3%)   |   Wall clock: 5/5 (-0.64s to -1.12s)",
+             fontsize=8.9, family="DejaVu Sans Mono", color="#333333", ha="left", va="top")
 
     # Summary table (9 rows across 3 grouped sections)
     ax_t = fig.add_subplot(gs[1, :])
@@ -189,12 +189,12 @@ def main() -> None:
              "decode speed excludes prefill; wall clock includes load + prefill + 256 decode · bold = best per depth/metric · 1k = 1,024 tokens.",
              fontsize=8.5, color="#6b7280", ha="left", va="bottom")
 
-    out_path = Path(r"C:\Users\Travis\bob-tree\projects\InsanelyBiasedRusty_Strata\runs\bench-qwen4-20261208\qwen4_rusty_vs_poly_phase4.png")
+    out_path = Path(r"C:\Users\Travis\bob-tree\projects\InsanelyBiasedRusty_Strata\runs\bench-qwen4-20261208\qwen4_rusty_vs_poly_phase4_1.png")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=220, facecolor="white")
     plt.close(fig)
 
-    art_path = Path(r"C:\Users\Travis\.gemini\antigravity\brain\f5451bf6-625f-4bfe-b069-a980d54577c5\qwen4_rusty_vs_poly_phase4.png")
+    art_path = Path(r"C:\Users\Travis\.gemini\antigravity\brain\f5451bf6-625f-4bfe-b069-a980d54577c5\qwen4_rusty_vs_poly_phase4_1.png")
     shutil.copy2(out_path, art_path)
     print(f"Saved: {out_path}")
     print(f"Copied: {art_path}")
