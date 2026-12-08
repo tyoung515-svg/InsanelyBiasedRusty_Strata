@@ -10,3 +10,34 @@ tests/data/native_experts/** -text
 
 # the quant yardstick's text set: tokenized byte for byte (set.ids.json), never convert its line endings
 data/quant_quality/** -text
+
+# GitHub Linguist: exclude vendored dependencies, inherited unused backends, legacy C++ frontend,
+# non-poly upstream engines, and test/bench fixtures so the language bar reflects the active
+# Rust + CUDA (strata-poly) stack.
+third_party/** linguist-vendored
+sycl/** linguist-vendored
+metal/** linguist-vendored
+frontend/** linguist-vendored
+tests/** linguist-vendored
+bench/** linguist-vendored
+src/core/** linguist-vendored
+src/dsv41/** linguist-vendored
+src/hy4flash/** linguist-vendored
+src/ik2/** linguist-vendored
+src/plan/** linguist-vendored
+src/prefill/** linguist-vendored
+src/program/** linguist-vendored
+src/quant/** linguist-vendored
+src/qwen35/** linguist-vendored
+src/spec/** linguist-vendored
+src/kernels/cpu/** linguist-vendored
+include/strata/core/** linguist-vendored
+include/strata/dsv41/** linguist-vendored
+include/strata/hy4flash/** linguist-vendored
+include/strata/ik2/** linguist-vendored
+include/strata/plan/** linguist-vendored
+include/strata/prefill/** linguist-vendored
+include/strata/program/** linguist-vendored
+include/strata/quant/** linguist-vendored
+include/strata/qwen35/** linguist-vendored
+include/strata/spec/** linguist-vendored
