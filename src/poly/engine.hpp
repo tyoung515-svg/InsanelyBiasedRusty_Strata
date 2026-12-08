@@ -210,7 +210,7 @@ public:
     /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
     /// last one.
     void eval(const int32_t* tokens, int n, bool want_logits);
-    const float* logits() const { return next_ ? next_->logits() : h_logits_; }
+    const float* logits() const;
     /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
     /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
     /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
@@ -250,7 +250,7 @@ public:
     void eval_picks();
     int32_t picked(int i) const;
     void window(const int32_t* tokens, int t);
-    const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+    const float* logits_of(int i) const;
     void keep(int n);
 
     /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
@@ -500,9 +500,11 @@ protected:
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
-    void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0,
+             bool reuse_mqx = false);
     /// Two matrices on the same input x in one launch where supported (F32/BF16 gemv_pair, Q8_0 native_mmvq_pair).
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq = nullptr);
+    bool lin_fits_mmq(const Dev& w, int n) const;
     void fill_expert_cache();
     void start_swaps();
     void plan_ahead(Layer& L, int il);
@@ -725,9 +727,12 @@ protected:
     int way_calls_[9] = {};      ///< windows of each size since the way behind had one
     int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
+    double win_miss_ema_ = -1.0; ///< EMA of CPU-miss fraction across windows (gates halves_ adaptively)
+    int64_t win_prev_gpu_ = 0, win_prev_cpu_ = 0;
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr; ///< greedy argmax per row: VRAM and pinned (eval_picks())
     bool eval_picks_ = false;                           ///< next eval(n=1) or window() writes h_picks_ instead of full logits
+    bool logits_stale_ = false;                         ///< true after picks-only eval()/window() until full logits are copied
     int cached_ = 0;
 
     // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
@@ -774,7 +779,7 @@ protected:
     bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size
     size_t stage_bytes_ = 0, chunk_bytes_ = 0;
     int stage_turn_ = 0;
-    std::vector<int32_t> ids_, count_, first_, group_, round_;
+    std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
     struct Run {
         int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has

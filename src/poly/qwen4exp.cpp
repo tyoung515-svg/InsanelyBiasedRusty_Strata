@@ -1013,8 +1013,7 @@ void Qwen4Exp::hc_mix(const float* r, const Dev& w_norm, const Dev& w_down_inj, 
 }
 
 void Qwen4Exp::run_ple(Block& B, int n) {
-    lin(B.ple_key, d_ple_emb_, ple_k_, n);
-    lin(B.ple_value, d_ple_emb_, ple_v_, n);
+    lin_pair(B.ple_key, B.ple_value, d_ple_emb_, ple_k_, ple_v_, n);
     qwen4_grouped_rms_norm(ple_k_, fp(B.ple_norm_key), ple_kn_, n_embd_, hc_, n, rms_eps_, st_);
     qwen4_grouped_rms_norm(r_, fp(B.ple_norm_query), ple_qn_, n_embd_, hc_, n, rms_eps_, st_);
     qwen4_ple_gate_value(ple_kn_, ple_qn_, ple_v_, ple_gated_, n_embd_, hc_, n, st_);
@@ -1082,14 +1081,18 @@ void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
         lin(B.wo, gated_, ao_, n, q8_wo ? attn_q8_ : nullptr);
         return;
     }
+    uint32_t mqx_type = kTypeF32;
     if (B.wqkv_z.p) {
         lin(B.wqkv_z, xn_, qkvz_, n, xq_);
+        if (lin_fits_mmq(B.wqkv_z, n)) mqx_type = B.wqkv_z.type;
         qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
     } else {
         lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        if (lin_fits_mmq(B.wz, n)) mqx_type = B.wz.type;
     }
     if (B.beta_alpha.p) {
-        lin(B.beta_alpha, xn_, ba_, n, xq_);
+        const bool reuse = mqx_type != kTypeF32 && B.beta_alpha.type == mqx_type && lin_fits_mmq(B.beta_alpha, n);
+        lin(B.beta_alpha, xn_, ba_, n, xq_, 0, reuse);
         qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
     } else {
         lin_pair(B.beta, B.alpha, xn_, beta_, alpha_, n, xq_);
@@ -1163,7 +1166,8 @@ const int32_t* Qwen4Exp::turns(int64_t pos, int n, int64_t* first) {
     return axes_;
 }
 
-void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done, bool idx_k_done) {
+void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done, bool idx_k_done,
+                         bool wq_mqx_ready) {
     const size_t si = static_cast<size_t>(slot);
     const bool qkv = kv_is_quant(opt_.kv_format);
     const int kkind = kv_kind(opt_.kv_format);
@@ -1173,7 +1177,12 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_do
     if (!kv_proj_done) {
         const Dev* ws2[2] = {&B.wk, &B.wv};
         float* ys2[2] = {kraw_, v_};
-        if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!lin_mixed(ws2, ys2, 2, n)) {
+            const bool wk_reuse = wq_mqx_ready && B.wk.type == B.wq.type && lin_fits_mmq(B.wk, n);
+            lin(B.wk, xn_, kraw_, n, xq_, 0, wk_reuse);
+            const bool wv_reuse = B.wv.type == B.wk.type && lin_fits_mmq(B.wk, n) && lin_fits_mmq(B.wv, n);
+            lin(B.wv, xn_, v_, n, xq_, 0, wv_reuse);
+        }
     }
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
@@ -1195,7 +1204,10 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_do
     if (B.has_idx) {
         float* ring = B.idx_ring[si];
         float* pool = B.idx_pool[si];
-        if (!idx_k_done) lin(B.idx_k, xn_, ikr_, n, xq_);
+        if (!idx_k_done) {
+            const bool ik_reuse = !kv_proj_done && B.idx_k.type == B.wv.type && lin_fits_mmq(B.wv, n) && lin_fits_mmq(B.idx_k, n);
+            lin(B.idx_k, xn_, ikr_, n, xq_, 0, ik_reuse);
+        }
         qwen4_idx_store_raw(ikr_, ring, ring_, idx_dim_, pos, n, st_, at);
         qwen4_idx_pool(ring, ring_, pool, fp(B.idx_k_norm), idx_dim_, n_rot_, theta_scale_, kpool_, pos, n, rms_eps_,
                        st_, at);
@@ -1236,7 +1248,7 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
     if (!qkv_done) lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
                    rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    qsa_store(B, slot, pos, n, qkv_done, idx_k_done);
+    qsa_store(B, slot, pos, n, qkv_done, idx_k_done, !qkv_done && lin_fits_mmq(B.wq, n));
 
     const float scale = 1.f / std::sqrt(float(head_dim_));
 

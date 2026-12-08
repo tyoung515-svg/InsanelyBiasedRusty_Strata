@@ -1304,6 +1304,61 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
     }
     __syncthreads();
 
+    if constexpr (IS_Q8) {
+        if (dim == 256 && G == 8 && G_MAX >= 8) {
+            const int cg = tid >> 6;
+            const int dq = tid & 63;
+            const int d0 = dq * 4;
+            const size_t v_cs = static_cast<size_t>(n_kv) * 256;
+            const size_t v_ss = v_cs >> 5;
+            const size_t v_h_off = static_cast<size_t>(kvh) * 256 + d0;
+            const size_t s_h_off = static_cast<size_t>(kvh) * 8 + (dq >> 3);
+            float acc4[8][4];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                acc4[h][0] = 0.0f;
+                acc4[h][1] = 0.0f;
+                acc4[h][2] = 0.0f;
+                acc4[h][3] = 0.0f;
+            }
+            for (int c = cg; c < n_here; c += 4) {
+                const size_t row = static_cast<size_t>(scell[c]);
+                const int32_t raw4 = *reinterpret_cast<const int32_t*>(vq8.codes + row * v_cs + v_h_off);
+                const float sc = __half2float(__ushort_as_half(vq8.scales[row * v_ss + s_h_off]));
+                const float v0 = float(static_cast<int8_t>(raw4)) * sc;
+                const float v1 = float(static_cast<int8_t>(raw4 >> 8)) * sc;
+                const float v2 = float(static_cast<int8_t>(raw4 >> 16)) * sc;
+                const float v3 = float(static_cast<int8_t>(raw4 >> 24)) * sc;
+                const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                acc4[0][0] = fmaf(wa.x, v0, acc4[0][0]); acc4[0][1] = fmaf(wa.x, v1, acc4[0][1]);
+                acc4[0][2] = fmaf(wa.x, v2, acc4[0][2]); acc4[0][3] = fmaf(wa.x, v3, acc4[0][3]);
+                acc4[1][0] = fmaf(wa.y, v0, acc4[1][0]); acc4[1][1] = fmaf(wa.y, v1, acc4[1][1]);
+                acc4[1][2] = fmaf(wa.y, v2, acc4[1][2]); acc4[1][3] = fmaf(wa.y, v3, acc4[1][3]);
+                acc4[2][0] = fmaf(wa.z, v0, acc4[2][0]); acc4[2][1] = fmaf(wa.z, v1, acc4[2][1]);
+                acc4[2][2] = fmaf(wa.z, v2, acc4[2][2]); acc4[2][3] = fmaf(wa.z, v3, acc4[2][3]);
+                acc4[3][0] = fmaf(wa.w, v0, acc4[3][0]); acc4[3][1] = fmaf(wa.w, v1, acc4[3][1]);
+                acc4[3][2] = fmaf(wa.w, v2, acc4[3][2]); acc4[3][3] = fmaf(wa.w, v3, acc4[3][3]);
+                acc4[4][0] = fmaf(wb.x, v0, acc4[4][0]); acc4[4][1] = fmaf(wb.x, v1, acc4[4][1]);
+                acc4[4][2] = fmaf(wb.x, v2, acc4[4][2]); acc4[4][3] = fmaf(wb.x, v3, acc4[4][3]);
+                acc4[5][0] = fmaf(wb.y, v0, acc4[5][0]); acc4[5][1] = fmaf(wb.y, v1, acc4[5][1]);
+                acc4[5][2] = fmaf(wb.y, v2, acc4[5][2]); acc4[5][3] = fmaf(wb.y, v3, acc4[5][3]);
+                acc4[6][0] = fmaf(wb.z, v0, acc4[6][0]); acc4[6][1] = fmaf(wb.z, v1, acc4[6][1]);
+                acc4[6][2] = fmaf(wb.z, v2, acc4[6][2]); acc4[6][3] = fmaf(wb.z, v3, acc4[6][3]);
+                acc4[7][0] = fmaf(wb.w, v0, acc4[7][0]); acc4[7][1] = fmaf(wb.w, v1, acc4[7][1]);
+                acc4[7][2] = fmaf(wb.w, v2, acc4[7][2]); acc4[7][3] = fmaf(wb.w, v3, acc4[7][3]);
+            }
+            for (int h = 0; h < 8; ++h) {
+                *reinterpret_cast<float4*>(&sq[cg][d0]) = make_float4(acc4[h][0], acc4[h][1], acc4[h][2], acc4[h][3]);
+                __syncthreads();
+                const size_t slot = (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * 8 + h) * n_chunks + chunk;
+                part_acc[slot * 256 + tid] = sq[0][tid] + sq[1][tid] + sq[2][tid] + sq[3][tid];
+                __syncthreads();
+            }
+            return;
+        }
+    }
+
     if (tid < dim) {
         float acc[G_MAX];
 #pragma unroll
@@ -1399,6 +1454,17 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
     constexpr bool g8 = G8;
+    const bool vec_v = IS_Q8 && g8 && (dim == 256);
+    float acc4[8][4];
+    if (vec_v) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc4[h][0] = 0.0f;
+            acc4[h][1] = 0.0f;
+            acc4[h][2] = 0.0f;
+            acc4[h][3] = 0.0f;
+        }
+    }
     float qr[8][8];
     if constexpr (g8) {
         const int d0 = lane * 8;
@@ -1501,7 +1567,50 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         }
         __syncthreads();
 
-        if (tid < dim) {
+        if (vec_v) {
+            const int cg = tid >> 6;
+            const int dq = tid & 63;
+            const int d0 = dq * 4;
+            const size_t v_cs = static_cast<size_t>(n_kv) * 256;
+            const size_t v_ss = v_cs >> 5;
+            const size_t v_h_off = static_cast<size_t>(kvh) * 256 + d0;
+            const size_t s_h_off = static_cast<size_t>(kvh) * 8 + (dq >> 3);
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float a = s_alpha[h];
+                acc4[h][0] *= a;
+                acc4[h][1] *= a;
+                acc4[h][2] *= a;
+                acc4[h][3] *= a;
+            }
+            for (int c = cg; c < n_here; c += 4) {
+                const size_t row = static_cast<size_t>(scell[c]);
+                const int32_t raw4 = *reinterpret_cast<const int32_t*>(vq8.codes + row * v_cs + v_h_off);
+                const float sc = __half2float(__ushort_as_half(vq8.scales[row * v_ss + s_h_off]));
+                const float v0 = float(static_cast<int8_t>(raw4)) * sc;
+                const float v1 = float(static_cast<int8_t>(raw4 >> 8)) * sc;
+                const float v2 = float(static_cast<int8_t>(raw4 >> 16)) * sc;
+                const float v3 = float(static_cast<int8_t>(raw4 >> 24)) * sc;
+                const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                acc4[0][0] = fmaf(wa.x, v0, acc4[0][0]); acc4[0][1] = fmaf(wa.x, v1, acc4[0][1]);
+                acc4[0][2] = fmaf(wa.x, v2, acc4[0][2]); acc4[0][3] = fmaf(wa.x, v3, acc4[0][3]);
+                acc4[1][0] = fmaf(wa.y, v0, acc4[1][0]); acc4[1][1] = fmaf(wa.y, v1, acc4[1][1]);
+                acc4[1][2] = fmaf(wa.y, v2, acc4[1][2]); acc4[1][3] = fmaf(wa.y, v3, acc4[1][3]);
+                acc4[2][0] = fmaf(wa.z, v0, acc4[2][0]); acc4[2][1] = fmaf(wa.z, v1, acc4[2][1]);
+                acc4[2][2] = fmaf(wa.z, v2, acc4[2][2]); acc4[2][3] = fmaf(wa.z, v3, acc4[2][3]);
+                acc4[3][0] = fmaf(wa.w, v0, acc4[3][0]); acc4[3][1] = fmaf(wa.w, v1, acc4[3][1]);
+                acc4[3][2] = fmaf(wa.w, v2, acc4[3][2]); acc4[3][3] = fmaf(wa.w, v3, acc4[3][3]);
+                acc4[4][0] = fmaf(wb.x, v0, acc4[4][0]); acc4[4][1] = fmaf(wb.x, v1, acc4[4][1]);
+                acc4[4][2] = fmaf(wb.x, v2, acc4[4][2]); acc4[4][3] = fmaf(wb.x, v3, acc4[4][3]);
+                acc4[5][0] = fmaf(wb.y, v0, acc4[5][0]); acc4[5][1] = fmaf(wb.y, v1, acc4[5][1]);
+                acc4[5][2] = fmaf(wb.y, v2, acc4[5][2]); acc4[5][3] = fmaf(wb.y, v3, acc4[5][3]);
+                acc4[6][0] = fmaf(wb.z, v0, acc4[6][0]); acc4[6][1] = fmaf(wb.z, v1, acc4[6][1]);
+                acc4[6][2] = fmaf(wb.z, v2, acc4[6][2]); acc4[6][3] = fmaf(wb.z, v3, acc4[6][3]);
+                acc4[7][0] = fmaf(wb.w, v0, acc4[7][0]); acc4[7][1] = fmaf(wb.w, v1, acc4[7][1]);
+                acc4[7][2] = fmaf(wb.w, v2, acc4[7][2]); acc4[7][3] = fmaf(wb.w, v3, acc4[7][3]);
+            }
+        } else if (tid < dim) {
             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
             if constexpr (g8) {
                 for (int c = 0; c < n_here; ++c) {
@@ -1527,7 +1636,20 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         __syncthreads();
     }
 
-    if (tid < dim) {
+    if (vec_v) {
+        const int cg = tid >> 6;
+        const int dq = tid & 63;
+        const int d0 = dq * 4;
+        float* o_base = out + (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * 8) * 256;
+        for (int h = 0; h < 8; ++h) {
+            *reinterpret_cast<float4*>(&sq[cg][d0]) = make_float4(acc4[h][0], acc4[h][1], acc4[h][2], acc4[h][3]);
+            __syncthreads();
+            const float l = s_l[h];
+            const float sum = sq[0][tid] + sq[1][tid] + sq[2][tid] + sq[3][tid];
+            o_base[static_cast<size_t>(h) * 256 + tid] = (l > 0.0f) ? (sum / l) : 0.0f;
+            __syncthreads();
+        }
+    } else if (tid < dim) {
         float* o_base = out + (static_cast<size_t>(qi) * n_head + static_cast<size_t>(kvh) * G) * dim;
         for (int h = 0; h < G; ++h) {
             const float l = s_l[h];

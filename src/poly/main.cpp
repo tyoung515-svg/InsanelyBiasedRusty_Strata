@@ -477,7 +477,12 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        const bool card_picks = s.temperature <= 0.f && !Sampler::penalizes(s) && !follow && !need_logits;
+        static const bool allow_card_picks = [] {
+            const char* v = std::getenv("STRATA_POLY_CARD_PICKS");
+            return !v || !*v || v[0] != '0';
+        }();
+        const bool card_picks =
+            allow_card_picks && s.temperature <= 0.f && !Sampler::penalizes(s) && !follow && !need_logits;
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             int32_t t = pick(engine.logits());   // picked, and not shown yet

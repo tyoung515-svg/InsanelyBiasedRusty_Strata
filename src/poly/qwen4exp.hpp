@@ -133,7 +133,8 @@ private:
     void setup_draft_head_q4();
     void run_ple(Block& B, int n);
     void run_gdn(Block& B, int slot, int n);
-    void qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done = false, bool idx_k_done = false);
+    void qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done = false, bool idx_k_done = false,
+                   bool wq_mqx_ready = false);
     void run_qsa(Block& B, int slot, int64_t pos, int n);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
