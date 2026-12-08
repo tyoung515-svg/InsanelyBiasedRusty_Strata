@@ -2372,6 +2372,18 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
                              y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
 }
 
+void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
+    if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows) {
+        gemv_pair(w1.type == kTypeBF16 ? 1 : 0, w1.p, w2.p, x, y1, y2, w1.n_in, w1.n_out, w2.n_out, n, st_);
+        return;
+    }
+    const bool pair = xq && n >= 2 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && !(mmq_ && n >= kStageRows);
+    if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
+        return;
+    lin(w1, x, y1, n, xq);
+    lin(w2, x, y2, n, xq);
+}
+
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
 
 bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= opt_.stage_rows; }
@@ -3761,7 +3773,14 @@ void Engine::window(const int32_t* tokens, int t) {
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.
-    if (timed && !freeze_experts_) halves_ = pick_way(t);
+    if (timed && !freeze_experts_) {
+        static const int env_halves = [] {
+            const char* v = std::getenv("STRATA_POLY_HALVES");
+            if (!v || !*v) return -1;
+            return v[0] == '0' ? 0 : 1;
+        }();
+        halves_ = env_halves >= 0 ? (env_halves != 0) : pick_way(t);
+    }
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);

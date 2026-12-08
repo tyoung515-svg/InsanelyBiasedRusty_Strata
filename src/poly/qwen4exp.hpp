@@ -60,6 +60,7 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
+    void router_scores(const Layer& L, int n) override;
     bool moe_sum_later(const Layer& L, int n) const override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return false; }
@@ -127,10 +128,12 @@ private:
                 void* mixed_xq = nullptr, float* r_write = nullptr, const float* prev_bo = nullptr,
                 const float* prev_inj = nullptr);
     bool defer_moe_combine(const Layer& L, int n) const;
+    bool fuse_sh_gate(const Layer& L, int il, int n) const;
+    bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void setup_draft_head_q4();
     void run_ple(Block& B, int n);
     void run_gdn(Block& B, int slot, int n);
-    void qsa_store(Block& B, int slot, int64_t pos, int n);
+    void qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done = false, bool idx_k_done = false);
     void run_qsa(Block& B, int slot, int64_t pos, int n);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);

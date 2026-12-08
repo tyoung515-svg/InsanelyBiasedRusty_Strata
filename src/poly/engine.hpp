@@ -499,6 +499,8 @@ protected:
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    /// Two matrices on the same input x in one launch where supported (F32/BF16 gemv_pair, Q8_0 native_mmvq_pair).
+    void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq = nullptr);
     void fill_expert_cache();
     void start_swaps();
     void plan_ahead(Layer& L, int il);

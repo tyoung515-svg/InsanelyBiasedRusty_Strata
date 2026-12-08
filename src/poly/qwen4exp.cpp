@@ -4,6 +4,9 @@
 
 #include "draft_head_q4.hpp"
 #include "qwen4_fused.hpp"
+#ifdef STRATA_POLY_GDN_MMA
+#include "gdn_mma.hpp"
+#endif
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -1021,12 +1024,55 @@ void Qwen4Exp::run_ple(Block& B, int n) {
                                     snap_bits_);
 }
 
+bool Qwen4Exp::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
+    if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    const int n_in = ws[0]->n_in;
+    kernels::NativeMmvqMany m{};
+    int types[8];
+    bool same_type = true;
+    const int b6 = kernels::native_mmvq_b6_rows();
+    bool has_large_b6 = false;
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = ws[i];
+        if (!w || !w->p || w->type == kTypeF32 || w->type == kTypeBF16 || w->n_in != n_in) return false;
+        const int tp = static_cast<int>(w->type);
+        if (b6 > 0 && n >= 2 && w->n_out >= 1024 && (tp == 12 || tp == 13 || tp == 14 || tp == 23))
+            has_large_b6 = true;
+        m.w[i] = w->p;
+        m.x_q8_1[i] = xq_;
+        m.y[i] = ys[i];
+        m.n_out[i] = w->n_out;
+        types[i] = tp;
+        same_type = same_type && (tp == types[0]);
+    }
+    m.count = count;
+    if (n == 1) {
+        if (same_type && kernels::native_mmvq_many_fits(types[0], m, n_in)) {
+            kernels::native_mmvq_many(types[0], m, n_in, st_);
+            return true;
+        }
+        if (kernels::native_mmvq_mixed_fits(types, m, n_in))
+            return kernels::native_mmvq_mixed(types, m, n_in, st_);
+        return false;
+    }
+    if (count == 2 && same_type &&
+        kernels::native_mmvq_pair(types[0], m.w[0], m.w[1], xq_, m.y[0], m.y[1], n_in, m.n_out[0], n, st_, m.n_out[1]))
+        return true;
+    if (!has_large_b6 && kernels::native_mmvq_mixed_rows_fits(types, m, n_in, n))
+        return kernels::native_mmvq_mixed_rows(types, m, n_in, n, st_);
+    return false;
+}
+
 void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
     float* past = B.past[static_cast<size_t>(slot)];
     float* s = B.s[static_cast<size_t>(slot)];
     if (n < kStageRows && B.wqkv_z.p && B.beta_alpha.p && s_dim_ == 128) {
-        lin(B.wqkv_z, xn_, qkvz_, n, xq_);
-        lin(B.beta_alpha, xn_, ba_, n, xq_);
+        const Dev* ws[2] = {&B.wqkv_z, &B.beta_alpha};
+        float* ys[2] = {qkvz_, ba_};
+        if (!lin_mixed(ws, ys, 2, n)) {
+            lin(B.wqkv_z, xn_, qkvz_, n, xq_);
+            lin(B.beta_alpha, xn_, ba_, n, xq_);
+        }
         const bool q8_wo = (d_inner_ % 32 == 0) && is_quant_mat(B.wo.type);
         q4_gdn_decode_fused(qkvz_, ba_, fp(B.conv), past, qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, fp(B.o_norm),
                             gated_, q8_wo ? attn_q8_ : nullptr, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
@@ -1040,18 +1086,25 @@ void Qwen4Exp::run_gdn(Block& B, int slot, int n) {
         lin(B.wqkv_z, xn_, qkvz_, n, xq_);
         qwen4_split_2(qkvz_, proj_, z_, conv_dim_, d_inner_, n, st_);
     } else {
-        lin(B.wqkv, xn_, proj_, n, xq_);
-        lin(B.wz, xn_, z_, n, xq_);
+        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
     }
     if (B.beta_alpha.p) {
         lin(B.beta_alpha, xn_, ba_, n, xq_);
         qwen4_split_2(ba_, beta_, alpha_, v_heads_, v_heads_, n, st_);
     } else {
-        lin(B.beta, xn_, beta_, n, xq_);
-        lin(B.alpha, xn_, alpha_, n, xq_);
+        lin_pair(B.beta, B.alpha, xn_, beta_, alpha_, n, xq_);
     }
     conv4_silu(proj_, past, fp(B.conv), qkv_, conv_dim_, n, st_, snap_bits_ ? snap_at_ + (past - state_) : nullptr,
                rec_n_, snap_bits_);
+#ifdef STRATA_POLY_GDN_MMA
+    static const bool gdn_mma_on = [] {
+        const char* v = std::getenv("STRATA_GDN_MMA");
+        return !(v && v[0] == '0');
+    }();
+    if (!(gdn_mma_on && !recording_ && !snap_bits_ && n >= 64 &&
+          gdn_mma_step_sigmoid(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, z_, fp(B.o_norm), gated_,
+                               s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, false)))
+#endif
     gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
              rms_eps_, st_, snap_bits_ ? snap_at_ + (s - state_) : nullptr, rec_n_, snap_bits_,
              /*sigmoid_gate=*/true);
@@ -1110,17 +1163,20 @@ const int32_t* Qwen4Exp::turns(int64_t pos, int n, int64_t* first) {
     return axes_;
 }
 
-void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
+void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n, bool kv_proj_done, bool idx_k_done) {
     const size_t si = static_cast<size_t>(slot);
     const bool qkv = kv_is_quant(opt_.kv_format);
     const int kkind = kv_kind(opt_.kv_format);
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
-    lin(B.wk, xn_, kraw_, n, xq_);
+    if (!kv_proj_done) {
+        const Dev* ws2[2] = {&B.wk, &B.wv};
+        float* ys2[2] = {kraw_, v_};
+        if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    }
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
-    lin(B.wv, xn_, v_, n, xq_);
     if (qkv) {
         if (at) {
             store_kv_q_at(k_, B.k_codes[si], B.k_scales[si], n_kv_ * head_dim_, at, n, 0, kkind, st_);
@@ -1139,7 +1195,7 @@ void Qwen4Exp::qsa_store(Block& B, int slot, int64_t pos, int n) {
     if (B.has_idx) {
         float* ring = B.idx_ring[si];
         float* pool = B.idx_pool[si];
-        lin(B.idx_k, xn_, ikr_, n, xq_);
+        if (!idx_k_done) lin(B.idx_k, xn_, ikr_, n, xq_);
         qwen4_idx_store_raw(ikr_, ring, ring_, idx_dim_, pos, n, st_, at);
         qwen4_idx_pool(ring, ring_, pool, fp(B.idx_k_norm), idx_dim_, n_rot_, theta_scale_, kpool_, pos, n, rms_eps_,
                        st_, at);
@@ -1158,15 +1214,31 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
     const int32_t* axes = turns(pos, n, &first_rot);
     const long long* at = recording_ ? at_ : nullptr;
 
-    // Q + output gate (interleaved per head), then K, V, and QSA indexer store
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
-                   rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    qsa_store(B, slot, pos, n);
-
-    const float scale = 1.f / std::sqrt(float(head_dim_));
     // Tokens at pos < idx_top_k + kpool - 1 see all KV rows -> exact dense causal attention!
     const int dense_rows = B.has_idx ? static_cast<int>(std::clamp<int64_t>(idx_top_k_ + kpool_ - 1 - pos, 0, n)) : n;
+
+    // Fuse Q, K, V, and QSA indexer projections into one multi-matrix MMVQ launch when eligible (decode/verify)
+    bool qkv_done = false, idx_k_done = false, idx_q_done = false;
+    if (B.has_idx && dense_rows == 0) {
+        const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q, &B.idx_k};
+        float* ys5[5] = {qg_, kraw_, v_, iqr_, ikr_};
+        if (lin_mixed(ws5, ys5, 5, n)) qkv_done = idx_k_done = idx_q_done = true;
+    } else if (B.has_idx) {
+        const Dev* ws4[4] = {&B.wq, &B.wk, &B.wv, &B.idx_k};
+        float* ys4[4] = {qg_, kraw_, v_, ikr_};
+        if (lin_mixed(ws4, ys4, 4, n)) qkv_done = idx_k_done = true;
+    }
+    if (!qkv_done) {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (!qkv_done) lin(B.wq, xn_, qg_, n, xq_);
+    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first_rot, n,
+                   rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+    qsa_store(B, slot, pos, n, qkv_done, idx_k_done);
+
+    const float scale = 1.f / std::sqrt(float(head_dim_));
 
     if (dense_rows > 0) {
         if (dense_rows >= kStageRows) {
@@ -1189,8 +1261,10 @@ void Qwen4Exp::run_qsa(Block& B, int slot, int64_t pos, int n) {
         const long long* at_tail = at ? at + 2 * first : nullptr;
         float* pool = B.idx_pool[si];
         const size_t q8_row = kernels::native_q8_1_bytes(n_embd_);
-        lin(B.idx_q, xn_ + static_cast<size_t>(first) * static_cast<size_t>(n_embd_), iqr_, m,
-            static_cast<const uint8_t*>(xq_) + static_cast<size_t>(first) * q8_row);
+        if (!idx_q_done) {
+            lin(B.idx_q, xn_ + static_cast<size_t>(first) * static_cast<size_t>(n_embd_), iqr_, m,
+                static_cast<const uint8_t*>(xq_) + static_cast<size_t>(first) * q8_row);
+        }
         int64_t idx_first;
         const int32_t* idx_axes = turns(pos + first, m, &idx_first);
         head_norm_rope(iqr_, idx_dim_, fp(B.idx_q_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, idx_first,
@@ -1513,10 +1587,27 @@ bool Qwen4Exp::route_card(int, int n, int32_t* ids, float* w) {
     return true;
 }
 
+bool Qwen4Exp::fuse_sh_gate(const Layer& L, int il, int n) const {
+    if (n >= kStageRows || il < 0 || il >= static_cast<int>(blocks_.size())) return false;
+    const Dev& g = L.gate_inp;
+    const Dev& s = blocks_[static_cast<size_t>(il)].sh_gate_inp;
+    return g.p && s.p && g.type == s.type && (g.type == kTypeF32 || g.type == kTypeBF16) && g.n_in == s.n_in;
+}
+
+void Qwen4Exp::router_scores(const Layer& L, int n) {
+    const int il = static_cast<int>(&L - layers_.data());
+    if (fuse_sh_gate(L, il, n)) {
+        lin_pair(L.gate_inp, blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, rl_, sg_, n, xq_);
+        return;
+    }
+    Engine::router_scores(L, n);
+}
+
 void Qwen4Exp::moe_shared(const Layer& L, int il, int n) {
     const void* xq = n < kStageRows ? xq_ : nullptr;
-    lin(L.sh_gate, xn_, g_, n, xq);
-    lin(L.sh_up, xn_, u_, n, xq);
+    const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
+    float* ys[2] = {g_, u_};
+    if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq);
     if (n < kStageRows && (n_ff_shexp_ % 32 == 0) && is_quant_mat(L.sh_down.type)) {
         q4_swiglu_clamp_q8_1(g_, u_, sh_q8_, n_ff_shexp_, n, clamp_shexp_[static_cast<size_t>(il)], st_);
         lin(L.sh_down, h_, fo_, n, sh_q8_);
@@ -1524,7 +1615,7 @@ void Qwen4Exp::moe_shared(const Layer& L, int il, int n) {
         swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[static_cast<size_t>(il)], st_);
         lin(L.sh_down, h_, fo_, n);
     }
-    lin(blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, sg_, n);
+    if (!fuse_sh_gate(L, il, n)) lin(blocks_[static_cast<size_t>(il)].sh_gate_inp, xn_, sg_, n);
     if (!defer_moe_combine(L, n)) {
         mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
     }
