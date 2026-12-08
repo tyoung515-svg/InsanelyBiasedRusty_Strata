@@ -213,8 +213,12 @@ fn preprocess_jinja_template(src: &str) -> String {
         format!("{{%{open_dash} set __ns_ignore = {obj}.__set_attr__('{attr}', {expr}) {close_dash}%}}")
     });
 
-    // 2. Rewrite `[::-1]` -> `|reverse`
-    step1.replace("[::-1]", "|reverse")
+    // 2. Strip HuggingFace training-only `{% generation %}` / `{% endgeneration %}` block markers
+    let re_gen = Regex::new(r"\{%-?\s*(?:end)?generation\s*-?%\}").unwrap();
+    let step2 = re_gen.replace_all(&step1, "");
+
+    // 3. Rewrite `[::-1]` -> `|reverse`
+    step2.replace("[::-1]", "|reverse")
 }
 
 /// Convert `ChatMessage` slice into JSON values suitable for HuggingFace/llama.cpp Jinja templates.

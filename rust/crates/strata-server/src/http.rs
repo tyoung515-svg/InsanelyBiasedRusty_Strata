@@ -624,18 +624,38 @@ fn map_finish_reason(raw: &str, has_tool_calls: bool, stop_matched: bool) -> Str
     }
 }
 
-async fn drain_until_done(engine: &mut EngineProcess) {
+async fn drain_until_done(
+    engine: &mut EngineProcess,
+) -> Option<(i64, i64, f64, f64, String, i64, i64, i64)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
-            break;
+            return None;
         }
         match engine.next_event(Some(rem)).await {
-            Ok(EngineEvent::Done { .. })
-            | Ok(EngineEvent::Err(_))
-            | Ok(EngineEvent::Eof)
-            | Err(_) => break,
+            Ok(EngineEvent::Done {
+                produced,
+                prompt_n,
+                prompt_ms,
+                decode_ms,
+                finish,
+                draft_accepted,
+                draft_offered,
+                reused,
+            }) => {
+                return Some((
+                    produced,
+                    prompt_n,
+                    prompt_ms,
+                    decode_ms,
+                    finish,
+                    draft_accepted,
+                    draft_offered,
+                    reused,
+                ));
+            }
+            Ok(EngineEvent::Err(_)) | Ok(EngineEvent::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
     }
@@ -681,6 +701,10 @@ async fn post_chat_completions(
         .turn_at_prefix(&req.messages, req.tools.as_deref(), merged_kwargs.as_ref())
         .map(|prefix| state.tokenizer.encode(&prefix, true, true).len() as i64);
 
+    let initial_thinking = {
+        let trimmed = prompt.trim_end();
+        trimmed.ends_with("<think>") || trimmed.ends_with("<|channel>thought")
+    };
     let prompt_ids = state.tokenizer.encode(&prompt, true, true);
     let requested_max = req.max_completion_tokens.or(req.max_tokens);
     let max_new = match compute_max_new(state.max_context, prompt_ids.len(), requested_max) {
@@ -720,7 +744,7 @@ async fn post_chat_completions(
     };
 
     if req.stream {
-        return handle_chat_stream(state, cmd, stops, req_id, created, model_name);
+        return handle_chat_stream(state, cmd, stops, req_id, created, model_name, initial_thinking);
     }
 
     // Non-streaming path
@@ -741,7 +765,7 @@ async fn post_chat_completions(
 
     let mut utf8 = Utf8Buffer::default();
     let mut stop_matcher = StopMatcher::new(stops);
-    let mut parser = ReasoningToolParser::new(state.dialect);
+    let mut parser = ReasoningToolParser::new(state.dialect).with_initial_thinking(initial_thinking);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -758,11 +782,11 @@ async fn post_chat_completions(
                         let _ = engine.stop().await;
                     }
                     stop_matched = true;
-                    drain_until_done(&mut engine).await;
+                    done_stats = drain_until_done(&mut engine).await;
                     break;
                 }
                 produced_local += 1;
-                let piece = state.tokenizer.token_to_piece(tok, false);
+                let piece = state.tokenizer.token_to_piece(tok, true);
                 let decoded = utf8.push(&piece);
                 if !decoded.is_empty() {
                     let (emitted, hit_stop) = stop_matcher.push(&decoded);
@@ -777,7 +801,7 @@ async fn post_chat_completions(
                         if state.supports_stop {
                             let _ = engine.stop().await;
                         }
-                        drain_until_done(&mut engine).await;
+                        done_stats = drain_until_done(&mut engine).await;
                         break;
                     }
                 }
@@ -933,6 +957,7 @@ fn handle_chat_stream(
     req_id: String,
     created: u64,
     model_name: String,
+    initial_thinking: bool,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<ChatStreamEvent>(64);
     let ping_secs = state.config.sse_ping_interval.max(1);
@@ -958,7 +983,8 @@ fn handle_chat_stream(
 
         let mut utf8 = Utf8Buffer::default();
         let mut stop_matcher = StopMatcher::new(stops);
-        let mut parser = ReasoningToolParser::new(driver_state.dialect);
+        let mut parser =
+            ReasoningToolParser::new(driver_state.dialect).with_initial_thinking(initial_thinking);
         let mut has_tool_calls = false;
         let mut stop_matched = false;
         let mut produced_local: i64 = 0;
@@ -985,11 +1011,11 @@ fn handle_chat_stream(
                         if driver_state.supports_stop {
                             let _ = engine.stop().await;
                         }
-                        drain_until_done(&mut engine).await;
+                        done_stats = drain_until_done(&mut engine).await;
                         break;
                     }
                     produced_local += 1;
-                    let piece = driver_state.tokenizer.token_to_piece(tok, false);
+                    let piece = driver_state.tokenizer.token_to_piece(tok, true);
                     let decoded = utf8.push(&piece);
                     if !decoded.is_empty() {
                         let (emitted, hit_stop) = stop_matcher.push(&decoded);
@@ -1011,7 +1037,7 @@ fn handle_chat_stream(
                             if driver_state.supports_stop {
                                 let _ = engine.stop().await;
                             }
-                            drain_until_done(&mut engine).await;
+                            done_stats = drain_until_done(&mut engine).await;
                             break;
                         }
                     }
@@ -1521,11 +1547,11 @@ fn handle_text_stream(
                         if driver_state.supports_stop {
                             let _ = engine.stop().await;
                         }
-                        drain_until_done(&mut engine).await;
+                        done_stats = drain_until_done(&mut engine).await;
                         break;
                     }
                     produced_local += 1;
-                    let piece = driver_state.tokenizer.token_to_piece(tok, false);
+                    let piece = driver_state.tokenizer.token_to_piece(tok, true);
                     let decoded = utf8.push(&piece);
                     if !decoded.is_empty() {
                         let (emitted, hit) = stop_matcher.push(&decoded);
