@@ -113,7 +113,13 @@ mod tests {
         std::fs::write(&p, &buf).unwrap();
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
-        EngineCore::new(shards, None, EngineOptions::default(), 0)
+        EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        )
     }
 
     #[test]

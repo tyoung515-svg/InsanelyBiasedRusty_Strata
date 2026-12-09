@@ -14,7 +14,7 @@ pub mod vmm;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -36,6 +36,7 @@ use strata_ple::{
 };
 
 use crate::arch::{ArchKind, ArchModel};
+pub use crate::kernels::{verify_kernels_runtime, RuntimeVerified};
 use crate::kernels::{
     check_bool, check_rc, strata_cpu_expert_types_ok, strata_ggml_to_float,
     strata_native_q8_1_bytes, BlasCtx, MmqCtx, StrataBlasCtx, StrataLikeliest, WorkersCtx,
@@ -619,6 +620,78 @@ impl Default for SwapPick {
     }
 }
 
+/// Sticky failure state entered after an unrecoverable CUDA fault (`700`/`719`/`802`, etc.)
+/// or partial VMM/slot teardown from which the engine cannot safely resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poisoned {
+    reason: String,
+    code: Option<i32>,
+}
+
+impl Poisoned {
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    pub fn code(&self) -> Option<i32> {
+        self.code
+    }
+}
+
+impl std::fmt::Display for Poisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = self.code {
+            write!(f, "engine poisoned (CUDA code {code}): {}", self.reason)
+        } else {
+            write!(f, "engine poisoned: {}", self.reason)
+        }
+    }
+}
+
+impl std::error::Error for Poisoned {}
+
+/// Extracts a sticky CUDA error code (`700`/`719`/`802`, etc.) from an error chain if present.
+pub fn sticky_cuda_code(err: &anyhow::Error) -> Option<i32> {
+    for cause in err.chain() {
+        if let Some(ce) = cause.downcast_ref::<strata_cuda::CudaError>() {
+            if ce.is_sticky() {
+                return match ce {
+                    strata_cuda::CudaError::Runtime { code, .. }
+                    | strata_cuda::CudaError::Driver { code, .. } => Some(*code),
+                    _ => Some(700),
+                };
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("illegal memory access")
+            || lower.contains("illegal address")
+            || lower.contains("cuda_error_illegal_address")
+            || lower.contains("(code 700)")
+        {
+            return Some(strata_cuda::runtime::CUDA_ERROR_ILLEGAL_ADDRESS);
+        }
+        if lower.contains("unspecified launch failure")
+            || lower.contains("cuda_error_launch_failure")
+            || lower.contains("(code 719)")
+        {
+            return Some(strata_cuda::runtime::CUDA_ERROR_LAUNCH_FAILURE);
+        }
+        if lower.contains("system not ready")
+            || lower.contains("cuda_error_system_not_ready")
+            || lower.contains("(code 802)")
+        {
+            return Some(strata_cuda::runtime::CUDA_ERROR_SYSTEM_NOT_READY);
+        }
+        if lower.contains("misaligned address")
+            || lower.contains("illegal instruction")
+            || lower.contains("device-side assert")
+        {
+            return Some(strata_cuda::runtime::CUDA_ERROR_ILLEGAL_ADDRESS);
+        }
+    }
+    None
+}
+
 // ---- EngineCore ----
 
 pub struct EngineCore {
@@ -678,7 +751,8 @@ pub struct EngineCore {
     pub recorded: bool,
     pub vmm_gen: u64,
     pub vmm_state: VmmState,
-    pub poisoned: Option<String>,
+    pub poisoned: Option<Poisoned>,
+    sticky_fault: AtomicI32,
     pub phase43_trace: bool,
     pub graph_records_total: u64,
     pub graph_record_ms_total: f64,
@@ -918,7 +992,13 @@ pub struct EngineCore {
 unsafe impl Send for EngineCore {}
 
 impl EngineCore {
-    pub fn new(gg: Shards, dg: Option<Shards>, opt: EngineOptions, device: i32) -> Self {
+    pub fn new(
+        gg: Shards,
+        dg: Option<Shards>,
+        opt: EngineOptions,
+        device: i32,
+        _verified: RuntimeVerified,
+    ) -> Self {
         Self {
             opt,
             gg,
@@ -974,6 +1054,7 @@ impl EngineCore {
             vmm_gen: 1,
             vmm_state: VmmState::default(),
             poisoned: None,
+            sticky_fault: AtomicI32::new(0),
             phase43_trace: phase43_trace_enabled(),
             graph_records_total: 0,
             graph_record_ms_total: 0.0,
@@ -2556,21 +2637,74 @@ impl EngineCore {
 
     pub fn poison(&mut self, reason: impl Into<String>) {
         if self.poisoned.is_none() {
-            self.poisoned = Some(reason.into());
+            self.poisoned = Some(Poisoned {
+                reason: reason.into(),
+                code: None,
+            });
         }
         self.bump_vmm_gen();
     }
 
+    pub fn poison_code(&mut self, code: i32, reason: impl Into<String>) {
+        match self.poisoned {
+            None => {
+                self.poisoned = Some(Poisoned {
+                    reason: reason.into(),
+                    code: Some(code),
+                });
+            }
+            Some(ref mut p) if p.code.is_none() => {
+                p.code = Some(code);
+            }
+            _ => {}
+        }
+        self.bump_vmm_gen();
+    }
+
+    pub fn poison_if_sticky(&mut self, err: &anyhow::Error) -> bool {
+        if let Some(code) = sticky_cuda_code(err) {
+            self.poison_code(code, err.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn guard_sticky<T>(&mut self, res: Result<T>) -> Result<T> {
+        if let Err(ref err) = res {
+            self.poison_if_sticky(err);
+        }
+        res
+    }
+
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some() || self.sticky_fault.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn poisoned_state(&self) -> Option<&Poisoned> {
+        self.poisoned.as_ref()
+    }
+
     pub fn check_poisoned(&self) -> Result<()> {
-        if let Some(ref reason) = self.poisoned {
-            bail!("engine poisoned: {reason}");
+        if let Some(ref p) = self.poisoned {
+            return Err(anyhow::Error::new(p.clone()));
+        }
+        let code = self.sticky_fault.load(Ordering::Acquire);
+        if code != 0 {
+            return Err(anyhow::Error::new(Poisoned {
+                reason: format!("sticky CUDA fault (code {code})"),
+                code: Some(code),
+            }));
         }
         Ok(())
     }
 
     #[inline]
     pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
-        self.poisoned.is_none() && g.vmm_stamp().matches(&self.vmm_state)
+        !self.is_poisoned() && g.vmm_stamp().matches(&self.vmm_state)
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
@@ -2582,7 +2716,16 @@ impl EngineCore {
                 self.vmm_state
             );
         }
-        unsafe { g.launch_raw(self.st) }.map_err(Into::into)
+        // SAFETY: `self.st` is a live CUDA stream and `g` passed VMM stamp validation.
+        let res = unsafe { g.launch_raw(self.st) }.map_err(Into::into);
+        if let Err(ref err) = res {
+            if let Some(code) = sticky_cuda_code(err) {
+                let _ = self
+                    .sticky_fault
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        res
     }
 
     /// # Safety
@@ -2851,7 +2994,7 @@ impl PolyEngineImpl {
     }
 
     pub fn open_ex(mut opts: EngineOptions, kv: &[(&str, &str)]) -> Result<Self> {
-        crate::kernels::verify_kernels_runtime()?;
+        let verified = crate::kernels::verify_kernels_runtime()?;
         let kernel_cfg = crate::kernels::StrataKernelsConfig::from_env();
         crate::kernels::apply_kernels_config(&kernel_cfg)?;
         let b6_env = if kernel_cfg.b6_mmvq_rows >= 0 {
@@ -2921,7 +3064,7 @@ impl PolyEngineImpl {
         if starts.is_empty() {
             let dev = get_device().unwrap_or(0);
             let mut model = crate::arch::create_arch_with_b6(kind, b6_env)?;
-            let mut core = EngineCore::new(gg, None, opts.clone(), dev);
+            let mut core = EngineCore::new(gg, None, opts.clone(), dev, verified);
             core.load(model.as_mut(), opts)?;
             return Ok(Self { core, model });
         }
@@ -2944,7 +3087,7 @@ impl PolyEngineImpl {
             set_device(dev)?;
             let shard_gg = Shards::open(&so.model)?;
             let mut model = crate::arch::create_arch_with_b6(kind, b6_env)?;
-            let mut core = EngineCore::new(shard_gg, None, so.clone(), dev);
+            let mut core = EngineCore::new(shard_gg, None, so.clone(), dev, verified);
             core.lo = start;
             core.end = if last { -1 } else { starts[k + 1] as isize };
             core.split = true;
@@ -3002,7 +3145,8 @@ impl PolyEngineImpl {
 
     pub fn bind(&mut self, seq: i32) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::bind(&mut self.core, self.model.as_mut(), seq).map_err(map_host_err)
+        let res = state::bind(&mut self.core, self.model.as_mut(), seq);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     pub fn sequences(&self) -> usize {
@@ -3015,18 +3159,21 @@ impl PolyEngineImpl {
 
     pub fn step(&mut self, seqs: &[i32], tokens: &[i32]) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        step::step(&mut self.core, self.model.as_mut(), seqs, tokens).map_err(map_host_err)
+        let res = step::step(&mut self.core, self.model.as_mut(), seqs, tokens);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     pub fn copy_seq(&mut self, from: i32, to: i32) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::copy_seq(&mut self.core, self.model.as_mut(), from, to).map_err(map_host_err)
+        let res = state::copy_seq(&mut self.core, self.model.as_mut(), from, to);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     pub fn resize_cache(&mut self, mib: i32) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
         self.unfreeze_experts()?;
-        let mut res = cache::resize_card_cache(&mut self.core, mib).map_err(map_host_err);
+        let res_card = cache::resize_card_cache(&mut self.core, mib);
+        let mut res = self.core.guard_sticky(res_card).map_err(map_host_err);
         if res.is_ok() {
             if let Some(ref mut next) = self.core.next {
                 res = next.resize_cache(mib);
@@ -3167,20 +3314,23 @@ impl PolyEngineImpl {
 impl PolyEngine for PolyEngineImpl {
     fn reset(&mut self) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        let _card = OnCard::new(self.core.device, self.core.split)
-            .map_err(|e| HostError::Engine(e.to_string()))?;
-        vmm::end_read_with(&mut self.core, self.model.as_mut()).map_err(map_host_err)?;
-        if !self.core.st.is_null() && self.core.state != 0 && self.core.state_n > 0 {
-            unsafe {
-                memset_async_raw(
-                    self.core.state,
-                    0,
-                    self.core.state_n * std::mem::size_of::<f32>(),
-                    self.core.st,
-                )
-                .map_err(|e| HostError::Engine(e.to_string()))?;
+        let res = (|| -> Result<()> {
+            let _card = OnCard::new(self.core.device, self.core.split)?;
+            vmm::end_read_with(&mut self.core, self.model.as_mut())?;
+            if !self.core.st.is_null() && self.core.state != 0 && self.core.state_n > 0 {
+                // SAFETY: `self.core.state` and `self.core.st` are valid allocated device/stream handles.
+                unsafe {
+                    memset_async_raw(
+                        self.core.state,
+                        0,
+                        self.core.state_n * std::mem::size_of::<f32>(),
+                        self.core.st,
+                    )?;
+                }
             }
-        }
+            Ok(())
+        })();
+        self.core.guard_sticky(res).map_err(map_host_err)?;
         self.core.pos = 0;
         self.core.ahead_pos = -1;
         self.core.last_window_t = 0;
@@ -3217,7 +3367,8 @@ impl PolyEngine for PolyEngineImpl {
 
     fn eval(&mut self, tokens: &[i32], want_logits: bool) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        step::eval(&mut self.core, self.model.as_mut(), tokens, want_logits).map_err(map_host_err)
+        let res = step::eval(&mut self.core, self.model.as_mut(), tokens, want_logits);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn logits(&self) -> &[f32] {
@@ -3237,7 +3388,8 @@ impl PolyEngine for PolyEngineImpl {
 
     fn window(&mut self, tokens: &[i32]) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        step::window(&mut self.core, self.model.as_mut(), tokens).map_err(map_host_err)
+        let res = step::window(&mut self.core, self.model.as_mut(), tokens);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn logits_of(&self, i: usize) -> &[f32] {
@@ -3262,7 +3414,8 @@ impl PolyEngine for PolyEngineImpl {
 
     fn keep(&mut self, n: usize) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        step::keep(&mut self.core, self.model.as_mut(), n).map_err(map_host_err)
+        let res = step::keep(&mut self.core, self.model.as_mut(), n);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn drafts(&self) -> bool {
@@ -3291,7 +3444,8 @@ impl PolyEngine for PolyEngineImpl {
 
     fn draft(&mut self, token: i32, i: usize) -> strata_host::Result<(i32, f32)> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        draft::draft(&mut self.core, self.model.as_mut(), token, i).map_err(map_host_err)
+        let res = draft::draft(&mut self.core, self.model.as_mut(), token, i);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn took_record(&mut self) -> bool {
@@ -3320,17 +3474,20 @@ impl PolyEngine for PolyEngineImpl {
 
     fn save_state(&mut self, dst: &mut [u8]) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::save_state(&mut self.core, self.model.as_ref(), dst).map_err(map_host_err)
+        let res = state::save_state(&mut self.core, self.model.as_ref(), dst);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn load_state(&mut self, src: &[u8], pos: i64) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::load_state(&mut self.core, self.model.as_mut(), src, pos).map_err(map_host_err)
+        let res = state::load_state(&mut self.core, self.model.as_mut(), src, pos);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn save_rows(&mut self, first: i64, n: i64, dst: &mut [u8]) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::save_rows(&mut self.core, self.model.as_mut(), first, n, dst).map_err(map_host_err)
+        let res = state::save_rows(&mut self.core, self.model.as_mut(), first, n, dst);
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn load_rows(
@@ -3342,7 +3499,7 @@ impl PolyEngine for PolyEngineImpl {
         n: i64,
     ) -> strata_host::Result<()> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        state::load_rows(
+        let res = state::load_rows(
             &mut self.core,
             self.model.as_mut(),
             src,
@@ -3350,13 +3507,14 @@ impl PolyEngine for PolyEngineImpl {
             count,
             first,
             n,
-        )
-        .map_err(map_host_err)
+        );
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn trim_kv(&mut self, end: i64) -> strata_host::Result<usize> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        let mut freed = vmm::trim_card_kv(&mut self.core, end).map_err(map_host_err)?;
+        let res = vmm::trim_card_kv(&mut self.core, end);
+        let mut freed = self.core.guard_sticky(res).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             freed += next.trim_kv(end)?;
         }
@@ -3365,7 +3523,8 @@ impl PolyEngine for PolyEngineImpl {
 
     fn mind_vram(&mut self) -> strata_host::Result<bool> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        let mut changed = cache::mind_card_vram(&mut self.core).map_err(map_host_err)?;
+        let res = cache::mind_card_vram(&mut self.core);
+        let mut changed = self.core.guard_sticky(res).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             if next.mind_vram()? {
                 changed = true;
@@ -3385,14 +3544,14 @@ impl PolyEngine for PolyEngineImpl {
         progress: Option<&mut dyn FnMut(i32, i32) -> bool>,
     ) -> strata_host::Result<bool> {
         self.core.check_poisoned().map_err(map_host_err)?;
-        read::read(
+        let res = read::read(
             &mut self.core,
             self.model.as_mut(),
             tokens,
             marks,
             progress,
-        )
-        .map_err(map_host_err)
+        );
+        self.core.guard_sticky(res).map_err(map_host_err)
     }
 
     fn eval_picks(&mut self) -> strata_host::Result<()> {
@@ -3617,7 +3776,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            verify_kernels_runtime().unwrap(),
+        );
         core.snap_places = 3;
         assert_eq!(core.snap_tokens(1), 0);
         assert_eq!(core.snap_tokens(4), 0b111);
@@ -3646,7 +3811,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            verify_kernels_runtime().unwrap(),
+        );
         core.opt.max_context = 100;
         core.bound = 0;
         core.state = 0x1000;
@@ -3793,7 +3964,13 @@ mod tests {
                 prob: 0.5,
             },
         ];
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            verify_kernels_runtime().unwrap(),
+        );
         core.h_picks = picks_buf.as_mut_ptr();
         core.h_picks_len = 1; // e.g. --window 1 --batch 0
         core.last_window_t = 2; // even if larger, capped by h_picks_len
@@ -3844,7 +4021,13 @@ mod tests {
 
         let mut opts = EngineOptions::default();
         opts.freeze_experts = true;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            verify_kernels_runtime().unwrap(),
+        );
         core.freeze_experts = core.opt.freeze_experts;
         core.freeze_experts_asked = core.freeze_experts;
         let mut eng = PolyEngineImpl::new(
@@ -3857,5 +4040,66 @@ mod tests {
         assert!(!eng.core().freeze_experts);
         eng.refreeze_experts().unwrap();
         assert!(eng.core().freeze_experts);
+    }
+
+    #[test]
+    fn sticky_cuda_fault_poisons_engine_and_blocks_subsequent_calls() {
+        let p = std::env::temp_dir().join(format!(
+            "strata_sticky_poison_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        for code in [700, 719, 802] {
+            let p_iter = std::env::temp_dir().join(format!(
+                "strata_sticky_poison_{code}_{}.gguf",
+                std::process::id()
+            ));
+            std::fs::write(&p_iter, &buf).unwrap();
+            let iter_shards = Shards::open(&p_iter).unwrap();
+            let _ = std::fs::remove_file(&p_iter);
+            let mut core = EngineCore::new(
+                iter_shards,
+                None,
+                EngineOptions::default(),
+                0,
+                verify_kernels_runtime().unwrap(),
+            );
+            // Non-sticky error must not poison.
+            let non_sticky: anyhow::Error = strata_cuda::CudaError::Runtime {
+                what: "eventQuery".to_string(),
+                code: 600,
+                message: "not ready".to_string(),
+            }
+            .into();
+            assert!(!core.poison_if_sticky(&non_sticky));
+            assert!(!core.is_poisoned());
+
+            // Sticky fault (700/719/802) must transition to Poisoned and block further ops.
+            let sticky: anyhow::Error = strata_cuda::CudaError::Runtime {
+                what: "launch".to_string(),
+                code,
+                message: format!("fault {code}"),
+            }
+            .into();
+            let err = core.guard_sticky::<()>(Err(sticky)).unwrap_err();
+            assert!(err.to_string().contains("fault"));
+            assert!(core.is_poisoned());
+            assert_eq!(core.poisoned_state().unwrap().code(), Some(code));
+            let mut eng = PolyEngineImpl::new(
+                core,
+                Box::new(crate::arch::qwen4exp::Qwen4Exp::new(false)),
+            );
+            assert!(eng.eval(&[1], false).unwrap_err().to_string().contains("engine poisoned"));
+            assert!(eng.reset().unwrap_err().to_string().contains("engine poisoned"));
+        }
+        drop(shards);
     }
 }

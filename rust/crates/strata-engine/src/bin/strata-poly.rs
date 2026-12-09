@@ -40,7 +40,13 @@ fn is_fatal_cuda_msg(msg: &str) -> bool {
         || lower.contains("misaligned address")
         || lower.contains("illegal instruction")
         || lower.contains("unspecified launch failure")
+        || lower.contains("system not ready")
         || lower.contains("cuda_error_illegal_address")
+        || lower.contains("cuda_error_launch_failure")
+        || lower.contains("cuda_error_system_not_ready")
+        || lower.contains("(code 700)")
+        || lower.contains("(code 719)")
+        || lower.contains("(code 802)")
         || lower.contains("engine poisoned")
 }
 

@@ -1887,12 +1887,25 @@ pub fn check_abi_version() -> KernelResult<()> {
     }
 }
 
+/// Zero-sized-equivalent capability token returned by [`verify_kernels_runtime`] proving
+/// ABI parity and shared `cudart` identity between Rust and `strata_kernels.dll`.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeVerified {
+    info: StrataKernelsRuntimeInfo,
+}
+
+impl RuntimeVerified {
+    pub fn info(&self) -> &StrataKernelsRuntimeInfo {
+        &self.info
+    }
+}
+
 /// Verifies at startup that:
 /// 1. `strata_kernels.dll` ABI version matches `STRATA_KERNELS_ABI_VERSION`.
 /// 2. `strata_poly_core.dll` is NOT also loaded in this process (child-process-only fallback).
 /// 3. Rust and `strata_kernels.dll` dynamically share the exact same `cudart` runtime version
 ///    and module handle (`HMODULE` on Windows).
-pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
+pub fn verify_kernels_runtime() -> anyhow::Result<RuntimeVerified> {
     check_abi_version()?;
     let mut info = StrataKernelsRuntimeInfo::default();
     check_rc(
@@ -1938,7 +1951,7 @@ pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
             );
         }
     }
-    Ok(info)
+    Ok(RuntimeVerified { info })
 }
 
 pub fn apply_kernels_config(cfg: &StrataKernelsConfig) -> KernelResult<()> {
@@ -2220,8 +2233,9 @@ mod tests {
         let _cuda_guard = crate::core::CUDA_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let info = verify_kernels_runtime()
+        let verified = verify_kernels_runtime()
             .expect("Rust and strata_kernels.dll must share one cudart and never load strata_poly_core.dll");
+        let info = verified.info();
         assert_eq!(info.abi_version, STRATA_KERNELS_ABI_VERSION);
         assert_eq!(info.dual_dll_detected, 0);
         assert!(info.cudart_version >= 11000);

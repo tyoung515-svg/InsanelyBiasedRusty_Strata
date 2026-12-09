@@ -2653,7 +2653,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         core.n_expert = 2;
         core.d_slots = 0x1000;
         core.layers = vec![

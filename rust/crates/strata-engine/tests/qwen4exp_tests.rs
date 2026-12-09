@@ -171,7 +171,13 @@ fn geometry_and_meta_parsing_stock_and_nextn() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, true, false, true);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::new(p.to_string_lossy()), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::new(p.to_string_lossy()),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(false);
     model.load_geometry(&mut core).unwrap();
 
@@ -249,7 +255,13 @@ fn geometry_validation_rejects_invalid_configs() {
     w.write_to_file(&p_loop_ple).unwrap();
 
     let shards = Shards::open(&p_loop_ple).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(true);
     let err = model.load_geometry(&mut core).unwrap_err();
     assert!(
@@ -284,7 +296,13 @@ fn geometry_validation_rejects_invalid_configs() {
     w2.write_to_file(&p_var_ratio).unwrap();
 
     let shards2 = Shards::open(&p_var_ratio).unwrap();
-    let mut core2 = EngineCore::new(shards2, None, EngineOptions::default(), 0);
+    let mut core2 = EngineCore::new(
+        shards2,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model2 = Qwen4Exp::new(false);
     let err2 = model2.load_geometry(&mut core2).unwrap_err();
     assert!(
@@ -302,7 +320,13 @@ fn ple_ngram_hashing_and_row_gather_parity() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, true, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::new(p.to_string_lossy()), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::new(p.to_string_lossy()),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     // Attach an image at row 3 (2x1 patches -> replaced with ple_image_tok = 3)
     core.images.push(Image {
         at: 3,
@@ -368,7 +392,13 @@ fn route_softmax_topk_tie_breaking_and_floor() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, false, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(false);
     model.load_geometry(&mut core).unwrap();
 
@@ -428,7 +458,13 @@ fn card_row_bytes_extra_bytes_and_kv_formats() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::new(p.to_string_lossy());
         opts.kv_format = fmt;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(false);
         model.load_geometry(&mut core).unwrap();
         core.hi = core.n_layer;
@@ -467,7 +503,13 @@ fn loop_schedule_per_pass_slots_and_override() {
     // 1. Default file loop count (3)
     {
         let shards = Shards::open(&p).unwrap();
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         core.hi = core.n_layer;
@@ -504,7 +546,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 2;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 2);
@@ -516,7 +564,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 1;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 1);
@@ -528,7 +582,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 9;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 3);
@@ -544,7 +604,13 @@ fn imrope_turn_of_vision_coordinates() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, false, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     // Image 1: at=2, 6 patches (3x2 grid) -> max(nx=3, ny=2) = 3 positions consumed, skipped += 6 - 3 = 3
     core.images.push(Image {
         at: 2,

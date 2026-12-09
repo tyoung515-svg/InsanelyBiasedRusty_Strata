@@ -390,7 +390,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         core.opt.max_context = 8192;
         core.exp = 1;
         assert_eq!(kv_rows_for(&core, 1), 4096);
@@ -414,7 +420,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         let gen0 = core.vmm_gen;
         let kv0 = core.vmm_state.kv_gen;
         let arena0 = core.vmm_state.arena_gen;
