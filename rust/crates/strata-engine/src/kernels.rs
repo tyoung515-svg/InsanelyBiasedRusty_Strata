@@ -2217,6 +2217,9 @@ mod tests {
 
     #[test]
     fn shared_cudart_and_single_dll_runtime_check_passes() {
+        let _cuda_guard = crate::core::CUDA_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let info = verify_kernels_runtime()
             .expect("Rust and strata_kernels.dll must share one cudart and never load strata_poly_core.dll");
         assert_eq!(info.abi_version, STRATA_KERNELS_ABI_VERSION);

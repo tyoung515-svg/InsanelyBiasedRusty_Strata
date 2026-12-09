@@ -306,6 +306,13 @@ impl MappedVmm {
         Ok(())
     }
 
+    /// Returns true if `unmap(bytes)` would unmap at least one tail piece.
+    pub fn would_unmap(&self, bytes: usize) -> bool {
+        self.pieces
+            .last()
+            .is_some_and(|&(_, n)| self.mapped >= n && self.mapped - n >= bytes)
+    }
+
     /// Unmaps and releases tail pieces whose start lies at or past `bytes`.
     pub fn unmap(&mut self, bytes: usize) -> Result<()> {
         if self.pieces.is_empty() {
@@ -381,5 +388,21 @@ mod tests {
         // Clear synthetic fields so Drop does not call cuMemAddressFree on fake address.
         m.base = 0;
         m.reserved = 0;
+    }
+
+    #[test]
+    fn would_unmap_matches_tail_piece_boundary() {
+        let mut m = MappedVmm::new(0, 2 << 20);
+        assert!(!m.would_unmap(0));
+        m.pieces.push((1, 2 << 20));
+        m.pieces.push((2, 2 << 20));
+        m.mapped = 4 << 20;
+        assert!(m.would_unmap(0));
+        assert!(m.would_unmap(2 << 20));
+        assert!(!m.would_unmap((2 << 20) + 1));
+        assert!(!m.would_unmap(4 << 20));
+        // Clear synthetic fields so Drop does not touch CUDA driver handles.
+        m.pieces.clear();
+        m.mapped = 0;
     }
 }

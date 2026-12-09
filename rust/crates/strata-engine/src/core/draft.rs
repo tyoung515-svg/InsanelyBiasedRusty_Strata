@@ -342,6 +342,16 @@ pub fn draft(
     if i == 0 {
         unsafe { stream_synchronize(core.st)? };
     }
+    let trace_gpu = core.phase43_trace;
+    if trace_gpu {
+        if core.ev_draft_t0.is_null() {
+            core.ev_draft_t0 = strata_cuda::runtime::event_create_timed()?;
+        }
+        if core.ev_draft_t1.is_null() {
+            core.ev_draft_t1 = strata_cuda::runtime::event_create_timed()?;
+        }
+        unsafe { event_record(core.ev_draft_t0, core.st)? };
+    }
     if !model.draft_step_pick(core, token, i)? {
         model.draft_step(core, token, i)?;
         let dv = core.draft_rows() as i32;
@@ -357,7 +367,14 @@ pub fn draft(
             "strata_likeliest(draft)",
         )?;
     }
+    if trace_gpu {
+        unsafe { event_record(core.ev_draft_t1, core.st)? };
+    }
     unsafe { stream_synchronize(core.st)? };
+    if trace_gpu {
+        core.last_draft_gpu_ms =
+            unsafe { strata_cuda::runtime::event_elapsed_time(core.ev_draft_t0, core.ev_draft_t1)? };
+    }
     if i == 0 {
         core.ahead_pos = core.pos;
         core.ahead_tok = token;

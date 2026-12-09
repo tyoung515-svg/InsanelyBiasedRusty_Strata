@@ -215,15 +215,14 @@ pub fn read(
             }
         }
     }
-    if host {
-        fetch(0)?;
-        fetch(1)?;
-    }
-
     let turns = (core.hi - core.lo) + if core.draft { 1 } else { 0 };
     core.shared_ahead = true;
 
     let loop_res: Result<bool> = (|| {
+        if host {
+            fetch(0)?;
+            fetch(1)?;
+        }
         for k in 0..turns {
             let il = core.lo + k;
             if k > 0 && !report_turn(&mut progress, hi, k, turns) {

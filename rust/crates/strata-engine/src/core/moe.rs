@@ -412,19 +412,27 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
         )
     };
     let mut any_host = false;
+    let trace_partial = core.phase43_trace && !core.layers[il].full_cached;
 
     for at in (0..n).step_by(K_CPU_ROWS) {
         let m = K_CPU_ROWS.min(n - at);
-        let mut host = [StrataCpuExpert::default(); K_CPU_ROWS * K_MAX_USED];
-        let mut cached_slots = [std::ptr::null::<u8>(); K_CPU_ROWS * K_MAX_USED];
-        let mut cached_weights = [0.0f32; K_CPU_ROWS * K_MAX_USED];
-        let mut cached_rows = [0i32; K_CPU_ROWS * K_MAX_USED];
-        let mut host_e = [0i32; K_CPU_ROWS * K_MAX_USED];
-        let mut host_k = [0i32; K_CPU_ROWS * K_MAX_USED];
+        let mut host: [std::mem::MaybeUninit<StrataCpuExpert>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_slots: [std::mem::MaybeUninit<*const u8>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_weights: [std::mem::MaybeUninit<f32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_rows: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut host_e: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut host_k: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
         let mut n_host = 0usize;
         let mut n_cached = 0usize;
 
         for t in 0..m {
+            let mut row_miss = 0usize;
             let mut ids = [0i32; K_MAX_USED];
             let mut w = [0.0f32; K_MAX_USED];
             let logits_slice = unsafe {
@@ -455,22 +463,29 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 }
                 let s = core.layers[il].slot[e];
                 if s != 0 {
-                    cached_slots[n_cached] = s as *const u8;
-                    cached_weights[n_cached] = w[k];
-                    cached_rows[n_cached] = (at + t) as i32;
+                    cached_slots[n_cached].write(s as *const u8);
+                    cached_weights[n_cached].write(w[k]);
+                    cached_rows[n_cached].write((at + t) as i32);
                     n_cached += 1;
                     continue;
                 }
-                host_e[n_host] = e as i32;
-                host_k[n_host] = k as i32;
-                host[n_host] = StrataCpuExpert {
+                host_e[n_host].write(e as i32);
+                host_k[n_host].write(k as i32);
+                host[n_host].write(StrataCpuExpert {
                     gate: unsafe { exp_gate.add(e * gu_stride) },
                     up: unsafe { exp_up.add(e * gu_stride) },
                     down: unsafe { exp_down.add(e * d_bytes) },
                     weight: w[k],
                     row: t as i32,
-                };
+                });
+                if trace_partial {
+                    row_miss += 1;
+                }
                 n_host += 1;
+            }
+            if trace_partial {
+                core.p2_partial_tok_rows += 1;
+                core.p2_partial_tok_miss_hist[row_miss.min(9)] += 1;
             }
         }
 
@@ -478,8 +493,11 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             let mut kept = 0usize;
             for i in 0..n_host {
                 let mut low = true;
+                let ei = unsafe { host_e[i].assume_init() };
                 for j in 0..n_host {
-                    if host_e[j] == host_e[i] && host_k[j] < core.opt.tail_skip {
+                    if unsafe { host_e[j].assume_init() } == ei
+                        && unsafe { host_k[j].assume_init() } < core.opt.tail_skip
+                    {
                         low = false;
                         break;
                     }
@@ -487,7 +505,8 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 if low {
                     core.stats.tail_experts += 1;
                 } else {
-                    host[kept] = host[i];
+                    let item = unsafe { host[i].assume_init() };
+                    host[kept].write(item);
                     kept += 1;
                 }
             }
@@ -496,6 +515,13 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
 
         core.stats.gpu_experts += n_cached as i64;
         core.stats.cpu_experts += n_host as i64;
+        if trace_partial {
+            core.p2_partial_calls += 1;
+            if n_host == 0 {
+                core.p2_partial_zero_miss += 1;
+            }
+            core.p2_partial_call_miss_hist[n_host.min(9)] += 1;
+        }
 
         let want_first = at == 0 && first.is_some();
         let gpu_batch = StrataGpuCachedBatch {
@@ -517,9 +543,9 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             _pad1: 0,
             gu_bytes,
             xq_row,
-            slots: cached_slots.as_ptr(),
-            weights: cached_weights.as_ptr(),
-            rows: cached_rows.as_ptr(),
+            slots: cached_slots.as_ptr().cast(),
+            weights: cached_weights.as_ptr().cast(),
+            rows: cached_rows.as_ptr().cast(),
             xq: core.xq as *const c_void,
             g: core.g as *mut f32,
             h: core.h as *mut f32,
@@ -558,7 +584,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
         let rc = unsafe {
             strata_cpu_experts_run(
                 workers_ptr,
-                host.as_ptr(),
+                host.as_ptr().cast(),
                 n_host as i32,
                 m as i32,
                 gu_type as i32,
@@ -588,14 +614,135 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
     Ok(any_host)
 }
 
+fn upload_slots_async_with<FWait, FCopy, FRec, FDrain>(
+    core: &mut EngineCore,
+    first_init: bool,
+    ne: usize,
+    mut wait_fn: FWait,
+    mut copy_fn: FCopy,
+    mut rec_fn: FRec,
+    mut drain_fn: FDrain,
+) -> Result<()>
+where
+    FWait: FnMut(*mut c_void) -> Result<()>,
+    FCopy: FnMut(u64, *const u8, usize, *mut c_void) -> Result<()>,
+    FRec: FnMut(*mut c_void, *mut c_void) -> Result<()>,
+    FDrain: FnMut(*mut c_void) -> Result<()>,
+{
+    let n_all = core.layers.len();
+    let mut dirty = Vec::new();
+    for il in 0..n_all {
+        let l = &core.layers[il];
+        if !l.moe || !l.full_cached || l.slot.is_empty() {
+            continue;
+        }
+        let base = il * ne;
+        if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+            dirty.push(il);
+        }
+    }
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let buf = core.slots_buf;
+    if core.slots_ready[buf] {
+        wait_fn(core.ev_slots[buf])?;
+    }
+    let pin_base = core.h_slots_pin[buf];
+    let layer_bytes = ne * size_of::<u64>();
+    let submit_res: Result<()> = (|| {
+        for &il in &dirty {
+            let l = &core.layers[il];
+            let base = il * ne;
+            let byte_off = (base * size_of::<u64>()) as u64;
+            unsafe {
+                std::ptr::copy_nonoverlapping(l.slot.as_ptr(), pin_base.add(base), ne);
+            }
+            copy_fn(
+                core.d_slots + byte_off,
+                unsafe { pin_base.add(base).cast::<u8>() },
+                layer_bytes,
+                core.st,
+            )?;
+        }
+        rec_fn(core.ev_slots[buf], core.st)?;
+        Ok(())
+    })();
+
+    match submit_res {
+        Ok(()) => {
+            for &il in &dirty {
+                let base = il * ne;
+                core.h_slots[base..base + ne].copy_from_slice(&core.layers[il].slot[..ne]);
+            }
+            core.slots_ready[buf] = true;
+            core.slots_buf ^= 1;
+            Ok(())
+        }
+        Err(err) => {
+            core.h_slots.clear();
+            if let Err(drain_err) = drain_fn(core.st) {
+                let msg = format!(
+                    "slot table upload failed ({err}) and stream drain failed ({drain_err})"
+                );
+                core.poison(msg.clone());
+                return Err(anyhow::anyhow!("engine poisoned: {msg}"));
+            }
+            core.slots_ready[buf] = false;
+            Err(err)
+        }
+    }
+}
+
+fn upload_slots_sync_with<FSync>(core: &mut EngineCore, ne: usize, mut sync_fn: FSync) -> Result<()>
+where
+    FSync: FnMut(u64, *const u8, usize) -> Result<()>,
+{
+    let n_all = core.layers.len();
+    let total = n_all * ne;
+    let mut staged = if core.h_slots.len() == total {
+        core.h_slots.clone()
+    } else {
+        vec![0u64; total]
+    };
+    for il in 0..n_all {
+        let l = &core.layers[il];
+        if l.moe && l.full_cached && !l.slot.is_empty() {
+            staged[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
+        }
+    }
+    match sync_fn(
+        core.d_slots,
+        staged.as_ptr().cast::<u8>(),
+        staged.len() * size_of::<u64>(),
+    ) {
+        Ok(()) => {
+            core.h_slots = staged;
+            Ok(())
+        }
+        Err(err) => {
+            core.h_slots.clear();
+            Err(err)
+        }
+    }
+}
+
 pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
+    core.check_poisoned()?;
     if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
         return Ok(false);
     }
+    debug_assert!(!core.recording);
     let n_all = core.layers.len();
-    let total = n_all * core.n_expert;
+    let ne = core.n_expert;
+    let total = n_all * ne;
+    let first_init = core.h_slots.len() != total;
+    if first_init {
+        core.h_slots.clear();
+        core.h_slots.resize(total, 0);
+    }
     let mut any_full = false;
-    let mut same = core.h_slots.len() == total;
+    let mut any_dirty = false;
     for il in 0..n_all {
         let l = &mut core.layers[il];
         if !l.moe || l.slot.is_empty() {
@@ -603,39 +750,48 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
             continue;
         }
         let mut full = true;
-        for e in 0..core.n_expert {
-            let p = l.slot[e];
-            if p == 0 {
+        for e in 0..ne {
+            if l.slot[e] == 0 {
                 full = false;
-            }
-            if same && core.h_slots[il * core.n_expert + e] != p {
-                same = false;
+                break;
             }
         }
         l.full_cached = full;
         if full {
             any_full = true;
+            // Only `full_cached` layers ever read `d_slots` (`moe_card_with` / `draft_moe_card`).
+            let base = il * ne;
+            if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+                any_dirty = true;
+            }
         }
     }
     if !any_full {
         return Ok(false);
     }
-    if !same {
-        core.h_slots.clear();
-        core.h_slots.resize(total, 0);
-        for il in 0..n_all {
-            let l = &core.layers[il];
-            if l.moe && !l.slot.is_empty() {
-                core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                    .copy_from_slice(&l.slot);
-            }
-        }
-        unsafe {
-            memcpy_h2d_sync_raw(
-                core.d_slots,
-                core.h_slots.as_ptr().cast(),
-                core.h_slots.len() * size_of::<u64>(),
+    if any_dirty {
+        let use_async_pin = !core.h_slots_pin[0].is_null()
+            && !core.h_slots_pin[1].is_null()
+            && core.h_slots_cap >= total
+            && !core.ev_slots[0].is_null()
+            && !core.ev_slots[1].is_null()
+            && !core.st.is_null();
+        if use_async_pin {
+            upload_slots_async_with(
+                core,
+                first_init,
+                ne,
+                |ev| unsafe { event_synchronize(ev).map_err(Into::into) },
+                |dst, src, bytes, st| unsafe {
+                    memcpy_h2d_async_raw(dst, src, bytes, st).map_err(Into::into)
+                },
+                |ev, st| unsafe { event_record(ev, st).map_err(Into::into) },
+                |st| unsafe { stream_synchronize(st).map_err(Into::into) },
             )?;
+        } else {
+            upload_slots_sync_with(core, ne, |dst, src, bytes| unsafe {
+                memcpy_h2d_sync_raw(dst, src, bytes).map_err(Into::into)
+            })?;
         }
     }
     Ok(true)
@@ -654,6 +810,12 @@ pub fn moe_card_with(
     if !full_cached || card == 0 {
         return Ok(false);
     }
+    debug_assert!(
+        core.h_slots.len() >= (il + 1) * core.n_expert
+            && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
+                == core.layers[il].slot[..core.n_expert],
+        "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
+    );
     let gu_ok = check_bool(
         unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
         "strata_native_mmvq_ids_supported",
@@ -2092,5 +2254,179 @@ mod tests {
             unsafe { first_fn_trampoline(std::ptr::null_mut::<c_void>()) },
             -1
         );
+    }
+
+    fn make_slot_test_core(tag: &str) -> (EngineCore, Vec<u64>, Vec<u64>) {
+        use crate::core::{EngineOptions, Layer};
+        use strata_ple::Shards;
+
+        let p = std::env::temp_dir().join(format!(
+            "strata_moe_slots_{tag}_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        core.n_expert = 2;
+        core.d_slots = 0x1000;
+        core.layers = vec![
+            Layer {
+                moe: true,
+                full_cached: true,
+                slot: vec![0x1100, 0x1200],
+                ..Layer::default()
+            },
+            Layer {
+                moe: true,
+                full_cached: true,
+                slot: vec![0x2100, 0x2200],
+                ..Layer::default()
+            },
+        ];
+        let mut pin0 = vec![0u64; 4];
+        let mut pin1 = vec![0u64; 4];
+        core.h_slots_pin = [pin0.as_mut_ptr(), pin1.as_mut_ptr()];
+        core.h_slots_cap = 4;
+        core.h_slots = vec![0u64; 4];
+        core.slots_buf = 0;
+        core.slots_ready = [false, false];
+        (core, pin0, pin1)
+    }
+
+    #[test]
+    fn slot_upload_async_second_row_failure_drains_and_retries() {
+        let (mut core, _pin0, _pin1) = make_slot_test_core("row2");
+        let mut copies = 0usize;
+        let mut drained = false;
+        let err = upload_slots_async_with(
+            &mut core,
+            true,
+            2,
+            |_| Ok(()),
+            |_, _, _, _| {
+                copies += 1;
+                if copies == 2 {
+                    anyhow::bail!("simulated 2nd row copy failure")
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _| Ok(()),
+            |_| {
+                drained = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("2nd row copy failure"));
+        assert!(drained, "submitting stream must be drained on partial failure");
+        assert!(core.h_slots.is_empty(), "shadow must be invalidated on failure");
+        assert!(!core.slots_ready[0]);
+        assert_eq!(core.slots_buf, 0);
+        assert!(core.poisoned.is_none());
+
+        // Retry after failure must upload both rows and publish shadow.
+        core.h_slots.resize(4, 0);
+        let mut retry_copies = 0usize;
+        upload_slots_async_with(
+            &mut core,
+            true,
+            2,
+            |_| Ok(()),
+            |_, _, _, _| {
+                retry_copies += 1;
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(retry_copies, 2);
+        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots_ready[0]);
+        assert_eq!(core.slots_buf, 1);
+    }
+
+    #[test]
+    fn slot_upload_async_event_record_failure_drains_and_retries() {
+        let (mut core, _pin0, _pin1) = make_slot_test_core("evrec");
+        let mut drained = false;
+        let err = upload_slots_async_with(
+            &mut core,
+            true,
+            2,
+            |_| Ok(()),
+            |_, _, _, _| Ok(()),
+            |_, _| anyhow::bail!("simulated event_record failure"),
+            |_| {
+                drained = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("event_record failure"));
+        assert!(drained);
+        assert!(core.h_slots.is_empty());
+        assert!(!core.slots_ready[0]);
+        assert!(core.poisoned.is_none());
+
+        core.h_slots.resize(4, 0);
+        upload_slots_async_with(
+            &mut core,
+            true,
+            2,
+            |_| Ok(()),
+            |_, _, _, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots_ready[0]);
+        assert_eq!(core.slots_buf, 1);
+    }
+
+    #[test]
+    fn slot_upload_async_drain_failure_poisons_engine() {
+        let (mut core, _pin0, _pin1) = make_slot_test_core("drainfail");
+        let err = upload_slots_async_with(
+            &mut core,
+            true,
+            2,
+            |_| Ok(()),
+            |_, _, _, _| anyhow::bail!("copy boom"),
+            |_, _| Ok(()),
+            |_| anyhow::bail!("drain boom"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("engine poisoned"));
+        assert!(core.poisoned.is_some());
+        assert!(core.check_poisoned().is_err());
+        assert!(card_moe(&mut core, 1).unwrap_err().to_string().contains("engine poisoned"));
+    }
+
+    #[test]
+    fn slot_upload_sync_failure_invalidates_shadow_and_retries() {
+        let (mut core, _pin0, _pin1) = make_slot_test_core("sync");
+        let err = upload_slots_sync_with(&mut core, 2, |_, _, _| {
+            anyhow::bail!("simulated sync h2d failure")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sync h2d failure"));
+        assert!(core.h_slots.is_empty());
+
+        upload_slots_sync_with(&mut core, 2, |_, _, bytes| {
+            assert_eq!(bytes, 4 * size_of::<u64>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
     }
 }

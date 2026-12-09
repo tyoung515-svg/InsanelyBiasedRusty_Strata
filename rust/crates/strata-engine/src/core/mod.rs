@@ -1,5 +1,8 @@
 //! Locked `EngineCore` public surface, `PolyEngineImpl`, and core data structures.
 
+#[cfg(test)]
+pub(crate) static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub mod cache;
 pub mod draft;
 pub mod graph;
@@ -17,14 +20,14 @@ use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
-    device_count, event_destroy, free, free_host, get_device, malloc,
+    device_count, event_create_disable_timing, event_destroy, free, free_host, get_device, malloc,
     malloc_host, mem_get_info, memcpy_d2h_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_async_raw,
     memcpy_h2d_sync_raw, memset_async_raw, set_device, set_device_flags, stream_create_nonblocking,
     stream_destroy, stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
     CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
 };
 use strata_cuda::vmm::{vmm_supported, MappedVmm};
-use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec};
+use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec, VmmState};
 use strata_gguf::{MetaValue, TensorInfo};
 use strata_host::engine::HostImage;
 use strata_host::{HostError, PolyEngine};
@@ -556,6 +559,17 @@ impl Default for Seq {
     }
 }
 
+/// Cached opt-in flag for Phase 4.3 diagnostic trace counters (`STRATA_POLY_PHASE43_TRACE`).
+#[inline]
+pub fn phase43_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("STRATA_POLY_PHASE43_TRACE")
+            .map(|v| !v.is_empty() && !v.starts_with('0'))
+            .unwrap_or(false)
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Way {
     pub ms: f64,
@@ -664,6 +678,19 @@ pub struct EngineCore {
     pub recording: bool,
     pub recorded: bool,
     pub vmm_gen: u64,
+    pub vmm_state: VmmState,
+    pub poisoned: Option<String>,
+    pub phase43_trace: bool,
+    pub graph_records_total: u64,
+    pub graph_record_ms_total: f64,
+    pub graph_records_by_site: [u64; 8],
+    pub vmm_gen_bumps_by_site: [u64; 6],
+    pub p2_partial_calls: u64,
+    pub p2_partial_zero_miss: u64,
+    pub p2_partial_call_miss_hist: [u64; 10],
+    pub p2_partial_tok_rows: u64,
+    pub p2_partial_tok_miss_hist: [u64; 10],
+    pub env_halves: i32,
     pub rows_of: Option<Vec<Row>>,
 
     // Device scratch pointers (byte addresses)
@@ -810,6 +837,14 @@ pub struct EngineCore {
     pub h_ids: *mut i32,
     pub d_slots: u64,
     pub h_slots: Vec<u64>,
+    pub h_slots_pin: [*mut u64; 2],
+    pub h_slots_cap: usize,
+    pub ev_slots: [CudaEventRaw; 2],
+    pub slots_buf: usize,
+    pub slots_ready: [bool; 2],
+    pub ev_draft_t0: CudaEventRaw,
+    pub ev_draft_t1: CudaEventRaw,
+    pub last_draft_gpu_ms: f32,
 
     pub stage: u64,
     pub stage_map: MappedVmm,
@@ -938,6 +973,28 @@ impl EngineCore {
             recording: false,
             recorded: false,
             vmm_gen: 1,
+            vmm_state: VmmState::default(),
+            poisoned: None,
+            phase43_trace: phase43_trace_enabled(),
+            graph_records_total: 0,
+            graph_record_ms_total: 0.0,
+            graph_records_by_site: [0; 8],
+            vmm_gen_bumps_by_site: [0; 6],
+            p2_partial_calls: 0,
+            p2_partial_zero_miss: 0,
+            p2_partial_call_miss_hist: [0; 10],
+            p2_partial_tok_rows: 0,
+            p2_partial_tok_miss_hist: [0; 10],
+            env_halves: match std::env::var("STRATA_POLY_HALVES") {
+                Ok(v) if !v.is_empty() => {
+                    if v.starts_with('0') {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                _ => -1,
+            },
             rows_of: None,
             r: 0,
             cur: 0,
@@ -1062,6 +1119,14 @@ impl EngineCore {
             h_ids: std::ptr::null_mut(),
             d_slots: 0,
             h_slots: Vec::new(),
+            h_slots_pin: [std::ptr::null_mut(); 2],
+            h_slots_cap: 0,
+            ev_slots: [std::ptr::null_mut(); 2],
+            slots_buf: 0,
+            slots_ready: [false; 2],
+            ev_draft_t0: std::ptr::null_mut(),
+            ev_draft_t1: std::ptr::null_mut(),
+            last_draft_gpu_ms: 0.0,
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
             stage_narrow: 0,
@@ -1758,6 +1823,7 @@ impl EngineCore {
         } else {
             self.buf_rows = self.rows;
             self.scratch = self.dmalloc(batch_floats * std::mem::size_of::<f32>(), "scratch")?;
+            self.vmm_state.scratch_ptr = self.scratch;
             self.scratch_at = 0;
             self.shared_scratch(streams);
             model.assign_scratch(self);
@@ -1863,10 +1929,18 @@ impl EngineCore {
             self.h_ids = self
                 .hmalloc(rr * std::mem::size_of::<i32>(), "pinned memory")?
                 .cast();
-            self.d_slots = self.dmalloc(
-                self.layers.len() * self.n_expert * std::mem::size_of::<*const u8>(),
-                "scratch",
-            )?;
+            let slots_total = self.layers.len() * self.n_expert;
+            let slots_bytes = slots_total * std::mem::size_of::<u64>();
+            self.d_slots = self.dmalloc(slots_bytes, "scratch")?;
+            if slots_total > 0 {
+                self.h_slots_pin[0] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
+                self.h_slots_pin[1] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
+                self.h_slots_cap = slots_total;
+                self.ev_slots[0] = event_create_disable_timing()?;
+                self.ev_slots[1] = event_create_disable_timing()?;
+                self.slots_buf = 0;
+                self.slots_ready = [false; 2];
+            }
             self.tab_dev = self.dmalloc(tab, "scratch")?;
             self.h_tab = self.hmalloc(tab, "pinned memory")?.cast();
             // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
@@ -2410,6 +2484,14 @@ impl EngineCore {
         graph::record(self, work)
     }
 
+    pub fn record_site(
+        &mut self,
+        site: usize,
+        work: impl FnMut(&mut EngineCore) -> Result<()>,
+    ) -> Result<CudaGraphExec> {
+        graph::record_site(self, site, work)
+    }
+
     pub fn sync_all_streams(&self) -> Result<()> {
         let _card = OnCard::new(self.device, self.split)?;
         unsafe {
@@ -2422,16 +2504,73 @@ impl EngineCore {
         Ok(())
     }
 
+    pub fn sync_compute_and_prefetch_streams(&self) -> Result<()> {
+        let _card = OnCard::new(self.device, self.split)?;
+        unsafe {
+            if !self.up.is_null() {
+                stream_synchronize(self.up)?;
+            }
+            if !self.st.is_null() {
+                stream_synchronize(self.st)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn bump_vmm_gen(&mut self) {
         self.vmm_gen = self.vmm_gen.wrapping_add(1);
+        self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
+        self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
+        self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
+        self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1);
+    }
+
+    pub fn bump_vmm_gen_site(&mut self, site: usize) {
+        self.vmm_gen = self.vmm_gen.wrapping_add(1);
+        if self.phase43_trace && site < self.vmm_gen_bumps_by_site.len() {
+            self.vmm_gen_bumps_by_site[site] += 1;
+        }
+        match site {
+            0 => self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1),
+            1 => self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1),
+            2 => self.vmm_state.scratch_ptr = self.scratch,
+            3 => self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1),
+            4 | 5 => self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1),
+            _ => {
+                self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
+                self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
+                self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
+                self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    pub fn poison(&mut self, reason: impl Into<String>) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some(reason.into());
+        }
+        self.bump_vmm_gen();
+    }
+
+    pub fn check_poisoned(&self) -> Result<()> {
+        if let Some(ref reason) = self.poisoned {
+            bail!("engine poisoned: {reason}");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
+        self.poisoned.is_none() && g.vmm_stamp().matches(&self.vmm_state)
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
-        if g.vmm_gen() != self.vmm_gen {
+        self.check_poisoned()?;
+        if !self.graph_valid(g) {
             bail!(
-                "refusing to replay stale CUDA graph (graph vmm_gen={} != current vmm_gen={})",
-                g.vmm_gen(),
-                self.vmm_gen
+                "refusing to replay stale CUDA graph (stamp={:?} != current={:?})",
+                g.vmm_stamp(),
+                self.vmm_state
             );
         }
         unsafe { g.launch_raw(self.st) }.map_err(Into::into)
@@ -2660,6 +2799,10 @@ impl Drop for EngineCore {
                 self.ev_out[1],
                 self.ev_hr,
                 self.follow_fence,
+                self.ev_slots[0],
+                self.ev_slots[1],
+                self.ev_draft_t0,
+                self.ev_draft_t1,
             ] {
                 if !ev.is_null() {
                     let _ = event_destroy(ev);
@@ -2866,6 +3009,7 @@ impl PolyEngineImpl {
     }
 
     pub fn bind(&mut self, seq: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::bind(&mut self.core, self.model.as_mut(), seq).map_err(map_host_err)
     }
 
@@ -2878,14 +3022,17 @@ impl PolyEngineImpl {
     }
 
     pub fn step(&mut self, seqs: &[i32], tokens: &[i32]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::step(&mut self.core, self.model.as_mut(), seqs, tokens).map_err(map_host_err)
     }
 
     pub fn copy_seq(&mut self, from: i32, to: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::copy_seq(&mut self.core, self.model.as_mut(), from, to).map_err(map_host_err)
     }
 
     pub fn resize_cache(&mut self, mib: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         self.unfreeze_experts()?;
         let mut res = cache::resize_card_cache(&mut self.core, mib).map_err(map_host_err);
         if res.is_ok() {
@@ -3027,6 +3174,7 @@ impl PolyEngineImpl {
 
 impl PolyEngine for PolyEngineImpl {
     fn reset(&mut self) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let _card = OnCard::new(self.core.device, self.core.split)
             .map_err(|e| HostError::Engine(e.to_string()))?;
         vmm::end_read_with(&mut self.core, self.model.as_mut()).map_err(map_host_err)?;
@@ -3076,6 +3224,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn eval(&mut self, tokens: &[i32], want_logits: bool) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::eval(&mut self.core, self.model.as_mut(), tokens, want_logits).map_err(map_host_err)
     }
 
@@ -3095,6 +3244,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn window(&mut self, tokens: &[i32]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::window(&mut self.core, self.model.as_mut(), tokens).map_err(map_host_err)
     }
 
@@ -3119,6 +3269,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn keep(&mut self, n: usize) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::keep(&mut self.core, self.model.as_mut(), n).map_err(map_host_err)
     }
 
@@ -3147,6 +3298,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn draft(&mut self, token: i32, i: usize) -> strata_host::Result<(i32, f32)> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         draft::draft(&mut self.core, self.model.as_mut(), token, i).map_err(map_host_err)
     }
 
@@ -3175,14 +3327,17 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn save_state(&mut self, dst: &mut [u8]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::save_state(&mut self.core, self.model.as_ref(), dst).map_err(map_host_err)
     }
 
     fn load_state(&mut self, src: &[u8], pos: i64) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::load_state(&mut self.core, self.model.as_mut(), src, pos).map_err(map_host_err)
     }
 
     fn save_rows(&mut self, first: i64, n: i64, dst: &mut [u8]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::save_rows(&mut self.core, self.model.as_mut(), first, n, dst).map_err(map_host_err)
     }
 
@@ -3194,6 +3349,7 @@ impl PolyEngine for PolyEngineImpl {
         first: i64,
         n: i64,
     ) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::load_rows(
             &mut self.core,
             self.model.as_mut(),
@@ -3207,6 +3363,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn trim_kv(&mut self, end: i64) -> strata_host::Result<usize> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let mut freed = vmm::trim_card_kv(&mut self.core, end).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             freed += next.trim_kv(end)?;
@@ -3215,6 +3372,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn mind_vram(&mut self) -> strata_host::Result<bool> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let mut changed = cache::mind_card_vram(&mut self.core).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             if next.mind_vram()? {
@@ -3234,6 +3392,7 @@ impl PolyEngine for PolyEngineImpl {
         marks: &mut [(i32, &mut [u8])],
         progress: Option<&mut dyn FnMut(i32, i32) -> bool>,
     ) -> strata_host::Result<bool> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         read::read(
             &mut self.core,
             self.model.as_mut(),
@@ -3674,5 +3833,37 @@ mod tests {
 
         let seq = Seq::default();
         assert_eq!(seq.ahead_pos, -1);
+    }
+
+    #[test]
+    fn freeze_experts_option_and_unfreeze_refreeze_roundtrip() {
+        let p = std::env::temp_dir().join(format!(
+            "strata_freeze_opt_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut opts = EngineOptions::default();
+        opts.freeze_experts = true;
+        let mut core = EngineCore::new(shards, None, opts, 0);
+        core.freeze_experts = core.opt.freeze_experts;
+        core.freeze_experts_asked = core.freeze_experts;
+        let mut eng = PolyEngineImpl::new(
+            core,
+            Box::new(crate::arch::qwen4exp::Qwen4Exp::new(false)),
+        );
+
+        assert!(eng.core().freeze_experts);
+        eng.unfreeze_experts().unwrap();
+        assert!(!eng.core().freeze_experts);
+        eng.refreeze_experts().unwrap();
+        assert!(eng.core().freeze_experts);
     }
 }

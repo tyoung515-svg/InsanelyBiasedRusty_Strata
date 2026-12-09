@@ -115,6 +115,7 @@ extern "C" {
     fn cudaEventRecord(event: CudaEventRaw, stream: CudaStreamRaw) -> c_int;
     fn cudaEventSynchronize(event: CudaEventRaw) -> c_int;
     fn cudaEventQuery(event: CudaEventRaw) -> c_int;
+    fn cudaEventElapsedTime(ms: *mut f32, start: CudaEventRaw, end: CudaEventRaw) -> c_int;
 }
 
 pub fn error_string(err: i32) -> String {
@@ -472,6 +473,26 @@ pub fn event_create_disable_timing() -> Result<CudaEventRaw> {
         "cudaEventCreateWithFlags",
     )?;
     Ok(ev)
+}
+
+pub fn event_create_timed() -> Result<CudaEventRaw> {
+    let mut ev: CudaEventRaw = std::ptr::null_mut();
+    ck(
+        unsafe { cudaEventCreateWithFlags(&mut ev, 0) },
+        "cudaEventCreateWithFlags(timed)",
+    )?;
+    Ok(ev)
+}
+
+/// # Safety
+/// `start` and `end` must be valid timed CUDA event handles that have completed.
+pub unsafe fn event_elapsed_time(start: CudaEventRaw, end: CudaEventRaw) -> Result<f32> {
+    let mut ms = 0.0f32;
+    ck(
+        cudaEventElapsedTime(&mut ms, start, end),
+        "cudaEventElapsedTime",
+    )?;
+    Ok(ms)
 }
 
 /// # Safety

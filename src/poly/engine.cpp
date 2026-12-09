@@ -3519,6 +3519,9 @@ void Engine::run(const int32_t* tokens, int n) {
     const size_t wn = (size_t) opt_.window, base_recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     const size_t n_passes_rec = has_loop() ? (size_t) loop_passes() : 1;
     const size_t recs = base_recs * n_passes_rec;
+    const auto moe_graph_key = [](size_t rec, bool in_card) -> size_t {
+        return (rec << 1) | (in_card ? 1u : 0u);
+    };
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         const size_t head = (size_t) head_key(il, m) * recs + rec;
@@ -3526,13 +3529,13 @@ void Engine::run(const int32_t* tokens, int n) {
         else layer_head(L, il, m);
         if (!L.moe || batched(L, m)) return;
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        if (replay) replayed(L.shared, rec, [&] { moe_shared(L, il, m); });
+        if (replay) replayed(L.shared, moe_graph_key(rec, in_card_moe_), [&] { moe_shared(L, il, m); });
         else moe_shared(L, il, m);
     };
     const auto tail = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         dbg("ffn", il, fo_, n_embd_);
-        if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, m); });
+        if (replay && L.fixed) replayed(L.tail, moe_graph_key(rec, in_card_moe_), [&] { layer_tail(L, il, m); });
         else layer_tail(L, il, m);
     };
 
@@ -3640,7 +3643,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         if (!card || !L.full_cached) return false;
-        if (replay && L.card == 1) replayed(L.card_moe, rec, [&] { moe_card(L, il, m); });
+        if (replay && L.card == 1) replayed(L.card_moe, moe_graph_key(rec, in_card_moe_), [&] { moe_card(L, il, m); });
         else if (!moe_card(L, il, m)) return false;
         stats_.gpu_experts += m * n_used_;
         return true;
@@ -3767,6 +3770,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
         ~Clear() { p = nullptr; }
     } clear{rows_of_};
     std::vector<int> key;
+    const auto moe_graph_key = [](size_t rec, bool in_card) -> size_t {
+        return (rec << 1) | (in_card ? 1u : 0u);
+    };
     const bool step_replay = replay && !has_loop();
     auto step_layer = [&](int il) {
         Layer& L = layers_[(size_t) il];
@@ -3803,6 +3809,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
         }
         if (!L.moe) return;
         if (batched(L, n)) {
+            in_card_moe_ = false;
             moe_rows(L, il, n);
         } else {
             ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
@@ -3810,10 +3817,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                                    kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                                    kernels::native_mmvq_ids_supported((int) L.d_type);
             in_card_moe_ = will_card;
-            if (step_replay) replayed(L.shared, rec, [&] { moe_shared(L, il, n); });
+            if (step_replay) replayed(L.shared, moe_graph_key(rec, in_card_moe_), [&] { moe_shared(L, il, n); });
             else moe_shared(L, il, n);
             if (card && L.full_cached && L.card == 1 && step_replay) {
-                replayed(L.card_moe, rec, [&] { moe_card(L, il, n); });
+                replayed(L.card_moe, moe_graph_key(rec, in_card_moe_), [&] { moe_card(L, il, n); });
                 stats_.gpu_experts += n * n_used_;
             } else if (card && L.full_cached && moe_card(L, il, n)) {
                 stats_.gpu_experts += n * n_used_;
@@ -3822,7 +3829,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
                 if (moe(L, il, n)) moe_add(n);
             }
         }
-        if (step_replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
+        if (step_replay && L.fixed) replayed(L.tail, moe_graph_key(rec, in_card_moe_), [&] { layer_tail(L, il, n); });
         else layer_tail(L, il, n);
         in_card_moe_ = false;
     };

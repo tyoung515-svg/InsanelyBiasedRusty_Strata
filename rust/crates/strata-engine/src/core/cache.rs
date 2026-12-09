@@ -467,6 +467,10 @@ pub fn settle_swaps(core: &mut EngineCore) -> Result<()> {
 }
 
 pub fn follow(core: &mut EngineCore, written: i32) -> Result<()> {
+    follow_ex(core, written, false)
+}
+
+pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<()> {
     check_swap_error(core)?;
     if core.freeze_experts {
         return Ok(());
@@ -592,7 +596,7 @@ pub fn follow(core: &mut EngineCore, written: i32) -> Result<()> {
     core.trade_at.clear();
     core.trade_at.resize(core.n_trade, 0);
     let mut asked = false;
-    let mut synced_st = false;
+    let mut synced_st = st_idle;
     while n_free > 0 {
         let mut best: isize = -1;
         let mut gain = 0.0f32;
@@ -769,10 +773,15 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     }
 
     core.sync_all_streams()?;
+    if core.arena.would_unmap(cut) {
+        core.bump_vmm_gen_site(4);
+    }
     let before = core.arena.mapped;
-    vmm::vmm_unmap(&mut core.arena, cut)?;
-    if core.arena.mapped < before {
-        core.bump_vmm_gen();
+    if let Err(e) = vmm::vmm_unmap(&mut core.arena, cut) {
+        if core.arena.mapped < before {
+            core.poison(format!("partial arena VMM shrink failed: {e}"));
+        }
+        return Err(e);
     }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
@@ -1038,10 +1047,15 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
     core.exp_at = 0;
     if core.exp != 0 && core.vmm {
         core.sync_all_streams()?;
+        if core.arena.would_unmap(0) {
+            core.bump_vmm_gen_site(5);
+        }
         let before = core.arena.mapped;
-        vmm::vmm_unmap(&mut core.arena, 0)?;
-        if core.arena.mapped < before {
-            core.bump_vmm_gen();
+        if let Err(e) = vmm::vmm_unmap(&mut core.arena, 0) {
+            if core.arena.mapped < before {
+                core.poison(format!("partial arena VMM resize unmap failed: {e}"));
+            }
+            return Err(e);
         }
         core.exp = 0;
     } else if core.exp != 0 {
