@@ -34,6 +34,33 @@ typedef struct strata_workers strata_workers_t;
 
 // ---- Flat C-ABI Structs ----
 
+#define STRATA_BELL_JOBS 128
+
+typedef struct strata_bell_defer_slot {
+    int32_t layer, n_imm, n_def, rows;
+    int32_t e[STRATA_BELL_JOBS];
+    int32_t row[STRATA_BELL_JOBS];
+    float w[STRATA_BELL_JOBS];
+} strata_bell_defer_slot_t;
+
+typedef struct strata_expert_bell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort;
+    uint32_t pad2[15];
+    int32_t layer, n, rows;
+    int32_t e[STRATA_BELL_JOBS];
+    int32_t row[STRATA_BELL_JOBS];
+    float w[STRATA_BELL_JOBS];
+    uint32_t _pad_def[13];
+    volatile uint32_t ack_def;
+    uint32_t pad3[15];
+    strata_bell_defer_slot_t dslot[2];
+    uint32_t _pad_tail[8];
+} strata_expert_bell_t;
+
 typedef struct strata_kvq8 {
     const int8_t* codes;
     const uint16_t* scales;
@@ -308,6 +335,44 @@ STRATA_KERNELS_API int32_t strata_q4_draft_head_pack(const void* head_src, uint3
 STRATA_KERNELS_API int32_t strata_q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int32_t n_in, int64_t n_rows, int32_t ncols, float scale, void* stream);
 STRATA_KERNELS_API int32_t strata_q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t* vocab_dev, int64_t out_rows, void* dst, void* stream);
 STRATA_KERNELS_API int32_t strata_q4_likeliest_remap(const float* logits, int32_t n, const int32_t* vocab_dev, strata_likeliest_t* out, void* stream);
+
+typedef struct strata_poly_moe_fused_args {
+    const void* const* table;
+    const int32_t* ids;
+    size_t up_off;
+    size_t down_off;
+    const void* xq;
+    void* hq;
+    float* out;
+    void* grp_buf;
+    const float* gate_scale;
+    const float* up_scale;
+    float clamp_limit;
+    int32_t n_tok;
+    int32_t n_used;
+    int32_t n_embd;
+    int32_t n_ff;
+    int32_t _pad;
+} strata_poly_moe_fused_args_t;
+
+STRATA_KERNELS_API int32_t strata_q4_gr_fused_enabled(void);
+STRATA_KERNELS_API void strata_q4_gr_fused_scratch_size(int32_t n_embd, int32_t hc, int32_t hc_lr, int32_t max_rows, size_t* part_floats, size_t* ssg_floats);
+STRATA_KERNELS_API int32_t strata_q4_gr_fused_read(int32_t w_down_type, const void* w_down, int32_t w_inj_type, const void* w_inj, int32_t has_inject, int32_t w_up_type, const void* w_up, float* r_io, const float* block_out, const float* prev_inject, const float* w_norm, float* out_mixed, void* out_xq, float* out_inj, float* part_buf, float* ssg_buf, uint32_t* q8_cnt, int32_t n_embd, int32_t hc, int32_t hc_lr, int32_t rows, float eps, void* stream);
+
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_enabled(void);
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_supported(int32_t gu_type, int32_t d_type, int32_t n_embd, int32_t n_ff);
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_run(int32_t gu_type, int32_t d_type, const strata_poly_moe_fused_args_t* args, void* stream);
+
+STRATA_KERNELS_API int32_t strata_q4_qsa_v3_enabled(void);
+STRATA_KERNELS_API int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, const strata_kvq8_t* kq8, const strata_kvq8_t* vq8, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, const int32_t* sel_ids, int32_t sel_cap, const int32_t* sel_count, float* out, float* part_buf, size_t part_floats, int32_t dim, int32_t n_head, int32_t n_kv, int32_t rows, float scale, int32_t ring, void* stream, const float* qg, void* q8_out);
+
+STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_enabled(void);
+STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_fused(const float* qkv_in, int32_t qkv_stride, const float* z_in, int32_t z_stride, const float* alpha_in, const float* beta_in, int32_t ab_stride, const float* conv_w, float* hist, const float* dt, const float* ssm_a, float* state, const float* o_norm, float* out, float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes, int32_t s_dim, int32_t v_heads, int32_t k_heads, int32_t rows, float eps, int32_t sigmoid_gate, void* stream);
+
+STRATA_KERNELS_API int32_t strata_count_picks(const int32_t* ids, int32_t rr, int32_t n_expert, int32_t* uses, void* stream);
+STRATA_KERNELS_API int32_t strata_bell_ring(const void* const* slots, const int32_t* ids, const float* w, int32_t n_expert, int32_t n_used, int32_t skip_from, int32_t layer, const float* x, float* hx, int32_t n, strata_expert_bell_t* bell, uint32_t* seq, void* stream, int32_t rows);
+STRATA_KERNELS_API int32_t strata_bell_add(const strata_expert_bell_t* bell, const uint32_t* seq, const float* hy, float* acc, int32_t n, void* stream);
+STRATA_KERNELS_API int32_t strata_bell_ack(strata_expert_bell_t* bell, uint32_t seq, void* stream);
 
 // ---- 11. Native MMVQ (native_mmvq.cu) ----
 

@@ -218,6 +218,12 @@ pub trait ArchModel: Send {
     fn moe_sum_later(&self, _core: &EngineCore, _il: usize, _n: usize) -> bool {
         false
     }
+    fn bells(&self) -> bool {
+        false
+    }
+    fn bell_early_ring(&self) -> bool {
+        false
+    }
     fn router_scores(&mut self, core: &mut EngineCore, il: usize, n: usize) -> Result<()> {
         default_router_scores(core, il, n)
     }

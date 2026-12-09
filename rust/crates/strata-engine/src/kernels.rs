@@ -275,6 +275,86 @@ impl Default for StrataCpuExpert {
     }
 }
 
+pub const K_BELL_JOBS: usize = 128;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataBellDeferSlot {
+    pub layer: i32,
+    pub n_imm: i32,
+    pub n_def: i32,
+    pub rows: i32,
+    pub e: [i32; K_BELL_JOBS],
+    pub row: [i32; K_BELL_JOBS],
+    pub w: [f32; K_BELL_JOBS],
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataExpertBell {
+    pub ring: u32,
+    pub pad0: [u32; 15],
+    pub ack: u32,
+    pub pad1: [u32; 15],
+    pub abort: u32,
+    pub pad2: [u32; 15],
+    pub layer: i32,
+    pub n: i32,
+    pub rows: i32,
+    pub e: [i32; K_BELL_JOBS],
+    pub row: [i32; K_BELL_JOBS],
+    pub w: [f32; K_BELL_JOBS],
+    pub _pad_def: [u32; 13],
+    pub ack_def: u32,
+    pub pad3: [u32; 15],
+    pub dslot: [StrataBellDeferSlot; 2],
+    pub _pad_tail: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataPolyMoeFusedArgs {
+    pub table: *const *const c_void,
+    pub ids: *const i32,
+    pub up_off: usize,
+    pub down_off: usize,
+    pub xq: *const c_void,
+    pub hq: *mut c_void,
+    pub out: *mut f32,
+    pub grp_buf: *mut c_void,
+    pub gate_scale: *const f32,
+    pub up_scale: *const f32,
+    pub clamp_limit: f32,
+    pub n_tok: i32,
+    pub n_used: i32,
+    pub n_embd: i32,
+    pub n_ff: i32,
+    pub _pad: i32,
+}
+
+impl Default for StrataPolyMoeFusedArgs {
+    fn default() -> Self {
+        Self {
+            table: std::ptr::null(),
+            ids: std::ptr::null(),
+            up_off: 0,
+            down_off: 0,
+            xq: std::ptr::null(),
+            hq: std::ptr::null_mut(),
+            out: std::ptr::null_mut(),
+            grp_buf: std::ptr::null_mut(),
+            gate_scale: std::ptr::null(),
+            up_scale: std::ptr::null(),
+            clamp_limit: 0.0,
+            n_tok: 0,
+            n_used: 0,
+            n_embd: 0,
+            n_ff: 0,
+            _pad: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StrataGpuCachedBatch {
@@ -1625,6 +1705,143 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn strata_q4_gr_fused_enabled() -> i32;
+    pub fn strata_q4_gr_fused_scratch_size(
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        max_rows: i32,
+        part_floats: *mut usize,
+        ssg_floats: *mut usize,
+    );
+    pub fn strata_q4_gr_fused_read(
+        w_down_type: i32,
+        w_down: *const c_void,
+        w_inj_type: i32,
+        w_inj: *const c_void,
+        has_inject: i32,
+        w_up_type: i32,
+        w_up: *const c_void,
+        r_io: *mut f32,
+        block_out: *const f32,
+        prev_inject: *const f32,
+        w_norm: *const f32,
+        out_mixed: *mut f32,
+        out_xq: *mut c_void,
+        out_inj: *mut f32,
+        part_buf: *mut f32,
+        ssg_buf: *mut f32,
+        q8_cnt: *mut u32,
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        rows: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn strata_poly_moe_fused_enabled() -> i32;
+    pub fn strata_poly_moe_fused_supported(
+        gu_type: i32,
+        d_type: i32,
+        n_embd: i32,
+        n_ff: i32,
+    ) -> i32;
+    pub fn strata_poly_moe_fused_run(
+        gu_type: i32,
+        d_type: i32,
+        args: *const StrataPolyMoeFusedArgs,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn strata_q4_qsa_v3_enabled() -> i32;
+    pub fn strata_q4_qsa_attend_v3(
+        q: *const f32,
+        keys: *const u16,
+        vals: *const u16,
+        kq8: *const StrataKvq8,
+        vq8: *const StrataKvq8,
+        k_nvfp4: *const u8,
+        v_nvfp4: *const u8,
+        sel_ids: *const i32,
+        sel_cap: i32,
+        sel_count: *const i32,
+        out: *mut f32,
+        part_buf: *mut f32,
+        part_floats: usize,
+        dim: i32,
+        n_head: i32,
+        n_kv: i32,
+        rows: i32,
+        scale: f32,
+        ring: i32,
+        stream: *mut c_void,
+        qg: *const f32,
+        q8_out: *mut c_void,
+    ) -> i32;
+
+    pub fn strata_q4_gdn_prompt_enabled() -> i32;
+    pub fn strata_q4_gdn_prompt_fused(
+        qkv_in: *const f32,
+        qkv_stride: i32,
+        z_in: *const f32,
+        z_stride: i32,
+        alpha_in: *const f32,
+        beta_in: *const f32,
+        ab_stride: i32,
+        conv_w: *const f32,
+        hist: *mut f32,
+        dt: *const f32,
+        ssm_a: *const f32,
+        state: *mut f32,
+        o_norm: *const f32,
+        out: *mut f32,
+        gate_tmp: *mut f32,
+        beta_tmp: *mut f32,
+        work: *mut c_void,
+        work_bytes: usize,
+        s_dim: i32,
+        v_heads: i32,
+        k_heads: i32,
+        rows: i32,
+        eps: f32,
+        sigmoid_gate: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn strata_count_picks(
+        ids: *const i32,
+        rr: i32,
+        n_expert: i32,
+        uses: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn strata_bell_ring(
+        slots: *const *const c_void,
+        ids: *const i32,
+        w: *const f32,
+        n_expert: i32,
+        n_used: i32,
+        skip_from: i32,
+        layer: i32,
+        x: *const f32,
+        hx: *mut f32,
+        n: i32,
+        bell: *mut StrataExpertBell,
+        seq: *mut u32,
+        stream: *mut c_void,
+        rows: i32,
+    ) -> i32;
+    pub fn strata_bell_add(
+        bell: *const StrataExpertBell,
+        seq: *const u32,
+        hy: *const f32,
+        acc: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn strata_bell_ack(bell: *mut StrataExpertBell, seq: u32, stream: *mut c_void) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
@@ -2227,6 +2444,14 @@ mod tests {
             assert_eq!(size_of::<StrataKernelsRuntimeInfo>(), 24);
             assert_eq!(offset_of!(StrataKernelsRuntimeInfo, cudart_module_handle), 8);
             assert_eq!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected), 16);
+            assert_eq!(size_of::<StrataPolyMoeFusedArgs>(), 104);
+            assert_eq!(offset_of!(StrataPolyMoeFusedArgs, clamp_limit), 80);
+            assert_eq!(size_of::<StrataExpertBell>(), 4992);
+            assert_eq!(offset_of!(StrataExpertBell, ack), 64);
+            assert_eq!(offset_of!(StrataExpertBell, abort), 128);
+            assert_eq!(offset_of!(StrataExpertBell, layer), 192);
+            assert_eq!(offset_of!(StrataExpertBell, ack_def), 1792);
+            assert_eq!(offset_of!(StrataExpertBell, dslot), 1856);
         }
     }
 

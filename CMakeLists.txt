@@ -2107,7 +2107,10 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
-                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/core/conversation_memory.cpp)
+                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu
+                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu src/poly/qwen4_qsa_tc.cu
+                                      src/poly/qwen4_gdn_prompt.cu
+                                      src/core/conversation_memory.cpp)
   set_target_properties(strata_poly_core_static PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/static_lib")
   if(STRATA_ENABLE_CUDA)
@@ -2118,6 +2121,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     endforeach()
   endif()
   target_include_directories(strata_poly_core_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
                                                             ${_strata_gpu_include_directories})
   target_link_libraries(strata_poly_core_static PUBLIC strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
@@ -2152,10 +2156,15 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     src/poly/kernels_dsv4.cu
     src/poly/kernels_bailing.cu
     src/poly/kernels_qwen4.cu
-    src/poly/qwen4_fused.cu)
+    src/poly/qwen4_fused.cu
+    src/poly/qwen4_gr_fused.cu
+    src/poly/moe_grouped.cu
+    src/poly/qwen4_qsa_tc.cu
+    src/poly/qwen4_gdn_prompt.cu)
   target_compile_definitions(strata_kernels_abi PRIVATE STRATA_KERNELS_BUILDING_DLL=1)
   target_include_directories(strata_kernels_abi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
     ${_strata_gg}/include
     ${_strata_gpu_include_directories})
   target_link_libraries(strata_kernels_abi PRIVATE
@@ -2203,8 +2212,12 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/qwen35.cpp src/poly/qwen4exp.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
-                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/core/conversation_memory.cpp)
+                                      src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu
+                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu src/poly/qwen4_qsa_tc.cu
+                                      src/poly/qwen4_gdn_prompt.cu
+                                      src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}

@@ -7,8 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use strata_cuda::runtime::{
-    free, mem_get_info, memcpy_d2d_async_raw, memcpy_h2d_async_raw, set_device,
-    stream_create_nonblocking, stream_synchronize, CudaEvent, CudaStreamRaw, OnCard,
+    free, mem_get_info, memcpy_d2d_async_raw, memcpy_d2h_async_raw, memcpy_h2d_async_raw,
+    memset_async_raw, set_device, stream_create_nonblocking, stream_synchronize, CudaEvent,
+    CudaStreamRaw, OnCard,
 };
 use strata_cuda::{ram_available, stage_copy_streaming};
 
@@ -478,6 +479,40 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         return Ok(());
     }
     let ne = core.n_expert;
+    if core.bell_counts && core.d_use != 0 {
+        core.bell_counts = false;
+        let count = core.layers.len() * ne;
+        core.h_use.resize(count, 0);
+        unsafe {
+            memcpy_d2h_async_raw(
+                core.h_use.as_mut_ptr().cast(),
+                core.d_use,
+                count * std::mem::size_of::<i32>(),
+                core.st,
+            )?;
+        }
+        super::moe::sync_st(core)?;
+        unsafe {
+            memset_async_raw(
+                core.d_use,
+                0,
+                count * std::mem::size_of::<i32>(),
+                core.st,
+            )?;
+        }
+        for i in 0..count {
+            let u = core.h_use[i];
+            if u == 0 {
+                continue;
+            }
+            if i < core.use_counts.len() {
+                core.use_counts[i] += u as i64;
+            }
+            if core.n_swap > 0 && i < core.recent.len() {
+                core.recent[i] += u as f32;
+            }
+        }
+    }
     let mut n_free = 0usize;
     for j in 0..core.n_swap {
         let s = &core.swap_slots[j];

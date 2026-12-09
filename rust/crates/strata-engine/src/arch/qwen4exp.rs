@@ -34,14 +34,18 @@ use crate::kernels::{
     strata_native_mmvq_many_fits, strata_native_mmvq_mixed, strata_native_mmvq_mixed_fits,
     strata_native_mmvq_mixed_rows, strata_native_mmvq_mixed_rows_fits, strata_native_mmvq_pair,
     strata_native_mmvq_set_b6_rows, strata_native_q8_1_bytes, strata_native_quantize_q8_1,
+    strata_poly_moe_fused_enabled, strata_poly_moe_fused_run, strata_poly_moe_fused_supported,
     strata_q4_draft_head_act_bytes, strata_q4_draft_head_bytes, strata_q4_draft_head_gemv,
     strata_q4_draft_head_pack, strata_q4_draft_head_type_align,
-    strata_q4_draft_head_type_supported, strata_q4_gdn_decode_fused, strata_q4_gr_down_silu_quant,
+    strata_q4_draft_head_type_supported, strata_q4_gdn_decode_fused, strata_q4_gdn_prompt_enabled,
+    strata_q4_gdn_prompt_fused, strata_q4_gr_down_silu_quant,
+    strata_q4_gr_fused_enabled, strata_q4_gr_fused_read, strata_q4_gr_fused_scratch_size,
     strata_q4_gr_gate_mean_quant, strata_q4_gr_norm_quant, strata_q4_gr_silu_quant,
     strata_q4_gr_split_silu_quant, strata_q4_gr_up_gate_mean_quant, strata_q4_gr_write,
     strata_q4_gr_write_norm_quant, strata_q4_likeliest_remap, strata_q4_moe_combine_gr_write,
     strata_q4_mul_sigmoid_q8_1, strata_q4_qsa_attend, strata_q4_qsa_attend_part_floats,
-    strata_q4_qsa_score, strata_q4_qsa_topk, strata_q4_swiglu_clamp_q8_1, strata_qwen4_attend_sparse,
+    strata_q4_qsa_attend_v3, strata_q4_qsa_score, strata_q4_qsa_topk, strata_q4_swiglu_clamp_q8_1,
+    strata_qwen4_attend_sparse,
     strata_qwen4_grouped_rms_norm, strata_qwen4_idx_pool, strata_qwen4_idx_store_raw,
     strata_qwen4_loop_store_summary, strata_qwen4_mtp_concat, strata_qwen4_ple_dilated_conv_silu_add,
     strata_qwen4_ple_gate_value, strata_qwen4_sparse_work_floats, strata_qwen4_split_2,
@@ -417,6 +421,11 @@ pub struct Qwen4Exp {
     attn_q8: u64,
     sh_q8: u64,
     q8_cnt: u64,
+    gr_fused_part: u64,
+    gr_fused_ssg: u64,
+
+    // Opt-in doorbell routing (`STRATA_QWEN4_BELL=1`, default OFF)
+    bells_on: bool,
 
     // Opt-in planar Q4_0 draft LM head & curated draft vocabulary
     draft_head_init: bool,
@@ -599,6 +608,11 @@ impl Qwen4Exp {
             attn_q8: 0,
             sh_q8: 0,
             q8_cnt: 0,
+            gr_fused_part: 0,
+            gr_fused_ssg: 0,
+            bells_on: std::env::var("STRATA_QWEN4_BELL")
+                .map(|v| !v.is_empty() && !v.starts_with('0'))
+                .unwrap_or(false),
             draft_head_init: false,
             draft_head_q4: 0,
             draft_head_act: 0,
@@ -977,6 +991,77 @@ impl Qwen4Exp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_gr_fused(
+        &self,
+        core: &EngineCore,
+        w_norm: &Dev,
+        w_down_inj: &Dev,
+        w_down: &Dev,
+        w_up: &Dev,
+        w_inj: &Dev,
+        r_io: u64,
+        block_out: u64,
+        prev_inj: u64,
+        out_mixed: u64,
+        out_xq: u64,
+        out_inj: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if !(1..=2).contains(&n) || self.gr_fused_part == 0 || self.gr_fused_ssg == 0 {
+            return Ok(false);
+        }
+        if w_norm.p == 0 || w_up.p == 0 {
+            return Ok(false);
+        }
+        let has_merged = w_down_inj.p != 0;
+        let wd = if has_merged { w_down_inj } else { w_down };
+        if wd.p == 0 {
+            return Ok(false);
+        }
+        let has_inj = has_merged || w_inj.p != 0;
+        let w_inj_type = if !has_merged && w_inj.p != 0 {
+            w_inj.dtype as i32
+        } else {
+            0
+        };
+        let w_inj_ptr = if !has_merged && w_inj.p != 0 {
+            w_inj.p as *const c_void
+        } else {
+            std::ptr::null()
+        };
+        Ok(check_bool(
+            unsafe {
+                strata_q4_gr_fused_read(
+                    wd.dtype as i32,
+                    wd.p as *const c_void,
+                    w_inj_type,
+                    w_inj_ptr,
+                    i32::from(has_inj),
+                    w_up.dtype as i32,
+                    w_up.p as *const c_void,
+                    r_io as *mut f32,
+                    block_out as *const f32,
+                    prev_inj as *const f32,
+                    w_norm.p as *const f32,
+                    out_mixed as *mut f32,
+                    out_xq as *mut c_void,
+                    out_inj as *mut f32,
+                    self.gr_fused_part as *mut f32,
+                    self.gr_fused_ssg as *mut f32,
+                    self.q8_cnt as *mut u32,
+                    core.n_embd as i32,
+                    self.hc as i32,
+                    self.hc_lr as i32,
+                    n as i32,
+                    core.rms_eps,
+                    core.st,
+                )
+            },
+            "strata_q4_gr_fused_read",
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix(
         &self,
         core: &mut EngineCore,
@@ -994,6 +1079,23 @@ impl Qwen4Exp {
         prev_bo: u64,
         prev_inj: u64,
     ) -> Result<()> {
+        if (1..=2).contains(&n)
+            && self.gr_fused_part != 0
+            && self.gr_fused_ssg != 0
+            && (r_write == 0 || r_write == r)
+            && unsafe { strata_q4_gr_fused_enabled() > 0 }
+        {
+            let apply = r_write != 0 && prev_bo != 0 && prev_inj != 0;
+            let r_io = if apply { r_write } else { r };
+            let bo = if apply { prev_bo } else { 0 };
+            let pinj = if apply { prev_inj } else { 0 };
+            if self.try_gr_fused(
+                core, w_norm, w_down_inj, w_down, w_up, w_inj, r_io, bo, pinj, mixed_out,
+                mixed_xq, inj_out, n,
+            )? {
+                return Ok(());
+            }
+        }
         let small = (1..=8).contains(&n);
         let down = if w_down_inj.p != 0 {
             *w_down_inj
@@ -1423,6 +1525,91 @@ impl Qwen4Exp {
             if core.lin_fits_mmq(&wqkv_z, n) {
                 mqx_type = wqkv_z.dtype;
             }
+        } else {
+            core.lin_pair(&wqkv, &wz, core.xn, self.proj, self.z, n, core.xq)?;
+            if core.lin_fits_mmq(&wz, n) {
+                mqx_type = wz.dtype;
+            }
+        }
+        if beta_alpha.p != 0 {
+            let reuse = mqx_type != K_TYPE_F32
+                && beta_alpha.dtype == mqx_type
+                && core.lin_fits_mmq(&beta_alpha, n);
+            core.lin(&beta_alpha, core.xn, self.ba, n, core.xq, 0, reuse)?;
+        } else {
+            core.lin_pair(&beta, &alpha, core.xn, self.beta, self.alpha, n, core.xq)?;
+        }
+        if !core.recording
+            && core.snap_bits == 0
+            && n >= 16
+            && unsafe { strata_q4_gdn_prompt_enabled() > 0 }
+        {
+            let (qkv_src, qkv_str, z_src, z_str) = if wqkv_z.p != 0 {
+                (
+                    self.qkvz as *const f32,
+                    (self.conv_dim + self.d_inner) as i32,
+                    off_f32(self.qkvz, self.conv_dim) as *const f32,
+                    (self.conv_dim + self.d_inner) as i32,
+                )
+            } else {
+                (
+                    self.proj as *const f32,
+                    self.conv_dim as i32,
+                    self.z as *const f32,
+                    self.d_inner as i32,
+                )
+            };
+            let (a_src, b_src, ab_str) = if beta_alpha.p != 0 {
+                (
+                    off_f32(self.ba, self.v_heads) as *const f32,
+                    self.ba as *const f32,
+                    (2 * self.v_heads) as i32,
+                )
+            } else {
+                (
+                    self.alpha as *const f32,
+                    self.beta as *const f32,
+                    self.v_heads as i32,
+                )
+            };
+            let work_bytes = core.buf_rows * self.conv_dim * std::mem::size_of::<f32>();
+            if check_bool(
+                unsafe {
+                    strata_q4_gdn_prompt_fused(
+                        qkv_src,
+                        qkv_str,
+                        z_src,
+                        z_str,
+                        a_src,
+                        b_src,
+                        ab_str,
+                        conv.p as *const f32,
+                        past as *mut f32,
+                        dt.p as *const f32,
+                        a.p as *const f32,
+                        s as *mut f32,
+                        o_norm.p as *const f32,
+                        self.gated as *mut f32,
+                        self.alpha as *mut f32,
+                        self.beta as *mut f32,
+                        self.qkv as *mut c_void,
+                        work_bytes,
+                        self.s_dim as i32,
+                        self.v_heads as i32,
+                        self.k_heads as i32,
+                        n as i32,
+                        core.rms_eps,
+                        1,
+                        core.st,
+                    )
+                },
+                "strata_q4_gdn_prompt_fused",
+            )? {
+                core.lin(&wo, self.gated, core.ao, n, 0, 0, false)?;
+                return Ok(());
+            }
+        }
+        if wqkv_z.p != 0 {
             check_rc(
                 unsafe {
                     strata_qwen4_split_2(
@@ -1437,17 +1624,8 @@ impl Qwen4Exp {
                 },
                 "strata_qwen4_split_2(qkvz)",
             )?;
-        } else {
-            core.lin_pair(&wqkv, &wz, core.xn, self.proj, self.z, n, core.xq)?;
-            if core.lin_fits_mmq(&wz, n) {
-                mqx_type = wz.dtype;
-            }
         }
         if beta_alpha.p != 0 {
-            let reuse = mqx_type != K_TYPE_F32
-                && beta_alpha.dtype == mqx_type
-                && core.lin_fits_mmq(&beta_alpha, n);
-            core.lin(&beta_alpha, core.xn, self.ba, n, core.xq, 0, reuse)?;
             check_rc(
                 unsafe {
                     strata_qwen4_split_2(
@@ -1462,8 +1640,6 @@ impl Qwen4Exp {
                 },
                 "strata_qwen4_split_2(ba)",
             )?;
-        } else {
-            core.lin_pair(&beta, &alpha, core.xn, self.beta, self.alpha, n, core.xq)?;
         }
         check_rc(
             unsafe {
@@ -2032,6 +2208,9 @@ impl Qwen4Exp {
             }
         }
 
+        let mut v3_gated_done = false;
+        let q_wo =
+            n < K_STAGE_ROWS && (self.n_head * self.head_dim) % 32 == 0 && is_quant_mat(wo.dtype);
         if dense_rows < n {
             let first = dense_rows;
             let m = n - first;
@@ -2146,18 +2325,36 @@ impl Qwen4Exp {
             let q_tail = off_f32(self.q, q_off);
             let att_tail = off_f32(self.att, q_off);
             if matches!(core.opt.kv_format, KvFmt::Fp16 | KvFmt::Q8_0) {
-                check_rc(
+                let fuse_gate = first == 0;
+                let qg_sub = if fuse_gate {
+                    self.qg as *const f32
+                } else {
+                    std::ptr::null()
+                };
+                let q8_sub = if fuse_gate && q_wo {
+                    self.attn_q8 as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                };
+                let out_sub = if fuse_gate && q_wo {
+                    std::ptr::null_mut()
+                } else {
+                    att_tail as *mut f32
+                };
+                let used_v3 = check_bool(
                     unsafe {
-                        strata_q4_qsa_attend(
+                        strata_q4_qsa_attend_v3(
                             q_tail as *const f32,
                             keys as *const u16,
                             vals as *const u16,
                             &kq,
                             &vq,
+                            std::ptr::null(),
+                            std::ptr::null(),
                             self.sel as *const i32,
                             self.sel_stride as i32,
                             self.sel_count as *const i32,
-                            att_tail as *mut f32,
+                            out_sub,
                             self.sparse_tmp as *mut f32,
                             self.sparse_tmp_floats,
                             self.head_dim as i32,
@@ -2167,10 +2364,41 @@ impl Qwen4Exp {
                             scale,
                             0,
                             core.st,
+                            qg_sub,
+                            q8_sub,
                         )
                     },
-                    "strata_q4_qsa_attend",
+                    "strata_q4_qsa_attend_v3",
                 )?;
+                if used_v3 {
+                    v3_gated_done = fuse_gate;
+                } else {
+                    check_rc(
+                        unsafe {
+                            strata_q4_qsa_attend(
+                                q_tail as *const f32,
+                                keys as *const u16,
+                                vals as *const u16,
+                                &kq,
+                                &vq,
+                                self.sel as *const i32,
+                                self.sel_stride as i32,
+                                self.sel_count as *const i32,
+                                att_tail as *mut f32,
+                                self.sparse_tmp as *mut f32,
+                                self.sparse_tmp_floats,
+                                self.head_dim as i32,
+                                self.n_head as i32,
+                                self.n_kv as i32,
+                                m as i32,
+                                scale,
+                                0,
+                                core.st,
+                            )
+                        },
+                        "strata_q4_qsa_attend",
+                    )?;
+                }
             } else {
                 check_rc(
                     unsafe {
@@ -2201,7 +2429,17 @@ impl Qwen4Exp {
             }
         }
 
-        if n < K_STAGE_ROWS && (self.n_head * self.head_dim) % 32 == 0 && is_quant_mat(wo.dtype) {
+        if v3_gated_done {
+            core.lin(
+                &wo,
+                self.att,
+                core.ao,
+                n,
+                if q_wo { self.attn_q8 } else { 0 },
+                0,
+                false,
+            )?;
+        } else if q_wo {
             check_rc(
                 unsafe {
                     strata_q4_mul_sigmoid_q8_1(
@@ -2284,7 +2522,7 @@ impl Qwen4Exp {
     }
 
     fn defer_moe_combine(&self, core: &EngineCore, n: usize) -> bool {
-        core.in_card_moe && n < K_STAGE_ROWS
+        core.in_card_moe && !core.bell && n < K_STAGE_ROWS
     }
 
     fn fuse_sh_gate(&self, core: &EngineCore, il: usize, n: usize) -> bool {
@@ -2424,111 +2662,148 @@ impl Qwen4Exp {
         }
         core.layers[il].card = 1;
         let rr = (n * core.n_used) as i32;
-        let gate_up = StrataMmvqIds {
-            table,
-            ids: core.d_ids as *const i32,
-            offset: 0,
-            x: core.xq as *const c_void,
-            x_stride: unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) },
-            x_every: core.n_used as i32,
-            _pad: 0,
-            y: core.g as *mut f32,
-            y_stride: 2 * core.n_ff_exp,
-        };
-        check_bool(
-            unsafe {
-                strata_native_mmvq_ids(
+        let mut fused_done = false;
+        if !core.gelu
+            && unsafe { strata_poly_moe_fused_enabled() > 0 }
+            && unsafe {
+                strata_poly_moe_fused_supported(
                     gu_type as i32,
-                    &gate_up,
-                    rr,
-                    core.n_embd as i32,
-                    (2 * core.n_ff_exp) as i32,
-                    core.st,
-                )
-            },
-            "strata_native_mmvq_ids(gate_up)",
-        )?;
-        let fused_swiglu_q8 = core.swiglu_q8 && !core.gelu && (core.n_ff_exp % 32 == 0);
-        if core.gelu {
-            check_rc(
-                unsafe {
-                    crate::kernels::strata_geglu_rows(
-                        core.g as *const f32,
-                        core.h as *mut f32,
-                        core.n_ff_exp as i32,
-                        rr,
-                        core.st,
-                    )
-                },
-                "strata_geglu_rows",
-            )?;
-        } else if fused_swiglu_q8 {
-            check_rc(
-                unsafe {
-                    strata_swiglu_clamp_q8_rows(
-                        core.g as *const f32,
-                        core.q8 as *mut c_void,
-                        core.n_ff_exp as i32,
-                        rr,
-                        core.clamp_exp[il],
-                        core.st,
-                    )
-                },
-                "strata_swiglu_clamp_q8_rows",
-            )?;
-        } else {
-            check_rc(
-                unsafe {
-                    strata_swiglu_clamp_rows(
-                        core.g as *const f32,
-                        core.h as *mut f32,
-                        core.n_ff_exp as i32,
-                        rr,
-                        core.clamp_exp[il],
-                        core.st,
-                    )
-                },
-                "strata_swiglu_clamp_rows",
-            )?;
-        }
-        if !fused_swiglu_q8 {
-            check_rc(
-                unsafe {
-                    strata_native_quantize_q8_1(
-                        core.h as *const f32,
-                        core.q8 as *mut c_void,
-                        (core.n_ff_exp * rr as usize) as i32,
-                        1,
-                        core.st,
-                    )
-                },
-                "strata_native_quantize_q8_1(draft_moe_card)",
-            )?;
-        }
-        let down = StrataMmvqIds {
-            table,
-            ids: core.d_ids as *const i32,
-            offset: 2 * gu_bytes,
-            x: core.q8 as *const c_void,
-            x_stride: unsafe { strata_native_q8_1_bytes(core.n_ff_exp as i32, 1) },
-            x_every: 1,
-            _pad: 0,
-            y: core.d as *mut f32,
-            y_stride: core.n_embd,
-        };
-        check_bool(
-            unsafe {
-                strata_native_mmvq_ids(
                     d_type as i32,
-                    &down,
-                    rr,
-                    core.n_ff_exp as i32,
                     core.n_embd as i32,
-                    core.st,
-                )
-            },
-            "strata_native_mmvq_ids(down)",
-        )?;
+                    core.n_ff_exp as i32,
+                ) > 0
+            }
+        {
+            let fa = crate::kernels::StrataPolyMoeFusedArgs {
+                table,
+                ids: core.d_ids as *const i32,
+                up_off: gu_bytes,
+                down_off: 2 * gu_bytes,
+                xq: core.xq as *const c_void,
+                hq: core.q8 as *mut c_void,
+                out: core.d as *mut f32,
+                grp_buf: core.d_grp as *mut c_void,
+                gate_scale: std::ptr::null(),
+                up_scale: std::ptr::null(),
+                clamp_limit: core.clamp_exp[il],
+                n_tok: n as i32,
+                n_used: core.n_used as i32,
+                n_embd: core.n_embd as i32,
+                n_ff: core.n_ff_exp as i32,
+                _pad: 0,
+            };
+            fused_done = check_bool(
+                unsafe { strata_poly_moe_fused_run(gu_type as i32, d_type as i32, &fa, core.st) },
+                "strata_poly_moe_fused_run",
+            )?;
+        }
+        if !fused_done {
+            let gate_up = StrataMmvqIds {
+                table,
+                ids: core.d_ids as *const i32,
+                offset: 0,
+                x: core.xq as *const c_void,
+                x_stride: unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) },
+                x_every: core.n_used as i32,
+                _pad: 0,
+                y: core.g as *mut f32,
+                y_stride: 2 * core.n_ff_exp,
+            };
+            check_bool(
+                unsafe {
+                    strata_native_mmvq_ids(
+                        gu_type as i32,
+                        &gate_up,
+                        rr,
+                        core.n_embd as i32,
+                        (2 * core.n_ff_exp) as i32,
+                        core.st,
+                    )
+                },
+                "strata_native_mmvq_ids(gate_up)",
+            )?;
+            let fused_swiglu_q8 = core.swiglu_q8 && !core.gelu && (core.n_ff_exp % 32 == 0);
+            if core.gelu {
+                check_rc(
+                    unsafe {
+                        crate::kernels::strata_geglu_rows(
+                            core.g as *const f32,
+                            core.h as *mut f32,
+                            core.n_ff_exp as i32,
+                            rr,
+                            core.st,
+                        )
+                    },
+                    "strata_geglu_rows",
+                )?;
+            } else if fused_swiglu_q8 {
+                check_rc(
+                    unsafe {
+                        strata_swiglu_clamp_q8_rows(
+                            core.g as *const f32,
+                            core.q8 as *mut c_void,
+                            core.n_ff_exp as i32,
+                            rr,
+                            core.clamp_exp[il],
+                            core.st,
+                        )
+                    },
+                    "strata_swiglu_clamp_q8_rows",
+                )?;
+            } else {
+                check_rc(
+                    unsafe {
+                        strata_swiglu_clamp_rows(
+                            core.g as *const f32,
+                            core.h as *mut f32,
+                            core.n_ff_exp as i32,
+                            rr,
+                            core.clamp_exp[il],
+                            core.st,
+                        )
+                    },
+                    "strata_swiglu_clamp_rows",
+                )?;
+            }
+            if !fused_swiglu_q8 {
+                check_rc(
+                    unsafe {
+                        strata_native_quantize_q8_1(
+                            core.h as *const f32,
+                            core.q8 as *mut c_void,
+                            (core.n_ff_exp * rr as usize) as i32,
+                            1,
+                            core.st,
+                        )
+                    },
+                    "strata_native_quantize_q8_1(draft_moe_card)",
+                )?;
+            }
+            let down = StrataMmvqIds {
+                table,
+                ids: core.d_ids as *const i32,
+                offset: 2 * gu_bytes,
+                x: core.q8 as *const c_void,
+                x_stride: unsafe { strata_native_q8_1_bytes(core.n_ff_exp as i32, 1) },
+                x_every: 1,
+                _pad: 0,
+                y: core.d as *mut f32,
+                y_stride: core.n_embd,
+            };
+            check_bool(
+                unsafe {
+                    strata_native_mmvq_ids(
+                        d_type as i32,
+                        &down,
+                        rr,
+                        core.n_ff_exp as i32,
+                        core.n_embd as i32,
+                        core.st,
+                    )
+                },
+                "strata_native_mmvq_ids(down)",
+            )?;
+        }
         Ok(true)
     }
 
@@ -3968,10 +4243,34 @@ impl ArchModel for Qwen4Exp {
         }
 
         if self.q8_cnt == 0 {
-            let n_cnt = self.hc_lr.max(core.n_embd) / 32;
+            let n_cnt = (self.hc_lr.div_ceil(32) + 1)
+                .max(core.n_embd / 32)
+                .max(16);
             let bytes = n_cnt * std::mem::size_of::<u32>();
             self.q8_cnt = core.dmalloc(bytes, "Q4 q8_cnt")?;
             core.zero_vram(self.q8_cnt, bytes)?;
+        }
+        if self.gr_fused_part == 0 && unsafe { strata_q4_gr_fused_enabled() > 0 } {
+            let mut part_floats: usize = 0;
+            let mut ssg_floats: usize = 0;
+            unsafe {
+                strata_q4_gr_fused_scratch_size(
+                    core.n_embd as i32,
+                    self.hc as i32,
+                    self.hc_lr as i32,
+                    8,
+                    &mut part_floats,
+                    &mut ssg_floats,
+                );
+            }
+            if part_floats > 0 && ssg_floats > 0 {
+                self.gr_fused_part = core.dmalloc(
+                    part_floats * std::mem::size_of::<f32>(),
+                    "GR fused part",
+                )?;
+                self.gr_fused_ssg =
+                    core.dmalloc(ssg_floats * std::mem::size_of::<f32>(), "GR fused ssg")?;
+            }
         }
 
         if core.draft && core.output.p != 0 && !self.draft_head_init {
@@ -4979,6 +5278,14 @@ impl ArchModel for Qwen4Exp {
             "strata_qwen4_loop_store_summary",
         )?;
         Ok(())
+    }
+
+    fn bells(&self) -> bool {
+        self.bells_on
+    }
+
+    fn bell_early_ring(&self) -> bool {
+        true
     }
 
     fn has_ple(&self) -> bool {

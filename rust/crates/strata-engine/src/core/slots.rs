@@ -407,11 +407,24 @@ impl SlotTable {
         }
     }
 
-    /// Synchronous fallback upload of all `full_cached` MoE layers.
+    /// Synchronous fallback upload of all `full_cached` (or optionally all `moe`) layers.
     pub fn upload_sync_with<FSync>(
         &mut self,
         layers: &[Layer],
         ne: usize,
+        sync_fn: FSync,
+    ) -> Result<()>
+    where
+        FSync: FnMut(u64, *const u8, usize) -> Result<()>,
+    {
+        self.upload_sync_with_opts(layers, ne, false, sync_fn)
+    }
+
+    pub fn upload_sync_with_opts<FSync>(
+        &mut self,
+        layers: &[Layer],
+        ne: usize,
+        include_partial: bool,
         mut sync_fn: FSync,
     ) -> Result<()>
     where
@@ -426,7 +439,7 @@ impl SlotTable {
         };
         let mut updated = Vec::new();
         for (il, l) in layers.iter().enumerate() {
-            if l.moe && l.full_cached && !l.slot.is_empty() {
+            if l.moe && (l.full_cached || include_partial) && !l.slot.is_empty() {
                 staged[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
                 updated.push(il);
             }
