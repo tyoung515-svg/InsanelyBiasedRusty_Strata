@@ -47,7 +47,7 @@ git submodule update --init
 .\build.ps1 -Target rust-test   -CudaArchs "86;89"  # runs all 10 Rust crates (all 7 arch suites) + Windows E2E HTTP gate
 .\build.ps1 -Target poly        -CudaArchs "86;89"  # builds C++ oracle strata-poly.exe (engine=cpp)
 .\build.ps1 -Target gpu-test    -CudaArchs "86;89"  # runs 37 CUDA/C++ kernel tests + 15 bailingmoe3 parity checks
-python tools\ab_cpp_vs_rust_engine.py --reps 3      # real C++ vs. Rust A/B gate (identity, 128-tok parity, VRAM parity, 1k/4k/16k perf)
+python tools\ab_cpp_vs_rust_engine.py               # real C++ vs. Rust A/B gate (Gate 1 identity, Gate 2 frozen parity, Gate 3 VRAM, Gate 4 perf, Gate 5 live greedy match)
 ```
 
 Serve **Qwen4-35B-A3B** using the native Rust server + Rust CUDA host engine (`rust\target\release\strata-poly.exe`):
