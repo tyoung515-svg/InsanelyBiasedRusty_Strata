@@ -836,6 +836,7 @@ pub struct EngineCore {
     pub d_wts: u64,
     pub h_ids: *mut i32,
     pub d_slots: u64,
+    pub d_grp: u64,
     pub h_slots: Vec<u64>,
     pub h_slots_pin: [*mut u64; 2],
     pub h_slots_cap: usize,
@@ -1118,6 +1119,7 @@ impl EngineCore {
             d_wts: 0,
             h_ids: std::ptr::null_mut(),
             d_slots: 0,
+            d_grp: 0,
             h_slots: Vec::new(),
             h_slots_pin: [std::ptr::null_mut(); 2],
             h_slots_cap: 0,
@@ -1932,6 +1934,9 @@ impl EngineCore {
             let slots_total = self.layers.len() * self.n_expert;
             let slots_bytes = slots_total * std::mem::size_of::<u64>();
             self.d_slots = self.dmalloc(slots_bytes, "scratch")?;
+            if unsafe { crate::kernels::strata_poly_moe_fused_enabled() > 0 } {
+                self.d_grp = self.dmalloc(1024, "scratch")?;
+            }
             if slots_total > 0 {
                 self.h_slots_pin[0] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
                 self.h_slots_pin[1] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();

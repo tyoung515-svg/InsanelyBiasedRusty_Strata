@@ -769,6 +769,7 @@ protected:
     float* d_wts_ = nullptr;
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
+    void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     Mapped stage_map_;                            ///< VMM backing for stage_ when read() can widen it

@@ -19,8 +19,9 @@ use crate::kernels::{
     strata_geglu_rows, strata_gemm_f32, strata_gemv_bf16, strata_gemv_f32, strata_gemv_pair,
     strata_moe_sum, strata_native_mmvq, strata_native_mmvq_ids, strata_native_mmvq_ids_supported,
     strata_native_mmvq_pair, strata_native_q8_1_bytes, strata_native_quantize_q8_1,
+    strata_poly_moe_fused_enabled, strata_poly_moe_fused_run, strata_poly_moe_fused_supported,
     strata_swiglu_clamp_q8_rows, strata_swiglu_clamp_rows, MmqCtx, StrataCpuExpert,
-    StrataGpuCachedBatch, StrataMmvqIds, StrataNoexceptFn,
+    StrataGpuCachedBatch, StrataMmvqIds, StrataNoexceptFn, StrataPolyMoeFusedArgs,
 };
 
 use super::{
@@ -832,114 +833,151 @@ pub fn moe_card_with(
     let rr = (n * core.n_used) as i32;
     let table =
         (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
-    let gate_up = StrataMmvqIds {
-        table,
-        ids: core.d_ids as *const i32,
-        offset: 0,
-        x: core.xq as *const c_void,
-        x_stride: unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) },
-        x_every: core.n_used as i32,
-        _pad: 0,
-        y: core.g as *mut f32,
-        y_stride: 2 * core.n_ff_exp,
-    };
-    if !check_bool(
-        unsafe {
-            strata_native_mmvq_ids(
+    let mut fused_done = false;
+    if !core.gelu
+        && unsafe { strata_poly_moe_fused_enabled() > 0 }
+        && unsafe {
+            strata_poly_moe_fused_supported(
                 gu_type as i32,
-                &gate_up,
-                rr,
-                core.n_embd as i32,
-                (2 * core.n_ff_exp) as i32,
-                core.st,
-            )
-        },
-        "strata_native_mmvq_ids(gate_up)",
-    )? {
-        bail!("strata_native_mmvq_ids(gate_up) returned false");
-    }
-    let fused_swiglu_q8 = core.swiglu_q8 && !core.gelu && (core.n_ff_exp % 32 == 0);
-    if core.gelu {
-        check_rc(
-            unsafe {
-                strata_geglu_rows(
-                    core.g as *const f32,
-                    core.h as *mut f32,
-                    core.n_ff_exp as i32,
-                    rr,
-                    core.st,
-                )
-            },
-            "strata_geglu_rows",
-        )?;
-    } else if fused_swiglu_q8 {
-        check_rc(
-            unsafe {
-                strata_swiglu_clamp_q8_rows(
-                    core.g as *const f32,
-                    core.q8 as *mut c_void,
-                    core.n_ff_exp as i32,
-                    rr,
-                    core.clamp_exp[il],
-                    core.st,
-                )
-            },
-            "strata_swiglu_clamp_q8_rows",
-        )?;
-    } else {
-        check_rc(
-            unsafe {
-                strata_swiglu_clamp_rows(
-                    core.g as *const f32,
-                    core.h as *mut f32,
-                    core.n_ff_exp as i32,
-                    rr,
-                    core.clamp_exp[il],
-                    core.st,
-                )
-            },
-            "strata_swiglu_clamp_rows",
-        )?;
-    }
-    if !fused_swiglu_q8 {
-        check_rc(
-            unsafe {
-                strata_native_quantize_q8_1(
-                    core.h as *const f32,
-                    core.q8 as *mut c_void,
-                    (core.n_ff_exp as i32) * rr,
-                    1,
-                    core.st,
-                )
-            },
-            "strata_native_quantize_q8_1",
-        )?;
-    }
-    let down = StrataMmvqIds {
-        table,
-        ids: core.d_ids as *const i32,
-        offset: 2 * gu_bytes,
-        x: core.q8 as *const c_void,
-        x_stride: unsafe { strata_native_q8_1_bytes(core.n_ff_exp as i32, 1) },
-        x_every: 1,
-        _pad: 0,
-        y: core.d as *mut f32,
-        y_stride: core.n_embd,
-    };
-    if !check_bool(
-        unsafe {
-            strata_native_mmvq_ids(
                 d_type as i32,
-                &down,
-                rr,
-                core.n_ff_exp as i32,
                 core.n_embd as i32,
-                core.st,
-            )
-        },
-        "strata_native_mmvq_ids(down)",
-    )? {
-        bail!("strata_native_mmvq_ids(down) returned false");
+                core.n_ff_exp as i32,
+            ) > 0
+        }
+    {
+        let fa = StrataPolyMoeFusedArgs {
+            table,
+            ids: core.d_ids as *const i32,
+            up_off: gu_bytes,
+            down_off: 2 * gu_bytes,
+            xq: core.xq as *const c_void,
+            hq: core.q8 as *mut c_void,
+            out: core.d as *mut f32,
+            grp_buf: core.d_grp as *mut c_void,
+            gate_scale: std::ptr::null(),
+            up_scale: std::ptr::null(),
+            clamp_limit: core.clamp_exp[il],
+            n_tok: n as i32,
+            n_used: core.n_used as i32,
+            n_embd: core.n_embd as i32,
+            n_ff: core.n_ff_exp as i32,
+            _pad: 0,
+        };
+        fused_done = check_bool(
+            unsafe { strata_poly_moe_fused_run(gu_type as i32, d_type as i32, &fa, core.st) },
+            "strata_poly_moe_fused_run",
+        )?;
+    }
+    if !fused_done {
+        let gate_up = StrataMmvqIds {
+            table,
+            ids: core.d_ids as *const i32,
+            offset: 0,
+            x: core.xq as *const c_void,
+            x_stride: unsafe { strata_native_q8_1_bytes(core.n_embd as i32, 1) },
+            x_every: core.n_used as i32,
+            _pad: 0,
+            y: core.g as *mut f32,
+            y_stride: 2 * core.n_ff_exp,
+        };
+        if !check_bool(
+            unsafe {
+                strata_native_mmvq_ids(
+                    gu_type as i32,
+                    &gate_up,
+                    rr,
+                    core.n_embd as i32,
+                    (2 * core.n_ff_exp) as i32,
+                    core.st,
+                )
+            },
+            "strata_native_mmvq_ids(gate_up)",
+        )? {
+            bail!("strata_native_mmvq_ids(gate_up) returned false");
+        }
+        let fused_swiglu_q8 = core.swiglu_q8 && !core.gelu && (core.n_ff_exp % 32 == 0);
+        if core.gelu {
+            check_rc(
+                unsafe {
+                    strata_geglu_rows(
+                        core.g as *const f32,
+                        core.h as *mut f32,
+                        core.n_ff_exp as i32,
+                        rr,
+                        core.st,
+                    )
+                },
+                "strata_geglu_rows",
+            )?;
+        } else if fused_swiglu_q8 {
+            check_rc(
+                unsafe {
+                    strata_swiglu_clamp_q8_rows(
+                        core.g as *const f32,
+                        core.q8 as *mut c_void,
+                        core.n_ff_exp as i32,
+                        rr,
+                        core.clamp_exp[il],
+                        core.st,
+                    )
+                },
+                "strata_swiglu_clamp_q8_rows",
+            )?;
+        } else {
+            check_rc(
+                unsafe {
+                    strata_swiglu_clamp_rows(
+                        core.g as *const f32,
+                        core.h as *mut f32,
+                        core.n_ff_exp as i32,
+                        rr,
+                        core.clamp_exp[il],
+                        core.st,
+                    )
+                },
+                "strata_swiglu_clamp_rows",
+            )?;
+        }
+        if !fused_swiglu_q8 {
+            check_rc(
+                unsafe {
+                    strata_native_quantize_q8_1(
+                        core.h as *const f32,
+                        core.q8 as *mut c_void,
+                        (core.n_ff_exp as i32) * rr,
+                        1,
+                        core.st,
+                    )
+                },
+                "strata_native_quantize_q8_1",
+            )?;
+        }
+        let down = StrataMmvqIds {
+            table,
+            ids: core.d_ids as *const i32,
+            offset: 2 * gu_bytes,
+            x: core.q8 as *const c_void,
+            x_stride: unsafe { strata_native_q8_1_bytes(core.n_ff_exp as i32, 1) },
+            x_every: 1,
+            _pad: 0,
+            y: core.d as *mut f32,
+            y_stride: core.n_embd,
+        };
+        if !check_bool(
+            unsafe {
+                strata_native_mmvq_ids(
+                    d_type as i32,
+                    &down,
+                    rr,
+                    core.n_ff_exp as i32,
+                    core.n_embd as i32,
+                    core.st,
+                )
+            },
+            "strata_native_mmvq_ids(down)",
+        )? {
+            bail!("strata_native_mmvq_ids(down) returned false");
+        }
     }
     if !model.moe_sum_later(core, il, n) {
         check_rc(

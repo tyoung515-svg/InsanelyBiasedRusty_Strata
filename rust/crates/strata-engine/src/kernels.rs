@@ -277,6 +277,50 @@ impl Default for StrataCpuExpert {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct StrataPolyMoeFusedArgs {
+    pub table: *const *const c_void,
+    pub ids: *const i32,
+    pub up_off: usize,
+    pub down_off: usize,
+    pub xq: *const c_void,
+    pub hq: *mut c_void,
+    pub out: *mut f32,
+    pub grp_buf: *mut c_void,
+    pub gate_scale: *const f32,
+    pub up_scale: *const f32,
+    pub clamp_limit: f32,
+    pub n_tok: i32,
+    pub n_used: i32,
+    pub n_embd: i32,
+    pub n_ff: i32,
+    pub _pad: i32,
+}
+
+impl Default for StrataPolyMoeFusedArgs {
+    fn default() -> Self {
+        Self {
+            table: std::ptr::null(),
+            ids: std::ptr::null(),
+            up_off: 0,
+            down_off: 0,
+            xq: std::ptr::null(),
+            hq: std::ptr::null_mut(),
+            out: std::ptr::null_mut(),
+            grp_buf: std::ptr::null_mut(),
+            gate_scale: std::ptr::null(),
+            up_scale: std::ptr::null(),
+            clamp_limit: 0.0,
+            n_tok: 0,
+            n_used: 0,
+            n_embd: 0,
+            n_ff: 0,
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct StrataGpuCachedBatch {
     pub device: i32,
     pub split: i32,
@@ -1660,6 +1704,20 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn strata_poly_moe_fused_enabled() -> i32;
+    pub fn strata_poly_moe_fused_supported(
+        gu_type: i32,
+        d_type: i32,
+        n_embd: i32,
+        n_ff: i32,
+    ) -> i32;
+    pub fn strata_poly_moe_fused_run(
+        gu_type: i32,
+        d_type: i32,
+        args: *const StrataPolyMoeFusedArgs,
+        stream: *mut c_void,
+    ) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
@@ -2247,6 +2305,8 @@ mod tests {
             assert_eq!(size_of::<StrataKernelsRuntimeInfo>(), 24);
             assert_eq!(offset_of!(StrataKernelsRuntimeInfo, cudart_module_handle), 8);
             assert_eq!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected), 16);
+            assert_eq!(size_of::<StrataPolyMoeFusedArgs>(), 104);
+            assert_eq!(offset_of!(StrataPolyMoeFusedArgs, clamp_limit), 80);
         }
     }
 

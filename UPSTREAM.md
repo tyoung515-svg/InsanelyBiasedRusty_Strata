@@ -148,6 +148,7 @@ program, not part of the build) takes the same `@FILE` for `--tokens` and `--for
 ## Opt-in Ports from PolyStrata (`4918713..3649b66`, default OFF)
 
 - **`STRATA_POLY_GR_FUSED=1`** (from PolyStrata `a964020`, `becd21d`, source commit `3649b66`, MIT): `src/poly/qwen4_gr_fused.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::hc_mix` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) for `n <= 2`.
+- **`STRATA_POLY_MOE_FUSED=1`** (from PolyStrata `4b6b7aa`, source commit `3649b66`, MIT): `src/poly/moe_grouped.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Engine::moe_card` (`src/poly/engine.cpp`), `moe::moe_card_with` (`rust/crates/strata-engine/src/core/moe.rs`), and `Qwen4Exp::draft_moe_card` (`rust/crates/strata-engine/src/arch/qwen4exp.rs`).
 
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 

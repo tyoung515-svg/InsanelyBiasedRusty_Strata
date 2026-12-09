@@ -309,9 +309,32 @@ STRATA_KERNELS_API int32_t strata_q4_draft_head_gemv(const void* q4_head, const 
 STRATA_KERNELS_API int32_t strata_q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t* vocab_dev, int64_t out_rows, void* dst, void* stream);
 STRATA_KERNELS_API int32_t strata_q4_likeliest_remap(const float* logits, int32_t n, const int32_t* vocab_dev, strata_likeliest_t* out, void* stream);
 
+typedef struct strata_poly_moe_fused_args {
+    const void* const* table;
+    const int32_t* ids;
+    size_t up_off;
+    size_t down_off;
+    const void* xq;
+    void* hq;
+    float* out;
+    void* grp_buf;
+    const float* gate_scale;
+    const float* up_scale;
+    float clamp_limit;
+    int32_t n_tok;
+    int32_t n_used;
+    int32_t n_embd;
+    int32_t n_ff;
+    int32_t _pad;
+} strata_poly_moe_fused_args_t;
+
 STRATA_KERNELS_API int32_t strata_q4_gr_fused_enabled(void);
 STRATA_KERNELS_API void strata_q4_gr_fused_scratch_size(int32_t n_embd, int32_t hc, int32_t hc_lr, int32_t max_rows, size_t* part_floats, size_t* ssg_floats);
 STRATA_KERNELS_API int32_t strata_q4_gr_fused_read(int32_t w_down_type, const void* w_down, int32_t w_inj_type, const void* w_inj, int32_t has_inject, int32_t w_up_type, const void* w_up, float* r_io, const float* block_out, const float* prev_inject, const float* w_norm, float* out_mixed, void* out_xq, float* out_inj, float* part_buf, float* ssg_buf, uint32_t* q8_cnt, int32_t n_embd, int32_t hc, int32_t hc_lr, int32_t rows, float eps, void* stream);
+
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_enabled(void);
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_supported(int32_t gu_type, int32_t d_type, int32_t n_embd, int32_t n_ff);
+STRATA_KERNELS_API int32_t strata_poly_moe_fused_run(int32_t gu_type, int32_t d_type, const strata_poly_moe_fused_args_t* args, void* stream);
 
 // ---- 11. Native MMVQ (native_mmvq.cu) ----
 

@@ -5,6 +5,7 @@
 #include "draft_head_q4.hpp"
 #include "gdn_mma.hpp"
 #include "mmq.hpp"
+#include "moe_grouped.hpp"
 #include "qwen4_fused.hpp"
 #include "qwen4_gr_fused.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -58,6 +59,8 @@ static_assert(sizeof(strata_kernels_runtime_info_t) == 24, "strata_kernels_runti
 static_assert(offsetof(strata_kernels_runtime_info_t, cudart_module_handle) == 8, "runtime_info cudart_module_handle offset");
 static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, "runtime_info dual_dll_detected offset");
 static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t size");
+static_assert(sizeof(strata_poly_moe_fused_args_t) == 104, "strata_poly_moe_fused_args_t size");
+static_assert(offsetof(strata_poly_moe_fused_args_t, clamp_limit) == 80, "moe_fused clamp_limit offset");
 
 #ifdef _WIN32
 static uint64_t find_loaded_cudart_hmodule(int cudart_ver) noexcept {
@@ -322,6 +325,31 @@ void strata_q4_gr_fused_scratch_size(int32_t ne, int32_t hc, int32_t hclr, int32
 }
 int32_t strata_q4_gr_fused_read(int32_t wdt, const void* wd, int32_t wit, const void* wi, int32_t hi, int32_t wut, const void* wu, float* rio, const float* bo, const float* pi, const float* wn, float* om, void* oxq, float* oi, float* pb, float* sb, uint32_t* cnt, int32_t ne, int32_t hc, int32_t hclr, int32_t rows, float eps, void* s) {
     return run_bool([&] { return strata::poly::q4_gr_fused_read(wdt, wd, wit, wi, hi != 0, wut, wu, rio, bo, pi, wn, om, oxq, oi, pb, sb, reinterpret_cast<unsigned*>(cnt), ne, hc, hclr, rows, eps, s); });
+}
+
+int32_t strata_poly_moe_fused_enabled(void) { return run_bool([&] { return strata::poly::poly_moe_fused_enabled(); }); }
+int32_t strata_poly_moe_fused_supported(int32_t gt, int32_t dt, int32_t ne, int32_t nf) { return run_bool([&] { return strata::poly::poly_moe_fused_supported(gt, dt, ne, nf); }); }
+int32_t strata_poly_moe_fused_run(int32_t gt, int32_t dt, const strata_poly_moe_fused_args_t* a, void* s) {
+    return run_bool([&] {
+        if (!a) throw std::invalid_argument("null moe_fused_args");
+        strata::poly::PolyMoeFusedArgs fa;
+        fa.table = a->table;
+        fa.ids = a->ids;
+        fa.up_off = a->up_off;
+        fa.down_off = a->down_off;
+        fa.xq = a->xq;
+        fa.hq = a->hq;
+        fa.out = a->out;
+        fa.grp_buf = a->grp_buf;
+        fa.gate_scale = a->gate_scale;
+        fa.up_scale = a->up_scale;
+        fa.clamp_limit = a->clamp_limit;
+        fa.n_tok = a->n_tok;
+        fa.n_used = a->n_used;
+        fa.n_embd = a->n_embd;
+        fa.n_ff = a->n_ff;
+        return strata::poly::poly_moe_fused_run(gt, dt, fa, s);
+    });
 }
 
 // ---- 11. Native MMVQ ----
