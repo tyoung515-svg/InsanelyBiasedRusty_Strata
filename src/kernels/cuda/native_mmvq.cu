@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include <atomic>
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -1341,12 +1342,16 @@ struct SmallTraits<MXFP4Block, 4> {
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
-int g_b6_rows = [] { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); return v ? std::atoi(v) : 0; }();
+std::atomic<int> g_b6_rows{[] { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); return v ? std::atoi(v) : 0; }()};
+std::atomic<int> g_tsum{[] { const char* v = std::getenv("STRATA_TSUM"); return (v && v[0] == '1') ? 1 : 0; }()};
+std::atomic<int> g_no_rows2{[] { const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2"); return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0); }()};
+std::atomic<int> g_q8_packed{[] { const char* v = std::getenv("STRATA_Q8_PACKED"); return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0; }()};
+std::atomic<int> g_q6_packed{[] { const char* v = std::getenv("STRATA_Q6_PACKED"); return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0; }()};
+std::atomic<int> g_q2_warp{[] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }()};
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
-    return on;
+    return g_tsum.load(std::memory_order_relaxed) != 0;
 }
 
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
@@ -1482,10 +1487,7 @@ bool q8_0_rows1(int n_in, int n_out) {
         (void) n_in; (void) n_out;
         return false;
     } else {
-        static const int env = [] {
-            const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-            return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
-        }();
+        const int env = g_no_rows2.load(std::memory_order_relaxed);
         if (env == 0) return false;
         const int c = dev_class();
         return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048);
@@ -1642,8 +1644,9 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
     if constexpr (!B6X<F>::ok) {
         return false;
     } else {
-        if (g_b6_rows <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
-        const int rows = g_b6_rows == 1 ? 2 : g_b6_rows;
+        const int b6 = g_b6_rows.load(std::memory_order_relaxed);
+        if (b6 <= 0 || !g_multi_exact || s26_tsum_on() || n_in / F::DIV < 1) return false;
+        const int rows = b6 == 1 ? 2 : b6;
         const dim3 threads(WARP, WARPS);
         if (rows == 2)
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -1673,10 +1676,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     float* const no_y2 = nullptr;
     // #783 PR-h (stuchapin909): two rows per block for every K, not only small K - each row keeps its own partial sums and
     // reduction, so a row's result does not depend on its neighbour; STRATA_NO_MMVQ_ROWS2=1 keeps one row for large K
-    static const bool rows1 = [] {
-        const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+    const bool rows1 = g_no_rows2.load(std::memory_order_relaxed) > 0;
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
         if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
         else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
@@ -2420,11 +2420,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 } // namespace
 
 bool native_q8_0_packed_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q8_PACKED");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    return g_q8_packed.load(std::memory_order_relaxed) != 0;
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
@@ -2455,11 +2451,7 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
 
 bool native_q6_k_packed_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_Q6_PACKED");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    return g_q6_packed.load(std::memory_order_relaxed) != 0;
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
@@ -2583,8 +2575,20 @@ void native_q6_k_unpack(const void* weights) {
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
-void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
-int native_mmvq_b6_rows() { return g_b6_rows; }
+void native_mmvq_set_b6_rows(int mode) { g_b6_rows.store(mode, std::memory_order_relaxed); }
+int native_mmvq_b6_rows() { return g_b6_rows.load(std::memory_order_relaxed); }
+void native_mmvq_set_wave_off(bool off) {
+#if defined(STRATA_HIP_GFX906)
+    g_wave_off = off;
+#else
+    (void) off;
+#endif
+}
+void native_mmvq_set_tsum(bool on) { g_tsum.store(on ? 1 : 0, std::memory_order_relaxed); }
+void native_mmvq_set_no_rows2(int mode) { g_no_rows2.store(mode, std::memory_order_relaxed); }
+void native_mmvq_set_q8_packed(bool on) { g_q8_packed.store(on ? 1 : 0, std::memory_order_relaxed); }
+void native_mmvq_set_q6_packed(bool on) { g_q6_packed.store(on ? 1 : 0, std::memory_order_relaxed); }
+void native_mmvq_set_q2_warp(int mode) { g_q2_warp.store(mode, std::memory_order_relaxed); }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
@@ -2735,7 +2739,7 @@ __global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20B
 }
 bool q2_0_warp_rows_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    const int env = g_q2_warp.load(std::memory_order_relaxed);
     if (env >= 0) return env == 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;

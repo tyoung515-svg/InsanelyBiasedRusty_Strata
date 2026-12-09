@@ -46,6 +46,9 @@ private:
     std::atomic<bool> quit_{false};
 };
 
+/// Set the spin count before idle CPU worker threads sleep (overrides STRATA_WORKER_SPINS).
+void set_worker_spins(int spins);
+
 /// One routed expert of a token: its three matrices in the GGUF, its router weight, and which of the call's tokens
 /// it is for.
 struct CpuExpert {

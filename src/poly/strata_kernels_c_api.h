@@ -136,9 +136,23 @@ typedef struct strata_kernels_runtime_info {
     int32_t _pad;
 } strata_kernels_runtime_info_t;
 
+typedef struct strata_kernels_config {
+    int32_t b6_mmvq_rows;   // -1 = keep default, >=0 = set
+    int32_t multi_exact;    // -1 = keep default, 0/1 = set
+    int32_t wave_off;       // -1 = keep default, 0/1 = set
+    int32_t tsum;           // -1 = keep default, 0/1 = set
+    int32_t no_mmvq_rows2;  // -1 = keep default, 0 = allow rows2, 1 = force rows1
+    int32_t q8_packed;      // -1 = keep default, 0/1 = set
+    int32_t q6_packed;      // -1 = keep default, 0/1 = set
+    int32_t q2_warp;        // -2 = keep default, -1 = auto, 0/1 = set
+    int32_t mmvq_il_rows;   // -1 = keep default, >=0 = set
+    int32_t worker_spins;   // -1 = keep default, >=0 = set
+} strata_kernels_config_t;
+
 STRATA_KERNELS_API int32_t strata_kernels_abi_version(void);
 STRATA_KERNELS_API const char* strata_kernels_last_error(void);
 STRATA_KERNELS_API int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out);
+STRATA_KERNELS_API int32_t strata_kernels_apply_config(const strata_kernels_config_t* cfg);
 
 // ---- 2. CPU Workers & Experts ----
 

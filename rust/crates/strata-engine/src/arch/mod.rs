@@ -57,8 +57,13 @@ impl ArchKind {
 
 /// Dispatch concrete `ArchModel` implementation for all 7 supported architectures.
 pub fn create_arch(kind: ArchKind) -> Result<Box<dyn ArchModel>> {
+    create_arch_with_b6(kind, None)
+}
+
+/// Dispatch concrete `ArchModel` implementation with a centrally parsed `STRATA_B6_MMVQ_ROWS` setting.
+pub fn create_arch_with_b6(kind: ArchKind, b6_env: Option<i32>) -> Result<Box<dyn ArchModel>> {
     match kind {
-        ArchKind::Qwen4Exp { looped } => Ok(Box::new(qwen4exp::Qwen4Exp::new(looped))),
+        ArchKind::Qwen4Exp { looped } => Ok(Box::new(qwen4exp::Qwen4Exp::new_with_b6(looped, b6_env))),
         ArchKind::BailingMoe3 { looped } => Ok(Box::new(bailingmoe3::BailingMoe3::new(looped))),
         ArchKind::Gemma4 => Ok(Box::new(gemma4::Gemma4::new())),
         ArchKind::Glm5Next => Ok(Box::new(glm5next::Glm5Next::new())),

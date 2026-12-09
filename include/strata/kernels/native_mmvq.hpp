@@ -38,6 +38,12 @@ bool native_mmvq_multi_exact();
 // Set before graph capture.
 void native_mmvq_set_b6_rows(int mode);
 int native_mmvq_b6_rows();
+void native_mmvq_set_wave_off(bool off);
+void native_mmvq_set_tsum(bool on);
+void native_mmvq_set_no_rows2(int mode); // -1 = auto/env, 0 = allow rows2, 1 = force rows1
+void native_mmvq_set_q8_packed(bool on);
+void native_mmvq_set_q6_packed(bool on);
+void native_mmvq_set_q2_warp(int mode);  // -1 = auto, 0 = off, 1 = on
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does

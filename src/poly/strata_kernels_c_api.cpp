@@ -55,6 +55,7 @@ static_assert(offsetof(strata_gpu_cached_batch_t, stream) == offsetof(strata::po
 static_assert(sizeof(strata_kernels_runtime_info_t) == 24, "strata_kernels_runtime_info_t size");
 static_assert(offsetof(strata_kernels_runtime_info_t, cudart_module_handle) == 8, "runtime_info cudart_module_handle offset");
 static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, "runtime_info dual_dll_detected offset");
+static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t size");
 
 #ifdef _WIN32
 static bool starts_with_ci(const char* s, const char* prefix) noexcept {
@@ -163,6 +164,21 @@ int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out) {
         out->dual_dll_detected = 0;
 #endif
         out->_pad = 0;
+    });
+}
+int32_t strata_kernels_apply_config(const strata_kernels_config_t* cfg) {
+    return run_void([&] {
+        if (!cfg) throw std::invalid_argument("strata_kernels_apply_config: null cfg");
+        if (cfg->b6_mmvq_rows >= 0) strata::kernels::native_mmvq_set_b6_rows(cfg->b6_mmvq_rows);
+        if (cfg->multi_exact >= 0) strata::kernels::native_mmvq_set_multi_exact(cfg->multi_exact != 0);
+        if (cfg->wave_off >= 0) strata::kernels::native_mmvq_set_wave_off(cfg->wave_off != 0);
+        if (cfg->tsum >= 0) strata::kernels::native_mmvq_set_tsum(cfg->tsum != 0);
+        if (cfg->no_mmvq_rows2 >= 0) strata::kernels::native_mmvq_set_no_rows2(cfg->no_mmvq_rows2);
+        if (cfg->q8_packed >= 0) strata::kernels::native_mmvq_set_q8_packed(cfg->q8_packed != 0);
+        if (cfg->q6_packed >= 0) strata::kernels::native_mmvq_set_q6_packed(cfg->q6_packed != 0);
+        if (cfg->q2_warp >= -1) strata::kernels::native_mmvq_set_q2_warp(cfg->q2_warp);
+        if (cfg->mmvq_il_rows >= 0) strata::kernels::native_mmvq_il_tune(cfg->mmvq_il_rows);
+        if (cfg->worker_spins >= 0) strata::poly::set_worker_spins(cfg->worker_spins);
     });
 }
 

@@ -51,6 +51,82 @@ pub struct StrataKernelsRuntimeInfo {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct StrataKernelsConfig {
+    pub b6_mmvq_rows: i32,
+    pub multi_exact: i32,
+    pub wave_off: i32,
+    pub tsum: i32,
+    pub no_mmvq_rows2: i32,
+    pub q8_packed: i32,
+    pub q6_packed: i32,
+    pub q2_warp: i32,
+    pub mmvq_il_rows: i32,
+    pub worker_spins: i32,
+}
+
+impl Default for StrataKernelsConfig {
+    fn default() -> Self {
+        Self {
+            b6_mmvq_rows: -1,
+            multi_exact: -1,
+            wave_off: -1,
+            tsum: -1,
+            no_mmvq_rows2: -1,
+            q8_packed: -1,
+            q6_packed: -1,
+            q2_warp: -2,
+            mmvq_il_rows: -1,
+            worker_spins: -1,
+        }
+    }
+}
+
+impl StrataKernelsConfig {
+    /// Reads all DLL-side kernel environment knobs once from the Rust process environment.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(v) = std::env::var("STRATA_B6_MMVQ_ROWS") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.b6_mmvq_rows = trimmed.parse::<i32>().unwrap_or(0).max(0);
+            }
+        }
+        if let Ok(v) = std::env::var("STRATA_MMVQ_WAVE") {
+            cfg.wave_off = if v.trim() == "0" { 1 } else { 0 };
+        }
+        if let Ok(v) = std::env::var("STRATA_TSUM") {
+            cfg.tsum = if v.starts_with('1') { 1 } else { 0 };
+        }
+        if let Ok(v) = std::env::var("STRATA_NO_MMVQ_ROWS2") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.no_mmvq_rows2 = if trimmed.starts_with('0') { 0 } else { 1 };
+            }
+        }
+        if let Ok(v) = std::env::var("STRATA_Q8_PACKED") {
+            cfg.q8_packed = if v == "1" { 1 } else { 0 };
+        }
+        if let Ok(v) = std::env::var("STRATA_Q6_PACKED") {
+            cfg.q6_packed = if v == "1" { 1 } else { 0 };
+        }
+        if let Ok(v) = std::env::var("STRATA_Q2_WARP") {
+            if !v.is_empty() {
+                cfg.q2_warp = if v.starts_with('0') { 0 } else { 1 };
+            }
+        }
+        if let Ok(v) = std::env::var("STRATA_WORKER_SPINS") {
+            if let Ok(n) = v.trim().parse::<i32>() {
+                if n >= 0 {
+                    cfg.worker_spins = n;
+                }
+            }
+        }
+        cfg
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct StrataKvq8 {
     pub codes: *const i8,
     pub scales: *const u16,
@@ -313,15 +389,18 @@ const _: () = {
     assert!(size_of::<StrataKernelsRuntimeInfo>() == 24);
     assert!(offset_of!(StrataKernelsRuntimeInfo, cudart_module_handle) == 8);
     assert!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected) == 16);
+
+    assert!(size_of::<StrataKernelsConfig>() == 40);
 };
 
 // ---- Raw `extern "C"` Bindings ----
 
 extern "C" {
-    // 1. Error, Version & Runtime Identity (3)
+    // 1. Error, Version & Runtime Identity (4)
     pub fn strata_kernels_abi_version() -> i32;
     pub fn strata_kernels_last_error() -> *const c_char;
     pub fn strata_kernels_runtime_info(out: *mut StrataKernelsRuntimeInfo) -> i32;
+    pub fn strata_kernels_apply_config(cfg: *const StrataKernelsConfig) -> i32;
 
     // 2. CPU Workers & Experts (5)
     pub fn strata_workers_create(threads: i32) -> *mut StrataWorkers;
@@ -1859,6 +1938,13 @@ pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
         }
     }
     Ok(info)
+}
+
+pub fn apply_kernels_config(cfg: &StrataKernelsConfig) -> KernelResult<()> {
+    check_rc(
+        unsafe { strata_kernels_apply_config(cfg) },
+        "strata_kernels_apply_config",
+    )
 }
 
 #[inline]

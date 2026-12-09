@@ -2714,6 +2714,13 @@ impl PolyEngineImpl {
 
     pub fn open_ex(mut opts: EngineOptions, kv: &[(&str, &str)]) -> Result<Self> {
         crate::kernels::verify_kernels_runtime()?;
+        let kernel_cfg = crate::kernels::StrataKernelsConfig::from_env();
+        crate::kernels::apply_kernels_config(&kernel_cfg)?;
+        let b6_env = if kernel_cfg.b6_mmvq_rows >= 0 {
+            Some(kernel_cfg.b6_mmvq_rows)
+        } else {
+            None
+        };
         for &(k, v) in kv {
             opts.apply_option_kv(k, v)?;
         }
@@ -2775,7 +2782,7 @@ impl PolyEngineImpl {
 
         if starts.is_empty() {
             let dev = get_device().unwrap_or(0);
-            let mut model = crate::arch::create_arch(kind)?;
+            let mut model = crate::arch::create_arch_with_b6(kind, b6_env)?;
             let mut core = EngineCore::new(gg, None, opts.clone(), dev);
             core.load(model.as_mut(), opts)?;
             return Ok(Self { core, model });
@@ -2798,7 +2805,7 @@ impl PolyEngineImpl {
             let dev = (k as i32) % devices.max(1);
             set_device(dev)?;
             let shard_gg = Shards::open(&so.model)?;
-            let mut model = crate::arch::create_arch(kind)?;
+            let mut model = crate::arch::create_arch_with_b6(kind, b6_env)?;
             let mut core = EngineCore::new(shard_gg, None, so.clone(), dev);
             core.lo = start;
             core.end = if last { -1 } else { starts[k + 1] as isize };

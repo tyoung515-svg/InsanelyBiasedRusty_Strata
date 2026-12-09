@@ -29,10 +29,10 @@ constexpr int kRowsPerTask = 32;
 constexpr int kRowsPerDownTask = 16;
 // About a millisecond of pause instructions before a worker sleeps; STRATA_WORKER_SPINS=N for another count (a
 // laptop whose CPU is not the lane that matters cools down with a few hundred).
-const int kSpinsBeforeSleep = [] {
+std::atomic<int> g_spins_before_sleep{[] {
     const char* v = std::getenv("STRATA_WORKER_SPINS");
     return v && std::atoi(v) >= 0 ? std::atoi(v) : 20000;
-}();
+}()};
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
@@ -44,6 +44,12 @@ void init_once() {
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
 }  // namespace
+
+void set_worker_spins(int spins) {
+    if (spins >= 0) {
+        g_spins_before_sleep.store(spins, std::memory_order_relaxed);
+    }
+}
 
 Workers::Workers(int threads) {
     try {
@@ -111,7 +117,7 @@ void Workers::loop() {
             }
             seen = now;
         }
-        if (++idle < kSpinsBeforeSleep) {
+        if (++idle < g_spins_before_sleep.load(std::memory_order_relaxed)) {
             _mm_pause();
             continue;
         }

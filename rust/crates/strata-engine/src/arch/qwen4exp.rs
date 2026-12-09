@@ -503,12 +503,15 @@ impl Drop for Qwen4Exp {
 
 impl Qwen4Exp {
     pub fn new(looped: bool) -> Self {
+        Self::new_with_b6(looped, None)
+    }
+
+    /// Creates a `Qwen4Exp` instance using the centrally parsed `STRATA_B6_MMVQ_ROWS` override
+    /// (`None` = unset -> enable B6 mode 2; `Some(0)` = explicitly disabled).
+    pub fn new_with_b6(looped: bool, b6_env: Option<i32>) -> Self {
         let prev_b6 = unsafe { strata_native_mmvq_b6_rows() };
         if prev_b6 == 0 {
-            let env_zero = std::env::var("STRATA_B6_MMVQ_ROWS")
-                .ok()
-                .map(|v| atoi_prefix(&v) == 0)
-                .unwrap_or(false);
+            let env_zero = b6_env == Some(0);
             if !env_zero {
                 unsafe {
                     let _ = strata_native_mmvq_set_b6_rows(2);

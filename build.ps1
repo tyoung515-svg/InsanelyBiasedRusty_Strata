@@ -3,7 +3,7 @@ param(
     [ValidateSet("frontend", "test", "poly", "gpu-test", "build", "inkling", "clean", "rust", "rust-test", "rust-poly", "rust-engine")]
     [string]$Target = "poly",
 
-    [string]$CudaArchs = "89",
+    [string]$CudaArchs = "86;89",
     [string]$BuildDir = "build",
     [int]$Jobs = 16
 )
