@@ -2688,6 +2688,7 @@ impl PolyEngineImpl {
     }
 
     pub fn open_ex(mut opts: EngineOptions, kv: &[(&str, &str)]) -> Result<Self> {
+        crate::kernels::verify_kernels_runtime()?;
         for &(k, v) in kv {
             opts.apply_option_kv(k, v)?;
         }

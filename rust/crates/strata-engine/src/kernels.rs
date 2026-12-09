@@ -40,6 +40,16 @@ pub struct StrataWorkers {
 // ---- Flat C-ABI Structs ----
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StrataKernelsRuntimeInfo {
+    pub abi_version: i32,
+    pub cudart_version: i32,
+    pub cudart_module_handle: u64,
+    pub dual_dll_detected: i32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StrataKvq8 {
     pub codes: *const i8,
@@ -299,14 +309,19 @@ const _: () = {
     assert!(offset_of!(StrataGpuCachedBatch, xq_row) == 56);
     assert!(offset_of!(StrataGpuCachedBatch, slots) == 64);
     assert!(offset_of!(StrataGpuCachedBatch, stream) == 136);
+
+    assert!(size_of::<StrataKernelsRuntimeInfo>() == 24);
+    assert!(offset_of!(StrataKernelsRuntimeInfo, cudart_module_handle) == 8);
+    assert!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected) == 16);
 };
 
-// ---- Raw `extern "C"` Bindings (167 functions) ----
+// ---- Raw `extern "C"` Bindings ----
 
 extern "C" {
-    // 1. Error & Version (2)
+    // 1. Error, Version & Runtime Identity (3)
     pub fn strata_kernels_abi_version() -> i32;
     pub fn strata_kernels_last_error() -> *const c_char;
+    pub fn strata_kernels_runtime_info(out: *mut StrataKernelsRuntimeInfo) -> i32;
 
     // 2. CPU Workers & Experts (5)
     pub fn strata_workers_create(threads: i32) -> *mut StrataWorkers;
@@ -1792,6 +1807,60 @@ pub fn check_abi_version() -> KernelResult<()> {
     }
 }
 
+/// Verifies at startup that:
+/// 1. `strata_kernels.dll` ABI version matches `STRATA_KERNELS_ABI_VERSION`.
+/// 2. `strata_poly_core.dll` is NOT also loaded in this process (child-process-only fallback).
+/// 3. Rust and `strata_kernels.dll` dynamically share the exact same `cudart` runtime version
+///    and module handle (`HMODULE` on Windows).
+pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
+    check_abi_version()?;
+    let mut info = StrataKernelsRuntimeInfo::default();
+    check_rc(
+        unsafe { strata_kernels_runtime_info(&mut info) },
+        "strata_kernels_runtime_info",
+    )?;
+    if info.abi_version != STRATA_KERNELS_ABI_VERSION {
+        anyhow::bail!(
+            "strata_kernels runtime ABI mismatch: expected {}, got {}",
+            STRATA_KERNELS_ABI_VERSION,
+            info.abi_version
+        );
+    }
+    if info.dual_dll_detected != 0 {
+        anyhow::bail!(
+            "strata_poly_core.dll and strata_kernels.dll are both loaded in the same process; use child-process fallback"
+        );
+    }
+    let rust_ver = strata_cuda::runtime::runtime_version()?;
+    if info.cudart_version != rust_ver {
+        anyhow::bail!(
+            "CUDA runtime version mismatch between Rust ({rust_ver}) and strata_kernels.dll ({})",
+            info.cudart_version
+        );
+    }
+    #[cfg(windows)]
+    {
+        let rust_hmod = strata_cuda::runtime::cudart_module_handle();
+        if rust_hmod == 0 {
+            anyhow::bail!(
+                "Rust binary is not dynamically linked against cudart64_*.dll (cudart_module_handle == 0)"
+            );
+        }
+        if info.cudart_module_handle == 0 {
+            anyhow::bail!(
+                "strata_kernels.dll is not dynamically linked against cudart64_*.dll (cudart_module_handle == 0)"
+            );
+        }
+        if info.cudart_module_handle != rust_hmod {
+            anyhow::bail!(
+                "Rust (0x{rust_hmod:x}) and strata_kernels.dll (0x{:x}) loaded different cudart instances",
+                info.cudart_module_handle
+            );
+        }
+    }
+    Ok(info)
+}
+
 #[inline]
 pub fn check_rc(rc: i32, op: &str) -> KernelResult<()> {
     if rc == 0 {
@@ -2053,6 +2122,19 @@ mod tests {
             assert_eq!(size_of::<StrataCpuExpert>(), 32);
             assert_eq!(size_of::<StrataGpuCachedBatch>(), 144);
             assert_eq!(offset_of!(StrataGpuCachedBatch, gu_bytes), 48);
+            assert_eq!(size_of::<StrataKernelsRuntimeInfo>(), 24);
+            assert_eq!(offset_of!(StrataKernelsRuntimeInfo, cudart_module_handle), 8);
+            assert_eq!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected), 16);
         }
+    }
+
+    #[test]
+    fn shared_cudart_and_single_dll_runtime_check_passes() {
+        let info = verify_kernels_runtime()
+            .expect("Rust and strata_kernels.dll must share one cudart and never load strata_poly_core.dll");
+        assert_eq!(info.abi_version, STRATA_KERNELS_ABI_VERSION);
+        assert_eq!(info.dual_dll_detected, 0);
+        assert!(info.cudart_version >= 11000);
+        assert_ne!(info.cudart_module_handle, 0);
     }
 }

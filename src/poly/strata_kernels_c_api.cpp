@@ -11,11 +11,23 @@
 #include "ggml.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
+
+#include <cuda_runtime.h>
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 struct strata_blas_ctx { void* raw; };
 struct strata_mmq_ctx { std::unique_ptr<strata::poly::Mmq> inner; };
@@ -40,6 +52,44 @@ static_assert(sizeof(strata_gpu_cached_batch_t) == sizeof(strata::poly::GpuCache
 static_assert(sizeof(strata_gpu_cached_batch_t) == 144, "GpuCachedBatch must be 144 bytes with explicit padding");
 static_assert(offsetof(strata_gpu_cached_batch_t, gu_bytes) == 48, "GpuCachedBatch gu_bytes offset");
 static_assert(offsetof(strata_gpu_cached_batch_t, stream) == offsetof(strata::poly::GpuCachedBatch, stream), "GpuCachedBatch stream");
+static_assert(sizeof(strata_kernels_runtime_info_t) == 24, "strata_kernels_runtime_info_t size");
+static_assert(offsetof(strata_kernels_runtime_info_t, cudart_module_handle) == 8, "runtime_info cudart_module_handle offset");
+static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, "runtime_info dual_dll_detected offset");
+
+#ifdef _WIN32
+static bool starts_with_ci(const char* s, const char* prefix) noexcept {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static uint64_t find_imported_cudart_hmodule(HMODULE self) noexcept {
+    if (!self) return 0;
+    const auto* base = reinterpret_cast<const uint8_t*>(self);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return 0;
+    const auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    while (imp->Name != 0) {
+        const char* name = reinterpret_cast<const char*>(base + imp->Name);
+        if (starts_with_ci(name, "cudart64_")) {
+            HMODULE h = GetModuleHandleA(name);
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+        }
+        ++imp;
+    }
+    return 0;
+}
+#endif
 
 thread_local std::string g_kernel_err;
 void clear_err() noexcept { g_kernel_err.clear(); }
@@ -90,6 +140,31 @@ extern "C" {
 
 int32_t strata_kernels_abi_version(void) { return STRATA_KERNELS_ABI_VERSION; }
 const char* strata_kernels_last_error(void) { return g_kernel_err.c_str(); }
+int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out) {
+    return run_void([&] {
+        if (!out) throw std::invalid_argument("strata_kernels_runtime_info: null out");
+        out->abi_version = STRATA_KERNELS_ABI_VERSION;
+        int ver = 0;
+        const cudaError_t err = cudaRuntimeGetVersion(&ver);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaRuntimeGetVersion: ") + cudaGetErrorString(err));
+        }
+        out->cudart_version = ver;
+#ifdef _WIN32
+        HMODULE self = nullptr;
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&strata_kernels_runtime_info),
+            &self);
+        out->cudart_module_handle = find_imported_cudart_hmodule(self);
+        out->dual_dll_detected = (GetModuleHandleA("strata_poly_core.dll") != nullptr) ? 1 : 0;
+#else
+        out->cudart_module_handle = 1;
+        out->dual_dll_detected = 0;
+#endif
+        out->_pad = 0;
+    });
+}
 
 // ---- 2. CPU Workers & Experts ----
 strata_workers_t* strata_workers_create(int32_t threads) {

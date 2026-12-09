@@ -63,6 +63,33 @@ function Run-Checked([string]$Exe, [string[]]$CmdArgs) {
     }
 }
 
+function Pin-CudaPathFromCache([string]$CachePath) {
+    if (-not (Test-Path $CachePath)) { return }
+    $lines = Get-Content $CachePath
+    foreach ($line in $lines) {
+        if ($line -match '^CUDAToolkit_ROOT:[^=]*=(.+)$') {
+            $root = $Matches[1].Trim()
+            if ($root -and (Test-Path $root)) {
+                $env:CUDA_PATH = $root
+                return
+            }
+        }
+    }
+    foreach ($line in $lines) {
+        if ($line -match '^CMAKE_CUDA_COMPILER:[^=]*=(.+)$') {
+            $nvcc = $Matches[1].Trim()
+            if ($nvcc -and (Test-Path $nvcc)) {
+                $binDir = Split-Path -Parent $nvcc
+                $root = Split-Path -Parent $binDir
+                if ($root -and (Test-Path $root)) {
+                    $env:CUDA_PATH = $root
+                    return
+                }
+            }
+        }
+    }
+}
+
 Push-Location $RepoRoot
 try {
     if ($Target -eq "clean") {
@@ -151,6 +178,7 @@ try {
             if (Test-Path $kernelsDll) {
                 Copy-Item -Force $kernelsDll $releaseDir
             }
+            Pin-CudaPathFromCache (Join-Path $RepoRoot "$BuildDir\CMakeCache.txt")
             $env:STRATA_KERNELS_LIB_DIR = $binNative
             $env:PATH = "$binNative;$env:PATH"
             $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
@@ -165,6 +193,7 @@ try {
             if (Test-Path $kernelsDll) {
                 Copy-Item -Force $kernelsDll $releaseDir
             }
+            Pin-CudaPathFromCache (Join-Path $RepoRoot "$BuildDir\CMakeCache.txt")
             $env:STRATA_KERNELS_LIB_DIR = $binNative
             $env:PATH = "$binNative;$env:PATH"
             $manifest = Join-Path $RepoRoot "rust\Cargo.toml"

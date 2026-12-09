@@ -126,10 +126,19 @@ typedef struct strata_gpu_cached_batch {
 // Non-throwing C callback (0 = ok, -1 = error). Must never unwind across FFI.
 typedef int32_t (*strata_noexcept_fn)(void* ctx);
 
-// ---- 1. Error & Version ----
+// ---- 1. Error, Version & Runtime Identity ----
+
+typedef struct strata_kernels_runtime_info {
+    int32_t abi_version;
+    int32_t cudart_version;
+    uint64_t cudart_module_handle; // Windows: HMODULE of dynamically imported cudart64_*.dll (0 if statically linked)
+    int32_t dual_dll_detected;     // Windows: 1 if strata_poly_core.dll is also loaded in this process
+    int32_t _pad;
+} strata_kernels_runtime_info_t;
 
 STRATA_KERNELS_API int32_t strata_kernels_abi_version(void);
 STRATA_KERNELS_API const char* strata_kernels_last_error(void);
+STRATA_KERNELS_API int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out);
 
 // ---- 2. CPU Workers & Experts ----
 

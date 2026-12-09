@@ -2100,7 +2100,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   else()
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_PORTABLE)
+  if(STRATA_ENABLE_CUDA)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
   add_library(strata_poly_core_static STATIC src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
@@ -2110,7 +2110,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu src/core/conversation_memory.cpp)
   set_target_properties(strata_poly_core_static PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/static_lib")
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_PORTABLE)
+  if(STRATA_ENABLE_CUDA)
     foreach(_strata_poly_cuda_tgt strata_poly_core_static strata_poly_mmq strata_poly_mmq_mxfp4 strata_gdn_mma strata_kernels strata_core)
       if(TARGET ${_strata_poly_cuda_tgt})
         set_target_properties(${_strata_poly_cuda_tgt} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
@@ -2145,39 +2145,47 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   endif()
   add_executable(strata-poly src/poly/main.cpp)
   target_link_libraries(strata-poly PRIVATE strata_poly_core_static)
-  if(WIN32 AND STRATA_PORTABLE)
-    message(STATUS "strata_kernels_abi (SHARED) disabled when STRATA_PORTABLE=ON (/MT vs /MD mismatch)")
-    add_custom_target(strata_kernels_abi
-      COMMAND ${CMAKE_COMMAND} -E echo "FATAL_ERROR: strata_kernels_abi SHARED requires -DSTRATA_PORTABLE=OFF (/MD)"
-      COMMAND ${CMAKE_COMMAND} -E false)
-  else()
-    add_library(strata_kernels_abi SHARED
-      src/poly/strata_kernels_c_api.cpp
-      src/poly/cpu_experts.cpp
-      src/poly/kernels.cu
-      src/poly/kernels_dsv4.cu
-      src/poly/kernels_bailing.cu
-      src/poly/kernels_qwen4.cu
-      src/poly/qwen4_fused.cu)
-    target_compile_definitions(strata_kernels_abi PRIVATE STRATA_KERNELS_BUILDING_DLL=1)
-    target_include_directories(strata_kernels_abi PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/include
-      ${_strata_gg}/include
-      ${_strata_gpu_include_directories})
-    target_link_libraries(strata_kernels_abi PRIVATE
-      strata_poly_mmq strata_kernels ggml-cpu ggml-base
-      ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
-      ${_strata_poly_driver} Threads::Threads)
-    set_target_properties(strata_kernels_abi PROPERTIES
-      OUTPUT_NAME "strata_kernels"
-      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-      ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
-    if(STRATA_ENABLE_CUDA)
-      set_target_properties(strata_kernels_abi PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-    endif()
-    if(MSVC)
+  add_library(strata_kernels_abi SHARED
+    src/poly/strata_kernels_c_api.cpp
+    src/poly/cpu_experts.cpp
+    src/poly/kernels.cu
+    src/poly/kernels_dsv4.cu
+    src/poly/kernels_bailing.cu
+    src/poly/kernels_qwen4.cu
+    src/poly/qwen4_fused.cu)
+  target_compile_definitions(strata_kernels_abi PRIVATE STRATA_KERNELS_BUILDING_DLL=1)
+  target_include_directories(strata_kernels_abi PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${_strata_gg}/include
+    ${_strata_gpu_include_directories})
+  target_link_libraries(strata_kernels_abi PRIVATE
+    strata_poly_mmq strata_kernels ggml-cpu ggml-base
+    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+    ${_strata_poly_driver} Threads::Threads)
+  set_target_properties(strata_kernels_abi PROPERTIES
+    OUTPUT_NAME "strata_kernels"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+  if(STRATA_ENABLE_CUDA)
+    set_target_properties(strata_kernels_abi PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+  if(MSVC)
+    if(STRATA_PORTABLE)
+      set_target_properties(strata_kernels_abi PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    else()
       set_target_properties(strata_kernels_abi PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
+  endif()
+  if(WIN32 AND STRATA_PORTABLE AND STRATA_ENABLE_CUDA AND DEFINED CUDAToolkit_BIN_DIR)
+    file(GLOB _strata_portable_cuda_dlls
+      "${CUDAToolkit_BIN_DIR}/cudart64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll")
+    foreach(_cuda_dll IN LISTS _strata_portable_cuda_dlls)
+      add_custom_command(TARGET strata_kernels_abi POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_cuda_dll}" "$<TARGET_FILE_DIR:strata_kernels_abi>"
+        COMMENT "Copying shared CUDA runtime DLL ${_cuda_dll}")
+    endforeach()
   endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
