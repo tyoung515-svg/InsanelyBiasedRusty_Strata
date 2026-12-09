@@ -97,7 +97,14 @@ mod tests {
     use strata_ple::Shards;
 
     fn dummy_core() -> EngineCore {
-        let p = std::env::temp_dir().join(format!("strata_graph_test_{}.gguf", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "strata_graph_test_{}_{}.gguf",
+            std::process::id(),
+            id
+        ));
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
