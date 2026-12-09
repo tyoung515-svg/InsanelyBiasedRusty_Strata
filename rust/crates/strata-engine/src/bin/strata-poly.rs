@@ -528,6 +528,7 @@ impl Session {
         let mut mtp_stop_wants: u64 = 0;
         let mut mtp_stop_cap: u64 = 0;
         let mut mtp_step_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_gpu_ms: [Vec<f64>; 4] = Default::default();
 
         let n = ids.len() as i64;
         let t0 = Instant::now();
@@ -741,6 +742,8 @@ impl Session {
                         let step_ms = ms_since(asked_at);
                         if trace {
                             mtp_step_ms[n_d.min(3)].push(step_ms);
+                            mtp_gpu_ms[n_d.min(3)]
+                                .push(self.kept.engine().core().last_draft_gpu_ms as f64);
                         }
                         d[n_d] = tok_d;
                         let wants_more =
@@ -937,8 +940,27 @@ impl Session {
                     ));
                 }
             }
+            let mut gpu_parts = Vec::new();
+            for (idx, v) in mtp_gpu_ms.iter_mut().enumerate() {
+                if v.is_empty() {
+                    gpu_parts.push(format!("i{}=0/0.00/0.00", idx));
+                } else {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let mean = v.iter().sum::<f64>() / (v.len() as f64);
+                    let med = v[v.len() / 2];
+                    gpu_parts.push(format!(
+                        "i{}={}/{:.3}/{:.3}(min={:.3},max={:.3})",
+                        idx,
+                        v.len(),
+                        mean,
+                        med,
+                        v[0],
+                        v[v.len() - 1]
+                    ));
+                }
+            }
             eprintln!(
-                "strata-poly: phase43_trace mtp_draft rounds={} hist_nd=[0:{},1:{},2:{},3:{},4+:{}] stop=[takes={},wants={},cap={}] step_ms=[{}]",
+                "strata-poly: phase43_trace mtp_draft rounds={} hist_nd=[0:{},1:{},2:{},3:{},4+:{}] stop=[takes={},wants={},cap={}] step_ms=[{}] draft_gpu_ms=[{}]",
                 mtp_rounds,
                 mtp_hist_nd[0],
                 mtp_hist_nd[1],
@@ -948,7 +970,8 @@ impl Session {
                 mtp_stop_takes,
                 mtp_stop_wants,
                 mtp_stop_cap,
-                step_parts.join(",")
+                step_parts.join(","),
+                gpu_parts.join(",")
             );
         }
         Ok(r)

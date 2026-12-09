@@ -824,6 +824,9 @@ pub struct EngineCore {
     pub ev_slots: [CudaEventRaw; 2],
     pub slots_buf: usize,
     pub slots_ready: [bool; 2],
+    pub ev_draft_t0: CudaEventRaw,
+    pub ev_draft_t1: CudaEventRaw,
+    pub last_draft_gpu_ms: f32,
 
     pub stage: u64,
     pub stage_map: MappedVmm,
@@ -1096,6 +1099,9 @@ impl EngineCore {
             ev_slots: [std::ptr::null_mut(); 2],
             slots_buf: 0,
             slots_ready: [false; 2],
+            ev_draft_t0: std::ptr::null_mut(),
+            ev_draft_t1: std::ptr::null_mut(),
+            last_draft_gpu_ms: 0.0,
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
             stage_narrow: 0,
@@ -2755,6 +2761,8 @@ impl Drop for EngineCore {
                 self.follow_fence,
                 self.ev_slots[0],
                 self.ev_slots[1],
+                self.ev_draft_t0,
+                self.ev_draft_t1,
             ] {
                 if !ev.is_null() {
                     let _ = event_destroy(ev);

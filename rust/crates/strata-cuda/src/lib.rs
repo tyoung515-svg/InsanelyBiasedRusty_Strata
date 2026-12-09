@@ -27,7 +27,8 @@ pub use platform::memory::{
 pub use platform::stage_copy::{stage_copy_streaming, stage_copy_streaming_available};
 pub use runtime::{
     ck, clear_last_error, device_count, device_synchronize, error_string,
-    event_create_disable_timing, event_destroy, event_query, event_record, event_synchronize,
+    event_create_disable_timing, event_create_timed, event_destroy, event_elapsed_time,
+    event_query, event_record, event_synchronize,
     free, free_host, get_device, malloc, malloc_host, mem_get_info, memcpy_d2d_async,
     memcpy_d2d_async_raw, memcpy_d2h_async, memcpy_d2h_async_raw, memcpy_d2h_sync,
     memcpy_d2h_sync_raw, memcpy_h2d_async, memcpy_h2d_async_raw, memcpy_h2d_sync,
