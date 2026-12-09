@@ -232,6 +232,7 @@ pub fn use_scratch(core: &mut EngineCore, model: &mut dyn ArchModel, batch: bool
     } else {
         core.scratch_few
     };
+    core.vmm_state.scratch_ptr = core.scratch;
     core.buf_rows = if batch {
         core.rows
     } else {

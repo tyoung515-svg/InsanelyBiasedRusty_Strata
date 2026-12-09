@@ -3437,11 +3437,10 @@ impl ArchModel for Qwen4Exp {
             let hk = self.head_key(core, n_layer, 1);
             let gkey = (core.bound as i32) * 256 + if i == 0 { 0 } else { 128 } + hk as i32;
             let res: Result<()> = (|| {
-                let cur_gen = core.vmm_gen;
                 if !self
                     .draft_graphs
                     .get(&gkey)
-                    .is_some_and(|g| g.vmm_gen() == cur_gen)
+                    .is_some_and(|g| core.graph_valid(g))
                 {
                     let h_in = if i == 0 { core.hn } else { own };
                     let g = core.record_site(0, |core| {

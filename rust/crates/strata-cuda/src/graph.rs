@@ -20,11 +20,88 @@ extern "C" {
     fn cudaGraphLaunch(graph_exec: *mut c_void, stream: CudaStreamRaw) -> c_int;
 }
 
+pub const VMM_DEP_KV: u8 = 1 << 0;
+pub const VMM_DEP_ARENA: u8 = 1 << 1;
+pub const VMM_DEP_STAGE: u8 = 1 << 2;
+pub const VMM_DEP_PROMPT: u8 = 1 << 3;
+pub const VMM_DEP_SCRATCH: u8 = 1 << 4;
+
+/// Per-region VMM generation counters plus active scratch pointer identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmmState {
+    pub kv_gen: u64,
+    pub arena_gen: u64,
+    pub stage_gen: u64,
+    pub prompt_gen: u64,
+    pub scratch_ptr: u64,
+}
+
+impl Default for VmmState {
+    fn default() -> Self {
+        Self {
+            kv_gen: 1,
+            arena_gen: 1,
+            stage_gen: 1,
+            prompt_gen: 1,
+            scratch_ptr: 0,
+        }
+    }
+}
+
+/// Captured per-region VMM dependency stamp attached to a `CudaGraphExec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VmmStamp {
+    pub deps: u8,
+    pub kv_gen: u64,
+    pub arena_gen: u64,
+    pub stage_gen: u64,
+    pub prompt_gen: u64,
+    pub scratch_ptr: u64,
+}
+
+impl VmmStamp {
+    #[inline]
+    pub fn capture(deps: u8, state: &VmmState) -> Self {
+        Self {
+            deps,
+            kv_gen: state.kv_gen,
+            arena_gen: state.arena_gen,
+            stage_gen: state.stage_gen,
+            prompt_gen: state.prompt_gen,
+            scratch_ptr: state.scratch_ptr,
+        }
+    }
+
+    #[inline]
+    pub fn matches(&self, cur: &VmmState) -> bool {
+        if self.deps == 0 {
+            return false;
+        }
+        if (self.deps & VMM_DEP_KV) != 0 && self.kv_gen != cur.kv_gen {
+            return false;
+        }
+        if (self.deps & VMM_DEP_ARENA) != 0 && self.arena_gen != cur.arena_gen {
+            return false;
+        }
+        if (self.deps & VMM_DEP_STAGE) != 0 && self.stage_gen != cur.stage_gen {
+            return false;
+        }
+        if (self.deps & VMM_DEP_PROMPT) != 0 && self.prompt_gen != cur.prompt_gen {
+            return false;
+        }
+        if (self.deps & VMM_DEP_SCRATCH) != 0 && self.scratch_ptr != cur.scratch_ptr {
+            return false;
+        }
+        true
+    }
+}
+
 /// RAII wrapper for an instantiated `cudaGraphExec_t`.
 pub struct CudaGraphExec {
     raw: *mut c_void,
     device: i32,
     vmm_gen: u64,
+    vmm_stamp: VmmStamp,
 }
 
 unsafe impl Send for CudaGraphExec {}
@@ -41,6 +118,14 @@ impl CudaGraphExec {
 
     pub fn set_vmm_gen(&mut self, gen: u64) {
         self.vmm_gen = gen;
+    }
+
+    pub fn vmm_stamp(&self) -> VmmStamp {
+        self.vmm_stamp
+    }
+
+    pub fn set_vmm_stamp(&mut self, stamp: VmmStamp) {
+        self.vmm_stamp = stamp;
     }
 
     pub fn as_raw(&self) -> *mut c_void {
@@ -132,5 +217,6 @@ where
         raw: exec,
         device,
         vmm_gen: 0,
+        vmm_stamp: VmmStamp::default(),
     })
 }

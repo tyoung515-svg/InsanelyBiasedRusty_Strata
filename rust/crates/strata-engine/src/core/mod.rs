@@ -1,5 +1,8 @@
 //! Locked `EngineCore` public surface, `PolyEngineImpl`, and core data structures.
 
+#[cfg(test)]
+pub(crate) static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub mod cache;
 pub mod draft;
 pub mod graph;
@@ -24,7 +27,7 @@ use strata_cuda::runtime::{
     CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
 };
 use strata_cuda::vmm::{vmm_supported, MappedVmm};
-use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec};
+use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec, VmmState};
 use strata_gguf::{MetaValue, TensorInfo};
 use strata_host::engine::HostImage;
 use strata_host::{HostError, PolyEngine};
@@ -664,6 +667,7 @@ pub struct EngineCore {
     pub recording: bool,
     pub recorded: bool,
     pub vmm_gen: u64,
+    pub vmm_state: VmmState,
     pub graph_records_total: u64,
     pub graph_record_ms_total: f64,
     pub graph_records_by_site: [u64; 8],
@@ -942,6 +946,7 @@ impl EngineCore {
             recording: false,
             recorded: false,
             vmm_gen: 1,
+            vmm_state: VmmState::default(),
             graph_records_total: 0,
             graph_record_ms_total: 0.0,
             graph_records_by_site: [0; 8],
@@ -1766,6 +1771,7 @@ impl EngineCore {
         } else {
             self.buf_rows = self.rows;
             self.scratch = self.dmalloc(batch_floats * std::mem::size_of::<f32>(), "scratch")?;
+            self.vmm_state.scratch_ptr = self.scratch;
             self.scratch_at = 0;
             self.shared_scratch(streams);
             model.assign_scratch(self);
@@ -2440,6 +2446,10 @@ impl EngineCore {
 
     pub fn bump_vmm_gen(&mut self) {
         self.vmm_gen = self.vmm_gen.wrapping_add(1);
+        self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
+        self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
+        self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
+        self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1);
     }
 
     pub fn bump_vmm_gen_site(&mut self, site: usize) {
@@ -2447,14 +2457,32 @@ impl EngineCore {
         if site < self.vmm_gen_bumps_by_site.len() {
             self.vmm_gen_bumps_by_site[site] += 1;
         }
+        match site {
+            0 => self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1),
+            1 => self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1),
+            2 => self.vmm_state.scratch_ptr = self.scratch,
+            3 => self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1),
+            4 | 5 => self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1),
+            _ => {
+                self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
+                self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
+                self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
+                self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
+        g.vmm_stamp().matches(&self.vmm_state)
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
-        if g.vmm_gen() != self.vmm_gen {
+        if !self.graph_valid(g) {
             bail!(
-                "refusing to replay stale CUDA graph (graph vmm_gen={} != current vmm_gen={})",
-                g.vmm_gen(),
-                self.vmm_gen
+                "refusing to replay stale CUDA graph (stamp={:?} != current={:?})",
+                g.vmm_stamp(),
+                self.vmm_state
             );
         }
         unsafe { g.launch_raw(self.st) }.map_err(Into::into)
