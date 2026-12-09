@@ -8,8 +8,8 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 use strata_cuda::runtime::{
-    event_query, event_record, event_synchronize, memcpy_h2d_async_raw, memcpy_h2d_sync_raw,
-    memset_async_raw, set_device, stream_synchronize, stream_wait_event, CudaStreamRaw,
+    memcpy_h2d_async_raw, memcpy_h2d_sync_raw, memset_async_raw, set_device, stream_synchronize,
+    CudaEvent, CudaStreamRaw,
 };
 use strata_cuda::stage_copy_streaming;
 
@@ -24,8 +24,8 @@ use crate::kernels::{
 };
 
 use super::{
-    Dev, EngineCore, RunSpan, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS, K_SUM_ROWS,
-    K_TAIL_BYTES,
+    Dev, EngineCore, InFlight, RunSpan, SlotPinBuf, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS,
+    K_SUM_ROWS, K_TAIL_BYTES,
 };
 
 #[inline]
@@ -38,6 +38,337 @@ const K_TYPE_BF16: u32 = 30;
 const K_TILE: [i32; 2] = [32, 128];
 const K_CLASSES: usize = 3;
 const K_MAX_STAGED_CLASSES: usize = 5;
+const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
+
+/// Pure-slice/scalar per-layer MoE routing parameters whose `Send + Sync` follow from fields.
+#[derive(Clone, Copy)]
+pub enum RouteModel<'a> {
+    Bailing {
+        gating_func: i32,
+        n_expert_groups: i32,
+        n_group_used: i32,
+        w_norm: bool,
+        w_scale: f32,
+        probs_b: &'a [f32],
+    },
+    DeepSeek {
+        n_vocab: usize,
+        w_norm: bool,
+        w_scale: f32,
+        probs_b: &'a [f32],
+        by_token: &'a [i32],
+    },
+    Gemma {
+        n_embd: usize,
+        escale: &'a [f32],
+    },
+    Qwen35,
+    Qwen4Exp,
+}
+
+impl<'a> RouteModel<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_row(
+        &self,
+        n_expert: usize,
+        n_used: usize,
+        logits: &[f32],
+        token: i32,
+        ids: &mut [i32],
+        w: &mut [f32],
+        tmp: &mut [f32],
+    ) {
+        match *self {
+            Self::Bailing {
+                gating_func,
+                n_expert_groups,
+                n_group_used,
+                w_norm,
+                w_scale,
+                probs_b,
+            } => {
+                let (probs, pick) = tmp.split_at_mut(n_expert);
+                let probs = &mut probs[..n_expert];
+                let pick = &mut pick[..n_expert];
+
+                if gating_func == 2 {
+                    for e in 0..n_expert {
+                        probs[e] = 1.0 / (1.0 + (-logits[e]).exp());
+                        pick[e] = probs[e] + probs_b.get(e).copied().unwrap_or(0.0);
+                    }
+                } else {
+                    let mut mx = logits[0];
+                    for &v in &logits[1..n_expert] {
+                        mx = mx.max(v);
+                    }
+                    let mut s = 0.0f32;
+                    for e in 0..n_expert {
+                        let ex = (logits[e] - mx).exp();
+                        probs[e] = ex;
+                        s += ex;
+                    }
+                    for e in 0..n_expert {
+                        probs[e] /= s;
+                        pick[e] = probs[e] + probs_b.get(e).copied().unwrap_or(0.0);
+                    }
+                }
+
+                if n_expert_groups > 1 && n_group_used < n_expert_groups {
+                    let n_groups = n_expert_groups as usize;
+                    let n_group_used = n_group_used as usize;
+                    let per_grp = n_expert / n_groups;
+                    let mut gscore = [0.0f32; 64];
+                    for g in 0..n_groups {
+                        let base = g * per_grp;
+                        let mut m1 = f32::NEG_INFINITY;
+                        let mut m2 = f32::NEG_INFINITY;
+                        for i in 0..per_grp {
+                            let v = pick[base + i];
+                            if v > m1 {
+                                m2 = m1;
+                                m1 = v;
+                            } else if v > m2 {
+                                m2 = v;
+                            }
+                        }
+                        gscore[g] = if per_grp > 1 { m1 + m2 } else { m1 };
+                    }
+                    let mut keep_mask = 0u64;
+                    for _ in 0..n_group_used {
+                        let mut best = 0usize;
+                        for g in 1..n_groups {
+                            if gscore[g] > gscore[best] {
+                                best = g;
+                            }
+                        }
+                        gscore[best] = f32::NEG_INFINITY;
+                        keep_mask |= 1u64 << best;
+                    }
+                    for e in 0..n_expert {
+                        if ((keep_mask >> (e / per_grp)) & 1) == 0 {
+                            pick[e] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if pick[e] > pick[best] {
+                            best = e;
+                        }
+                    }
+                    pick[best] = f32::NEG_INFINITY;
+                    ids[k] = best as i32;
+                    w[k] = probs[best];
+                    sum += w[k];
+                }
+                let denom = if w_norm {
+                    sum.max(K_MIN_WEIGHT_SUM)
+                } else {
+                    1.0
+                };
+                for k in 0..n_used {
+                    w[k] /= denom;
+                    if w_scale != 0.0 {
+                        w[k] *= w_scale;
+                    }
+                }
+            }
+            Self::DeepSeek {
+                n_vocab,
+                w_norm,
+                w_scale,
+                probs_b,
+                by_token,
+            } => {
+                let (probs, pick) = tmp.split_at_mut(n_expert);
+                for e in 0..n_expert {
+                    let x = logits[e];
+                    let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+                    probs[e] = sp.sqrt();
+                }
+                let mut sum = 0.0f32;
+                if !by_token.is_empty() && token >= 0 && (token as usize) < n_vocab {
+                    let base = (token as usize) * n_used;
+                    for k in 0..n_used {
+                        let eid = by_token[base + k];
+                        ids[k] = eid;
+                        w[k] = probs[eid as usize];
+                        sum += w[k];
+                    }
+                } else {
+                    for e in 0..n_expert {
+                        pick[e] = probs[e] + probs_b[e];
+                    }
+                    for k in 0..n_used {
+                        let mut best = 0usize;
+                        for e in 1..n_expert {
+                            if pick[e] > pick[best] {
+                                best = e;
+                            }
+                        }
+                        pick[best] = f32::NEG_INFINITY;
+                        ids[k] = best as i32;
+                        w[k] = probs[best];
+                        sum += w[k];
+                    }
+                }
+                let denom = if w_norm {
+                    sum.max(K_MIN_WEIGHT_SUM)
+                } else {
+                    1.0
+                };
+                for k in 0..n_used {
+                    w[k] /= denom;
+                    if w_scale != 0.0 {
+                        w[k] *= w_scale;
+                    }
+                }
+            }
+            Self::Gemma { n_embd, escale } => {
+                let s = 1.0f32 / (n_embd as f32).sqrt();
+                let mut mx = logits[0] * s;
+                for &v in &logits[1..n_expert] {
+                    mx = mx.max(v * s);
+                }
+                let mut all = 0.0f64;
+                for e in 0..n_expert {
+                    let p = (logits[e] * s - mx).exp();
+                    tmp[e] = p;
+                    all += p as f64;
+                }
+                let inv = (1.0f64 / all) as f32;
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if tmp[e] > tmp[best] {
+                            best = e;
+                        }
+                    }
+                    ids[k] = best as i32;
+                    w[k] = tmp[best] * inv;
+                    sum += w[k];
+                    tmp[best] = -1.0;
+                }
+                let denom = sum.max(K_MIN_WEIGHT_SUM);
+                for k in 0..n_used {
+                    let es = escale.get(ids[k] as usize).copied().unwrap_or(1.0);
+                    w[k] = w[k] / denom * es;
+                }
+            }
+            Self::Qwen35 => {
+                let mut mx = logits[0];
+                for &v in &logits[1..n_expert] {
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut all = 0.0f64;
+                for e in 0..n_expert {
+                    let p = (logits[e] - mx).exp();
+                    tmp[e] = p;
+                    all += p as f64;
+                }
+                let inv = (1.0f64 / all) as f32;
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if tmp[e] > tmp[best] {
+                            best = e;
+                        }
+                    }
+                    ids[k] = best as i32;
+                    w[k] = tmp[best] * inv;
+                    sum += w[k];
+                    tmp[best] = -1.0;
+                }
+                let denom = sum.max(K_MIN_WEIGHT_SUM);
+                for k in 0..n_used {
+                    w[k] /= denom;
+                }
+            }
+            Self::Qwen4Exp => {
+                let mut mx = logits[0];
+                for &v in &logits[1..n_expert] {
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for i in 0..n_expert {
+                    let e = (logits[i] - mx).exp();
+                    tmp[i] = e;
+                    sum += e;
+                }
+                let inv = 1.0f32 / sum;
+                for v in &mut tmp[..n_expert] {
+                    *v *= inv;
+                }
+                let (probs, ord_f) = tmp.split_at_mut(n_expert);
+                // SAFETY: `ord_f` has `n_expert` `f32` elements (4-byte aligned, 4 bytes each), reinterpreted as `i32` scratch.
+                let ord: &mut [i32] = unsafe {
+                    std::slice::from_raw_parts_mut(ord_f.as_mut_ptr().cast::<i32>(), n_expert)
+                };
+                for i in 0..n_expert {
+                    ord[i] = i as i32;
+                }
+                let cmp = |&a: &i32, &b: &i32| -> std::cmp::Ordering {
+                    let pa = probs[a as usize];
+                    let pb = probs[b as usize];
+                    if pa != pb {
+                        if pa > pb {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    } else {
+                        a.cmp(&b)
+                    }
+                };
+                if n_used > 0 && n_used <= n_expert {
+                    ord.select_nth_unstable_by(n_used - 1, cmp);
+                    ord[..n_used].sort_unstable_by(cmp);
+                }
+                let mut wsum = 0.0f32;
+                for k in 0..n_used {
+                    let id = ord[k];
+                    ids[k] = id;
+                    let p = probs[id as usize];
+                    w[k] = p;
+                    wsum += p;
+                }
+                let norm = 1.0f32 / wsum.max(K_MIN_WEIGHT_SUM);
+                for v in &mut w[..n_used] {
+                    *v *= norm;
+                }
+            }
+        }
+    }
+}
+
+/// Read-only view of plain slices needed by parallel MoE routing (`Send + Sync` follow from fields).
+#[derive(Clone, Copy)]
+pub struct RouteView<'a> {
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub h_rl: &'a [f32],
+    pub tok: Option<&'a [i32]>,
+    pub model: RouteModel<'a>,
+}
+
+impl<'a> RouteView<'a> {
+    #[inline]
+    pub fn route_row(&self, t: usize, out_ids: &mut [i32], out_w: &mut [f32], tmp: &mut [f32]) {
+        let logits = &self.h_rl[t * self.n_expert..(t + 1) * self.n_expert];
+        let token = self.tok.map_or(-1, |ts| ts[t]);
+        self.model
+            .eval_row(self.n_expert, self.n_used, logits, token, out_ids, out_w, tmp);
+    }
+}
 
 fn staged_tile_bounds() -> &'static [i32] {
     static BOUNDS: OnceLock<Vec<i32>> = OnceLock::new();
@@ -341,28 +672,29 @@ pub fn batched(core: &EngineCore, il: usize, n: usize) -> bool {
         && n >= core.opt.stage_rows as usize
 }
 
-struct FirstFnCtx<'a> {
-    cb: &'a mut (dyn FnMut() -> Result<()> + Send),
+struct FirstFnCtx<F> {
+    cb: F,
     err: Option<anyhow::Error>,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
-unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
+unsafe extern "C" fn first_fn_trampoline<F>(ctx: *mut c_void) -> i32
+where
+    F: FnMut() -> Result<()> + Send,
+{
     if ctx.is_null() {
         return -1;
     }
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let state = &mut *ctx.cast::<FirstFnCtx<'_>>();
-        match (state.cb)() {
-            Ok(()) => 0,
-            Err(e) => {
-                state.err = Some(e);
-                -1
-            }
+    // SAFETY: `ctx` points to a valid `FirstFnCtx<F>` owned on the caller's stack for the duration of `strata_cpu_experts_run`.
+    let state = unsafe { &mut *ctx.cast::<FirstFnCtx<F>>() };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.cb)())) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            state.err = Some(e);
+            -1
         }
-    }));
-    match res {
-        Ok(rc) => rc,
-        Err(_) => {
+        Err(payload) => {
+            state.panic_payload = Some(payload);
             let _ = std::panic::catch_unwind(|| {
                 eprintln!("strata-poly: panic caught at FFI boundary in first_fn_trampoline");
             });
@@ -371,29 +703,35 @@ unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
     }
 }
 
-pub fn moe(
+pub fn moe<F>(
     core: &mut EngineCore,
     model: Option<&dyn ArchModel>,
     il: usize,
     n: usize,
-    first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
-) -> Result<bool> {
+    first: Option<F>,
+) -> Result<bool>
+where
+    F: FnMut() -> Result<()> + Send,
+{
     let Some(model) = model else {
         bail!("moe() called without ArchModel (use moe_with)");
     };
     moe_with_model(core, model, il, n, first)
 }
 
-pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
+pub(crate) fn moe_with_model<M: ArchModel + ?Sized, F>(
     core: &mut EngineCore,
     model: &M,
     il: usize,
     n: usize,
-    mut first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
-) -> Result<bool> {
+    mut first: Option<F>,
+) -> Result<bool>
+where
+    F: FnMut() -> Result<()> + Send,
+{
     let e_row = core.n_embd;
     let t0 = Instant::now();
-    unsafe { event_synchronize(core.ev)? };
+    core.current_ev().synchronize()?;
     core.stats.route_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
     let limit = core.clamp_exp[il];
@@ -487,6 +825,17 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 core.p2_partial_tok_rows += 1;
                 core.p2_partial_tok_miss_hist[row_miss.min(9)] += 1;
             }
+            if super::route_trace::enabled() {
+                super::route_trace::log_moe_token(
+                    core,
+                    model,
+                    il,
+                    at + t,
+                    &ids[..core.n_used],
+                    &w[..core.n_used],
+                    token,
+                );
+            }
         }
 
         if core.opt.tail_skip > 0 {
@@ -570,13 +919,20 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             any_host = true;
         }
         let mut first_ctx_storage = if want_first {
-            first.take().map(|cb| FirstFnCtx { cb, err: None })
+            first.take().map(|cb| FirstFnCtx {
+                cb,
+                err: None,
+                panic_payload: None,
+            })
         } else {
             None
         };
         let (first_fn, first_ctx_ptr): (StrataNoexceptFn, *mut c_void) =
             if let Some(ref mut ctx) = first_ctx_storage {
-                (Some(first_fn_trampoline), (ctx as *mut FirstFnCtx<'_>).cast())
+                (
+                    Some(first_fn_trampoline::<F>),
+                    (ctx as *mut FirstFnCtx<F>).cast(),
+                )
             } else {
                 (None, std::ptr::null_mut())
             };
@@ -601,6 +957,9 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             )
         };
         if let Some(mut ctx) = first_ctx_storage {
+            if let Some(payload) = ctx.panic_payload.take() {
+                std::panic::resume_unwind(payload);
+            }
             if let Some(e) = ctx.err.take() {
                 return Err(e);
             }
@@ -614,19 +973,18 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
     Ok(any_host)
 }
 
-fn upload_slots_async_with<FWait, FCopy, FRec, FDrain>(
+fn upload_slots_async_with<FReclaim, FCopy, FRec, FDrain>(
     core: &mut EngineCore,
-    first_init: bool,
     ne: usize,
-    mut wait_fn: FWait,
-    mut copy_fn: FCopy,
-    mut rec_fn: FRec,
-    mut drain_fn: FDrain,
+    reclaim_fn: FReclaim,
+    copy_fn: FCopy,
+    rec_fn: FRec,
+    drain_fn: FDrain,
 ) -> Result<()>
 where
-    FWait: FnMut(*mut c_void) -> Result<()>,
+    FReclaim: FnMut(InFlight<SlotPinBuf>) -> Result<(SlotPinBuf, CudaEvent)>,
     FCopy: FnMut(u64, *const u8, usize, *mut c_void) -> Result<()>,
-    FRec: FnMut(*mut c_void, *mut c_void) -> Result<()>,
+    FRec: FnMut(&CudaEvent, *mut c_void) -> Result<()>,
     FDrain: FnMut(*mut c_void) -> Result<()>,
 {
     let n_all = core.layers.len();
@@ -636,117 +994,58 @@ where
         if !l.moe || !l.full_cached || l.slot.is_empty() {
             continue;
         }
-        let base = il * ne;
-        if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+        if core.slots.layer_needs_upload(il, l.full_cached, &l.slot, ne) {
             dirty.push(il);
         }
     }
     if dirty.is_empty() {
         return Ok(());
     }
-    let buf = core.slots_buf;
-    if core.slots_ready[buf] {
-        wait_fn(core.ev_slots[buf])?;
-    }
-    let pin_base = core.h_slots_pin[buf];
-    let layer_bytes = ne * size_of::<u64>();
-    let submit_res: Result<()> = (|| {
-        for &il in &dirty {
-            let l = &core.layers[il];
-            let base = il * ne;
-            let byte_off = (base * size_of::<u64>()) as u64;
-            unsafe {
-                std::ptr::copy_nonoverlapping(l.slot.as_ptr(), pin_base.add(base), ne);
-            }
-            copy_fn(
-                core.d_slots + byte_off,
-                unsafe { pin_base.add(base).cast::<u8>() },
-                layer_bytes,
-                core.st,
-            )?;
-        }
-        rec_fn(core.ev_slots[buf], core.st)?;
-        Ok(())
-    })();
-
-    match submit_res {
-        Ok(()) => {
-            for &il in &dirty {
-                let base = il * ne;
-                core.h_slots[base..base + ne].copy_from_slice(&core.layers[il].slot[..ne]);
-            }
-            core.slots_ready[buf] = true;
-            core.slots_buf ^= 1;
-            Ok(())
-        }
-        Err(err) => {
-            core.h_slots.clear();
-            if let Err(drain_err) = drain_fn(core.st) {
-                let msg = format!(
-                    "slot table upload failed ({err}) and stream drain failed ({drain_err})"
-                );
+    match core.slots.upload_dirty_async_with(
+        &dirty,
+        &core.layers,
+        ne,
+        core.st,
+        reclaim_fn,
+        copy_fn,
+        rec_fn,
+        drain_fn,
+    ) {
+        Ok(()) => Ok(()),
+        Err((err, should_poison)) => {
+            if should_poison {
+                let msg = err.to_string();
                 core.poison(msg.clone());
                 return Err(anyhow::anyhow!("engine poisoned: {msg}"));
             }
-            core.slots_ready[buf] = false;
             Err(err)
         }
     }
 }
 
-fn upload_slots_sync_with<FSync>(core: &mut EngineCore, ne: usize, mut sync_fn: FSync) -> Result<()>
+fn upload_slots_sync_with<FSync>(core: &mut EngineCore, ne: usize, sync_fn: FSync) -> Result<()>
 where
     FSync: FnMut(u64, *const u8, usize) -> Result<()>,
 {
-    let n_all = core.layers.len();
-    let total = n_all * ne;
-    let mut staged = if core.h_slots.len() == total {
-        core.h_slots.clone()
-    } else {
-        vec![0u64; total]
-    };
-    for il in 0..n_all {
-        let l = &core.layers[il];
-        if l.moe && l.full_cached && !l.slot.is_empty() {
-            staged[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
-        }
-    }
-    match sync_fn(
-        core.d_slots,
-        staged.as_ptr().cast::<u8>(),
-        staged.len() * size_of::<u64>(),
-    ) {
-        Ok(()) => {
-            core.h_slots = staged;
-            Ok(())
-        }
-        Err(err) => {
-            core.h_slots.clear();
-            Err(err)
-        }
-    }
+    core.slots.upload_sync_with(&core.layers, ne, sync_fn)
 }
 
 pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
     core.check_poisoned()?;
-    if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
+    if core.slots.d_slots() == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
         return Ok(false);
     }
     debug_assert!(!core.recording);
     let n_all = core.layers.len();
     let ne = core.n_expert;
     let total = n_all * ne;
-    let first_init = core.h_slots.len() != total;
-    if first_init {
-        core.h_slots.clear();
-        core.h_slots.resize(total, 0);
-    }
     let mut any_full = false;
     let mut any_dirty = false;
     for il in 0..n_all {
         let l = &mut core.layers[il];
         if !l.moe || l.slot.is_empty() {
             l.full_cached = false;
+            core.slots.invalidate_layer(il);
             continue;
         }
         let mut full = true;
@@ -759,33 +1058,28 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         l.full_cached = full;
         if full {
             any_full = true;
-            // Only `full_cached` layers ever read `d_slots` (`moe_card_with` / `draft_moe_card`).
-            let base = il * ne;
-            if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+            if core.slots.layer_needs_upload(il, true, &l.slot, ne) {
                 any_dirty = true;
             }
+        } else {
+            core.slots.invalidate_layer(il);
         }
     }
     if !any_full {
         return Ok(false);
     }
     if any_dirty {
-        let use_async_pin = !core.h_slots_pin[0].is_null()
-            && !core.h_slots_pin[1].is_null()
-            && core.h_slots_cap >= total
-            && !core.ev_slots[0].is_null()
-            && !core.ev_slots[1].is_null()
-            && !core.st.is_null();
+        let use_async_pin = core.slots.has_async_pins(total) && !core.st.is_null();
         if use_async_pin {
             upload_slots_async_with(
                 core,
-                first_init,
                 ne,
-                |ev| unsafe { event_synchronize(ev).map_err(Into::into) },
+                |inf| inf.reclaim_with_event(),
                 |dst, src, bytes, st| unsafe {
                     memcpy_h2d_async_raw(dst, src, bytes, st).map_err(Into::into)
                 },
-                |ev, st| unsafe { event_record(ev, st).map_err(Into::into) },
+                // SAFETY: `st` is a live CUDA stream and `ev` is an initialized `CudaEvent`.
+                |ev, st| unsafe { ev.record_raw(st).map_err(Into::into) },
                 |st| unsafe { stream_synchronize(st).map_err(Into::into) },
             )?;
         } else {
@@ -810,12 +1104,10 @@ pub fn moe_card_with(
     if !full_cached || card == 0 {
         return Ok(false);
     }
-    debug_assert!(
-        core.h_slots.len() >= (il + 1) * core.n_expert
-            && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                == core.layers[il].slot[..core.n_expert],
-        "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
-    );
+    let table = core
+        .slots
+        .verify_layer_committed(il, full_cached, &core.layers[il].slot)?
+        as *const *const c_void;
     let gu_ok = check_bool(
         unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
         "strata_native_mmvq_ids_supported",
@@ -830,8 +1122,6 @@ pub fn moe_card_with(
     }
     core.layers[il].card = 1;
     let rr = (n * core.n_used) as i32;
-    let table =
-        (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
     let gate_up = StrataMmvqIds {
         table,
         ids: core.d_ids as *const i32,
@@ -984,7 +1274,7 @@ unsafe fn stage_experts(
     chunk_bytes: usize,
     stage_turn: &mut usize,
     h_stage: [*mut u8; 2],
-    ev_stage: [*mut c_void; 2],
+    ev_stage: [&CudaEvent; 2],
     stream_stage: bool,
     pool: Option<&rayon::ThreadPool>,
     exp_gate: *const u8,
@@ -1006,7 +1296,7 @@ unsafe fn stage_experts(
         *stage_turn ^= 1;
         let h = h_stage[*stage_turn];
         let left = ev_stage[*stage_turn];
-        strata_cuda::runtime::event_synchronize(left)?;
+        left.synchronize()?;
 
         #[derive(Clone, Copy)]
         struct Job {
@@ -1054,7 +1344,7 @@ unsafe fn stage_experts(
             c * d_bytes,
             stream,
         )?;
-        event_record(left, stream)?;
+        left.record_raw(stream)?;
         j0 += c;
     }
     memset_async_raw(
@@ -1150,7 +1440,8 @@ pub fn moe_rows(
             )?;
         }
     }
-    unsafe { event_record(core.ev, core.st)? };
+    // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+    unsafe { core.current_ev().record_raw(core.st)? };
 
     model.moe_shared(core, il, n)?;
 
@@ -1171,15 +1462,18 @@ pub fn moe_rows(
 
     if early {
         let t = Instant::now();
+        // SAFETY: `core.up` is a live CUDA stream and `core.ev_free` is initialized in `alloc()`.
         unsafe {
-            stream_wait_event(core.up, core.ev_free)?;
+            core.ev_free.wait_on_raw(core.up)?;
+        }
+        unsafe {
             let l = &core.layers[il];
             stage_experts(
                 core.stage,
                 core.chunk_bytes,
                 &mut core.stage_turn,
                 core.h_stage,
-                core.ev_stage,
+                [&core.ev_stage[0], &core.ev_stage[1]],
                 stream_stage,
                 core.route_pool.as_ref(),
                 l.exp_gate,
@@ -1192,11 +1486,11 @@ pub fn moe_rows(
                 core.up,
             )?;
             core.staged_il = -1;
-            event_record(core.ev_ahead, core.up)?;
+            core.ev_ahead.record_raw(core.up)?;
         }
         if !core.freeze_experts {
             core.ahead_ms = t.elapsed().as_secs_f64() * 1000.0;
-            core.route_ms = if unsafe { event_query(core.ev)? } {
+            core.route_ms = if core.current_ev().query()? {
                 0.0
             } else {
                 core.ahead_ms
@@ -1205,7 +1499,7 @@ pub fn moe_rows(
     }
 
     let t0 = Instant::now();
-    unsafe { event_synchronize(core.ev)? };
+    core.current_ev().synchronize()?;
     if ahead && !early && !core.freeze_experts {
         core.route_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
@@ -1224,63 +1518,92 @@ pub fn moe_rows(
         let h_ids_slice = unsafe { std::slice::from_raw_parts(core.h_ids, rr) };
         core.ids[..rr].copy_from_slice(h_ids_slice);
     } else {
-        let n_threads = core
-            .route_pool
-            .as_ref()
-            .map_or(1, |p| p.current_num_threads().max(1));
-        let parts = n_threads.min((n + K_STAGE_ROWS - 1) / K_STAGE_ROWS).max(1);
-        let h_rl_addr = core.h_rl as usize;
-        let tok_addr = core.tok as usize;
-        let ids_addr = core.ids.as_mut_ptr() as usize;
-        let w_addr = h_w as usize;
-        let tmp_addr = core.route_tmp.as_mut_ptr() as usize;
         let n_expert = core.n_expert;
         let n_used = core.n_used;
-        #[derive(Clone, Copy)]
-        struct SyncRoute<'a>(&'a EngineCore, &'a dyn ArchModel);
-        unsafe impl Send for SyncRoute<'_> {}
-        unsafe impl Sync for SyncRoute<'_> {}
-        impl<'a> SyncRoute<'a> {
-            #[inline]
-            fn get(self) -> (&'a EngineCore, &'a dyn ArchModel) {
-                (self.0, self.1)
-            }
-        }
-        let sync_ctx = SyncRoute(&*core, &*model);
-        let run_route = || {
-            (0..parts).into_par_iter().for_each(|p| unsafe {
-                let (core_ref, model_ref) = sync_ctx.get();
-                let tmp = std::slice::from_raw_parts_mut(
-                    (tmp_addr as *mut f32).add(p * 2 * n_expert),
-                    2 * n_expert,
-                );
+        // SAFETY: `core.h_rl` is pinned host memory of at least `n * n_expert` floats and `ev` was synchronized above.
+        let h_rl_slice = unsafe { std::slice::from_raw_parts(core.h_rl, n * n_expert) };
+        // SAFETY: When non-null, `core.tok` points to `n` valid `i32` token IDs for this batch.
+        let tok_slice = if core.tok.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(core.tok, n) })
+        };
+        if let Some(rm) = model.route_model(core, il) {
+            let n_threads = core
+                .route_pool
+                .as_ref()
+                .map_or(1, |p| p.current_num_threads().max(1));
+            let parts = n_threads.min((n + K_STAGE_ROWS - 1) / K_STAGE_ROWS).max(1);
+            let view = RouteView {
+                n_expert,
+                n_used,
+                h_rl: h_rl_slice,
+                tok: tok_slice,
+                model: rm,
+            };
+            // SAFETY: `h_w` points into pinned `core.h_tab` with capacity for at least `rr` floats, disjoint from `core.ids`/`core.route_tmp`.
+            let h_w_slice = unsafe { std::slice::from_raw_parts_mut(h_w, rr) };
+            let mut ids_rest = &mut core.ids[..rr];
+            let mut w_rest = h_w_slice;
+            let mut tmp_rest = &mut core.route_tmp[..parts * 2 * n_expert];
+            let mut work_slices = Vec::with_capacity(parts);
+            for p in 0..parts {
                 let start = n * p / parts;
                 let end = n * (p + 1) / parts;
-                for t in start..end {
-                    let logits =
-                        std::slice::from_raw_parts((h_rl_addr as *const f32).add(t * n_expert), n_expert);
-                    let token = if tok_addr == 0 {
-                        -1
-                    } else {
-                        *(tok_addr as *const i32).add(t)
-                    };
-                    let out_ids = std::slice::from_raw_parts_mut(
-                        (ids_addr as *mut i32).add(t * n_used),
-                        n_used,
-                    );
-                    let out_w = std::slice::from_raw_parts_mut(
-                        (w_addr as *mut f32).add(t * n_used),
-                        n_used,
-                    );
-                    model_ref.route(core_ref, il, logits, token, out_ids, out_w, tmp);
-                }
-            });
-        };
-        if let Some(ref pool) = core.route_pool {
-            pool.install(run_route);
+                let count = end - start;
+                let (ids_p, ir) = ids_rest.split_at_mut(count * n_used);
+                let (w_p, wr) = w_rest.split_at_mut(count * n_used);
+                let (tmp_p, tr) = tmp_rest.split_at_mut(2 * n_expert);
+                ids_rest = ir;
+                w_rest = wr;
+                tmp_rest = tr;
+                work_slices.push((start, ids_p, w_p, tmp_p));
+            }
+            let run_route = || {
+                work_slices
+                    .into_par_iter()
+                    .for_each(|(start, out_ids, out_w, tmp)| {
+                        let count = out_ids.len() / n_used;
+                        for dt in 0..count {
+                            view.route_row(
+                                start + dt,
+                                &mut out_ids[dt * n_used..(dt + 1) * n_used],
+                                &mut out_w[dt * n_used..(dt + 1) * n_used],
+                                tmp,
+                            );
+                        }
+                    });
+            };
+            if let Some(ref pool) = core.route_pool {
+                pool.install(run_route);
+            } else {
+                run_route();
+            }
         } else {
-            run_route();
+            // SAFETY: `h_w` points into pinned `core.h_tab` with capacity for at least `rr` floats.
+            let h_w_slice = unsafe { std::slice::from_raw_parts_mut(h_w, rr) };
+            let mut ids = std::mem::take(&mut core.ids);
+            let mut route_tmp = std::mem::take(&mut core.route_tmp);
+            for t in 0..n {
+                let logits = &h_rl_slice[t * n_expert..(t + 1) * n_expert];
+                let token = tok_slice.map_or(-1, |ts| ts[t]);
+                model.route(
+                    core,
+                    il,
+                    logits,
+                    token,
+                    &mut ids[t * n_used..(t + 1) * n_used],
+                    &mut h_w_slice[t * n_used..(t + 1) * n_used],
+                    &mut route_tmp[..2 * n_expert],
+                );
+            }
+            core.ids = ids;
+            core.route_tmp = route_tmp;
         }
+    }
+
+    if super::route_trace::enabled() {
+        super::route_trace::log_moe_prefill(core, il, n, &core.ids[..rr], h_w);
     }
 
     core.count.clear();
@@ -1597,33 +1920,33 @@ pub fn moe_rows(
     }
 
     #[derive(Clone, Copy)]
-    struct CardPtrs {
+    struct CardPtrs<'a> {
         st: strata_cuda::CudaStreamRaw,
         up: strata_cuda::CudaStreamRaw,
-        ev_ahead: strata_cuda::CudaEventRaw,
-        ev_free: strata_cuda::CudaEventRaw,
+        ev_ahead: &'a CudaEvent,
+        ev_free: &'a CudaEvent,
         h_stage: [*mut u8; 2],
-        ev_stage: [strata_cuda::CudaEventRaw; 2],
+        ev_stage: [&'a CudaEvent; 2],
         mmq_ptr: *mut MmqCtx,
         stage_turn_ptr: *mut usize,
         l_exp_gate: *const u8,
         l_exp_up: *const u8,
         l_exp_down: *const u8,
     }
-    unsafe impl Send for CardPtrs {}
-    unsafe impl Sync for CardPtrs {}
+    unsafe impl Send for CardPtrs<'_> {}
+    unsafe impl Sync for CardPtrs<'_> {}
 
-    impl CardPtrs {
+    impl<'a> CardPtrs<'a> {
         #[inline]
         fn unpack(
             self,
         ) -> (
             strata_cuda::CudaStreamRaw,
             strata_cuda::CudaStreamRaw,
-            strata_cuda::CudaEventRaw,
-            strata_cuda::CudaEventRaw,
+            &'a CudaEvent,
+            &'a CudaEvent,
             [*mut u8; 2],
-            [strata_cuda::CudaEventRaw; 2],
+            [&'a CudaEvent; 2],
             *mut MmqCtx,
             *mut usize,
             *const u8,
@@ -1649,10 +1972,10 @@ pub fn moe_rows(
     let c_ptrs = CardPtrs {
         st: core.st,
         up: core.up,
-        ev_ahead: core.ev_ahead,
-        ev_free: core.ev_free,
+        ev_ahead: &core.ev_ahead,
+        ev_free: &core.ev_free,
         h_stage: core.h_stage,
-        ev_stage: core.ev_stage,
+        ev_stage: [&core.ev_stage[0], &core.ev_stage[1]],
         mmq_ptr: core
             .mmq
             .as_mut()
@@ -1893,7 +2216,8 @@ pub fn moe_rows(
             if r as isize == kept {
                 // Already in buffer.
             } else if r == 0 && early {
-                unsafe { stream_wait_event(st, ev_ahead)? };
+                // SAFETY: `st` is a live CUDA stream and `ev_ahead` was recorded on `up`.
+                unsafe { ev_ahead.wait_on_raw(st)? };
             } else if rows > 0 {
                 let pool = if n_cpu > 0 || answer {
                     stage_pool_ref
@@ -1901,8 +2225,9 @@ pub fn moe_rows(
                     worker_pool_ref
                 };
                 if n_round == 1 && stage_overlap {
+                    // SAFETY: `up` and `st` are live CUDA streams and `ev_free`/`ev_ahead` are initialized.
                     unsafe {
-                        stream_wait_event(up, ev_free)?;
+                        ev_free.wait_on_raw(up)?;
                         stage_experts(
                             stage,
                             chunk_bytes,
@@ -1920,8 +2245,8 @@ pub fn moe_rows(
                             &group_slice[g0..g0 + m],
                             up,
                         )?;
-                        event_record(ev_ahead, up)?;
-                        stream_wait_event(st, ev_ahead)?;
+                        ev_ahead.record_raw(up)?;
+                        ev_ahead.wait_on_raw(st)?;
                     }
                 } else {
                     unsafe {
@@ -2093,7 +2418,8 @@ pub fn moe_rows(
                 }
             }
         }
-        unsafe { event_record(ev_free, st)? };
+        // SAFETY: `st` is a live CUDA stream and `ev_free` is initialized.
+        unsafe { ev_free.record_raw(st)? };
         if n_cpu > 0 {
             unsafe { stream_synchronize(st)? };
             Ok((holds_out, Some(Instant::now())))
@@ -2215,55 +2541,51 @@ mod tests {
 
     #[test]
     fn first_fn_trampoline_handles_ok_err_and_panic() {
+        fn run_trampoline<F: FnMut() -> Result<()> + Send>(cb: F) -> (i32, Option<anyhow::Error>, bool) {
+            let mut ctx = FirstFnCtx {
+                cb,
+                err: None,
+                panic_payload: None,
+            };
+            let fn_ptr = first_fn_trampoline::<F>;
+            // SAFETY: `ctx` is stack-allocated and matches `F` for `fn_ptr`.
+            let rc = unsafe { fn_ptr((&mut ctx as *mut FirstFnCtx<F>).cast::<c_void>()) };
+            (rc, ctx.err, ctx.panic_payload.is_some())
+        }
+
         let mut ok_called = false;
-        let mut ok_cb = || -> Result<()> {
+        let (rc_ok, err_ok, pan_ok) = run_trampoline(|| -> Result<()> {
             ok_called = true;
             Ok(())
-        };
-        let mut ctx_ok = FirstFnCtx {
-            cb: &mut ok_cb,
-            err: None,
-        };
-        let rc_ok = unsafe { first_fn_trampoline((&mut ctx_ok as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        });
         assert_eq!(rc_ok, 0);
-        assert!(ctx_ok.err.is_none());
-        drop(ctx_ok);
-        drop(ok_cb);
+        assert!(err_ok.is_none());
+        assert!(!pan_ok);
         assert!(ok_called);
 
-        let mut err_cb = || -> Result<()> { anyhow::bail!("boom") };
-        let mut ctx_err = FirstFnCtx {
-            cb: &mut err_cb,
-            err: None,
-        };
-        let rc_err =
-            unsafe { first_fn_trampoline((&mut ctx_err as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        let (rc_err, err_err, pan_err) = run_trampoline(|| -> Result<()> { anyhow::bail!("boom") });
         assert_eq!(rc_err, -1);
-        assert!(ctx_err.err.is_some());
+        assert!(err_err.is_some());
+        assert!(!pan_err);
 
-        let mut panic_cb = || -> Result<()> { panic!("unexpected panic") };
-        let mut ctx_panic = FirstFnCtx {
-            cb: &mut panic_cb,
-            err: None,
-        };
-        let rc_panic = unsafe {
-            first_fn_trampoline((&mut ctx_panic as *mut FirstFnCtx<'_>).cast::<c_void>())
-        };
+        let (rc_panic, err_panic, pan_panic) =
+            run_trampoline(|| -> Result<()> { panic!("unexpected panic") });
         assert_eq!(rc_panic, -1);
+        assert!(err_panic.is_none());
+        assert!(pan_panic);
+
+        // SAFETY: passing null context must return `-1` without dereferencing.
         assert_eq!(
-            unsafe { first_fn_trampoline(std::ptr::null_mut::<c_void>()) },
+            unsafe { first_fn_trampoline::<fn() -> Result<()>>(std::ptr::null_mut::<c_void>()) },
             -1
         );
     }
 
-    fn make_slot_test_core(tag: &str) -> (EngineCore, Vec<u64>, Vec<u64>) {
+    fn make_slot_test_core(tag: &str) -> EngineCore {
         use crate::core::{EngineOptions, Layer};
         use strata_ple::Shards;
 
-        let p = std::env::temp_dir().join(format!(
-            "strata_moe_slots_{tag}_{}.gguf",
-            std::process::id()
-        ));
+        let p = crate::core::test_unique_temp_path(&format!("strata_moe_slots_{tag}"), "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -2273,9 +2595,14 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         core.n_expert = 2;
-        core.d_slots = 0x1000;
         core.layers = vec![
             Layer {
                 moe: true,
@@ -2290,26 +2617,20 @@ mod tests {
                 ..Layer::default()
             },
         ];
-        let mut pin0 = vec![0u64; 4];
-        let mut pin1 = vec![0u64; 4];
-        core.h_slots_pin = [pin0.as_mut_ptr(), pin1.as_mut_ptr()];
-        core.h_slots_cap = 4;
-        core.h_slots = vec![0u64; 4];
-        core.slots_buf = 0;
-        core.slots_ready = [false, false];
-        (core, pin0, pin1)
+        core.slots
+            .init_synthetic(2, 2, 0x1000, vec![0u64; 4], vec![0u64; 4]);
+        core
     }
 
     #[test]
     fn slot_upload_async_second_row_failure_drains_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("row2");
+        let mut core = make_slot_test_core("row2");
         let mut copies = 0usize;
         let mut drained = false;
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| {
                 copies += 1;
                 if copies == 2 {
@@ -2327,19 +2648,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("2nd row copy failure"));
         assert!(drained, "submitting stream must be drained on partial failure");
-        assert!(core.h_slots.is_empty(), "shadow must be invalidated on failure");
-        assert!(!core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 0);
+        assert!(core.slots.h_slots().is_empty(), "shadow must be invalidated on failure");
+        assert_eq!(core.slots.uploaded_gen(0), 0);
+        assert_eq!(core.slots.uploaded_gen(1), 0);
+        assert!(!core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 0);
         assert!(core.poisoned.is_none());
 
-        // Retry after failure must upload both rows and publish shadow.
-        core.h_slots.resize(4, 0);
+        // Retry after failure must upload both rows, publish shadow, and bump per-layer uploaded_gen.
         let mut retry_copies = 0usize;
         upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| {
                 retry_copies += 1;
                 Ok(())
@@ -2349,20 +2670,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retry_copies, 2);
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
-        assert!(core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 1);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.uploaded_gen(1) > 0);
+        assert!(core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 1);
+        assert!(core.slots.verify_layer_committed(0, true, &core.layers[0].slot).is_ok());
     }
 
     #[test]
     fn slot_upload_async_event_record_failure_drains_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("evrec");
+        let mut core = make_slot_test_core("evrec");
         let mut drained = false;
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| Ok(()),
             |_, _| anyhow::bail!("simulated event_record failure"),
             |_| {
@@ -2373,34 +2696,33 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("event_record failure"));
         assert!(drained);
-        assert!(core.h_slots.is_empty());
-        assert!(!core.slots_ready[0]);
+        assert!(core.slots.h_slots().is_empty());
+        assert_eq!(core.slots.uploaded_gen(0), 0);
+        assert!(!core.slots.is_slot_in_flight(0));
         assert!(core.poisoned.is_none());
 
-        core.h_slots.resize(4, 0);
         upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| Ok(()),
             |_, _| Ok(()),
             |_| Ok(()),
         )
         .unwrap();
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
-        assert!(core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 1);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 1);
     }
 
     #[test]
     fn slot_upload_async_drain_failure_poisons_engine() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("drainfail");
+        let mut core = make_slot_test_core("drainfail");
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| anyhow::bail!("copy boom"),
             |_, _| Ok(()),
             |_| anyhow::bail!("drain boom"),
@@ -2414,19 +2736,74 @@ mod tests {
 
     #[test]
     fn slot_upload_sync_failure_invalidates_shadow_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("sync");
+        let mut core = make_slot_test_core("sync");
         let err = upload_slots_sync_with(&mut core, 2, |_, _, _| {
             anyhow::bail!("simulated sync h2d failure")
         })
         .unwrap_err();
         assert!(err.to_string().contains("sync h2d failure"));
-        assert!(core.h_slots.is_empty());
+        assert!(core.slots.h_slots().is_empty());
+        assert_eq!(core.slots.uploaded_gen(0), 0);
 
         upload_slots_sync_with(&mut core, 2, |_, _, bytes| {
             assert_eq!(bytes, 4 * size_of::<u64>());
             Ok(())
         })
         .unwrap();
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.uploaded_gen(1) > 0);
+    }
+
+    #[test]
+    fn inflight_reclaim_returns_owned_buffer_and_uploaded_gen_guards_replay() {
+        let buf = SlotPinBuf::Host(vec![0xAA, 0xBB]);
+        let inf = InFlight::new(buf, CudaEvent::empty());
+        // Calling reclaim on empty CudaEvent fails cleanly without panicking;
+        // check InFlight::new + SlotTable uploaded_gen graph invalidation.
+        assert!(inf.reclaim().is_err());
+
+        let mut core = make_slot_test_core("gen_replay");
+        upload_slots_sync_with(&mut core, 2, |_, _, _| Ok(())).unwrap();
+        let gen0 = core.slots.uploaded_gen(0);
+        assert!(gen0 > 0);
+        assert!(core.slots.deps_valid(&[(0, gen0)], &core.layers));
+
+        // Mutating layer 0's slot invalidates deps_valid even before re-upload.
+        core.layers[0].slot[0] = 0x9999;
+        assert!(!core.slots.deps_valid(&[(0, gen0)], &core.layers));
+
+        // Re-uploading bumps layer 0's uploaded_gen, rejecting stale `gen0` graph deps.
+        upload_slots_sync_with(&mut core, 2, |_, _, _| Ok(())).unwrap();
+        let gen1 = core.slots.uploaded_gen(0);
+        assert!(gen1 > gen0);
+        assert!(!core.slots.deps_valid(&[(0, gen0)], &core.layers));
+        assert!(core.slots.deps_valid(&[(0, gen1)], &core.layers));
+    }
+
+    #[test]
+    fn route_view_is_send_and_sync_and_routes_rows() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RouteView<'_>>();
+        assert_send_sync::<RouteModel<'_>>();
+
+        let logits = [0.2f32, 1.5, -0.4, 0.8, 0.1, 2.0, -1.0, 0.3];
+        let view = RouteView {
+            n_expert: 4,
+            n_used: 2,
+            h_rl: &logits,
+            tok: None,
+            model: RouteModel::Qwen4Exp,
+        };
+        let mut ids = [0i32; 4];
+        let mut w = [0.0f32; 4];
+        let mut tmp = [0.0f32; 8];
+        for t in 0..2 {
+            view.route_row(t, &mut ids[t * 2..(t + 1) * 2], &mut w[t * 2..(t + 1) * 2], &mut tmp);
+        }
+        assert_eq!(&ids[0..2], &[1, 3]);
+        assert_eq!(&ids[2..4], &[1, 3]);
+        assert!((w[0] + w[1] - 1.0).abs() < 1e-6);
+        assert!((w[2] + w[3] - 1.0).abs() < 1e-6);
     }
 }

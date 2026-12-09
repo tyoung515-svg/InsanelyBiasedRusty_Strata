@@ -111,8 +111,10 @@ extern "C" {
 
 pub fn cu_error_string(code: CuResult) -> String {
     let mut ptr: *const c_char = std::ptr::null();
+    // SAFETY: `&mut ptr` is a valid out-pointer for `cuGetErrorString`.
     let rc = unsafe { cuGetErrorString(code, &mut ptr) };
     if rc == CU_SUCCESS && !ptr.is_null() {
+        // SAFETY: CUDA guarantees the string returned by `cuGetErrorString` is static NUL-terminated text.
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
@@ -133,11 +135,13 @@ pub fn cu_ck(r: CuResult, what: &str) -> Result<()> {
 }
 
 pub fn cu_init() -> Result<()> {
+    // SAFETY: `cuInit(0)` is safe to invoke any number of times per CUDA Driver API.
     cu_ck(unsafe { cuInit(0) }, "cuInit")
 }
 
 pub fn cu_device_get(ordinal: i32) -> Result<i32> {
     let mut dev: CuDevice = 0;
+    // SAFETY: `&mut dev` is a valid out-pointer for `cuDeviceGet`.
     cu_ck(unsafe { cuDeviceGet(&mut dev, ordinal) }, "cuDeviceGet")?;
     Ok(dev)
 }
@@ -147,10 +151,12 @@ pub fn cu_device_get(ordinal: i32) -> Result<i32> {
 pub fn vmm_supported(device: i32) -> Result<Option<usize>> {
     cu_init()?;
     let mut cu_dev: CuDevice = 0;
+    // SAFETY: `&mut cu_dev` is a valid out-pointer for `cuDeviceGet`.
     if unsafe { cuDeviceGet(&mut cu_dev, device) } != CU_SUCCESS {
         return Ok(None);
     }
     let mut supported: c_int = 0;
+    // SAFETY: `&mut supported` is a valid out-pointer for `cuDeviceGetAttribute`.
     if unsafe {
         cuDeviceGetAttribute(
             &mut supported,
@@ -173,6 +179,7 @@ pub fn vmm_supported(device: i32) -> Result<Option<usize>> {
         alloc_flags: CuMemAllocFlags::default(),
     };
     let mut grain: usize = 0;
+    // SAFETY: `&mut grain` and `&prop` point to initialized locals for `cuMemGetAllocationGranularity`.
     if unsafe { cuMemGetAllocationGranularity(&mut grain, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) }
         == CU_SUCCESS
         && grain > 0
@@ -233,10 +240,9 @@ impl MappedVmm {
         let _guard = OnCard::new(self.device, true)?;
         let reserved = up_to(bytes.max(1), self.grain);
         let mut p: CuDevicePtr = 0;
-        cu_ck(
-            unsafe { cuMemAddressReserve(&mut p, reserved, 0, 0, 0) },
-            "reserving addresses for VRAM",
-        )?;
+        // SAFETY: `&mut p` is a valid out-pointer and `reserved` is grain-aligned non-zero.
+        let rc = unsafe { cuMemAddressReserve(&mut p, reserved, 0, 0, 0) };
+        cu_ck(rc, "reserving addresses for VRAM")?;
         self.base = p;
         self.reserved = reserved;
         Ok(p)
@@ -270,6 +276,7 @@ impl MappedVmm {
         while self.mapped < target {
             let n = (target - self.mapped).min(chunk_piece);
             let mut h: CuMemGenericAllocationHandle = 0;
+            // SAFETY: `&mut h` and `&prop` are valid stack locals and `n` is grain-aligned.
             if unsafe { cuMemCreate(&mut h, n, &prop, 0) } != CU_SUCCESS {
                 return Err(CudaError::Message(format!(
                     "no VRAM for {what} ({} MiB more)",
@@ -277,8 +284,10 @@ impl MappedVmm {
                 )));
             }
             let at = self.base + self.mapped as u64;
+            // SAFETY: `[at, at + n)` lies inside `self.reserved` and `h` is a freshly created `n`-byte handle.
             let mapped = unsafe { cuMemMap(at, n, 0, h, 0) };
             if mapped != CU_SUCCESS {
+                // SAFETY: `h` was not mapped into VA space and is released once on error.
                 unsafe {
                     cuMemRelease(h);
                 }
@@ -288,10 +297,15 @@ impl MappedVmm {
                     message: cu_error_string(mapped),
                 });
             }
+            // SAFETY: `[at, at + n)` was just mapped above and `&access` points to 1 valid `CuMemAccessDesc`.
             let acc = unsafe { cuMemSetAccess(at, n, &access, 1) };
             if acc != CU_SUCCESS {
+                // SAFETY: `[at, at + n)` was mapped above and has not yet been committed to `self.pieces`.
                 unsafe {
                     cuMemUnmap(at, n);
+                }
+                // SAFETY: `h` was just unmapped above and is owned exclusively here.
+                unsafe {
                     cuMemRelease(h);
                 }
                 clear_last_error();
@@ -324,12 +338,12 @@ impl MappedVmm {
                 break;
             }
             let new_mapped = self.mapped - n;
-            cu_ck(
-                unsafe { cuMemUnmap(self.base + new_mapped as u64, n) },
-                "unmapping VRAM",
-            )?;
+            // SAFETY: `[self.base + new_mapped, self.base + self.mapped)` is a currently mapped `n`-byte piece.
+            let rc_unmap = unsafe { cuMemUnmap(self.base + new_mapped as u64, n) };
+            cu_ck(rc_unmap, "unmapping VRAM")?;
             self.mapped = new_mapped;
             self.pieces.pop();
+            // SAFETY: `h` was just unmapped above and popped from `self.pieces`.
             cu_ck(unsafe { cuMemRelease(h) }, "unmapping VRAM")?;
         }
         Ok(())
@@ -344,12 +358,17 @@ impl Drop for MappedVmm {
         let _guard = OnCard::new(self.device, true);
         while let Some((h, n)) = self.pieces.pop() {
             self.mapped = self.mapped.saturating_sub(n);
+            // SAFETY: `[self.base + self.mapped, self.base + self.mapped + n)` is a live piece in `self`.
             unsafe {
                 let _ = cuMemUnmap(self.base + self.mapped as u64, n);
+            }
+            // SAFETY: `h` was unmapped above and is owned exclusively by `self`.
+            unsafe {
                 let _ = cuMemRelease(h);
             }
         }
         if self.base != 0 {
+            // SAFETY: all mapped pieces in `[self.base, self.base + self.reserved)` were unmapped above.
             unsafe {
                 let _ = cuMemAddressFree(self.base, self.reserved);
             }

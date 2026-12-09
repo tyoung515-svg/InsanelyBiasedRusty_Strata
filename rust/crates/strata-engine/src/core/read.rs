@@ -1,7 +1,6 @@
 use anyhow::{bail, Result};
 use strata_cuda::runtime::{
-    event_record, free_host, memcpy_d2h_async_raw, memcpy_h2d_async_raw, stream_synchronize,
-    stream_wait_event, OnCard,
+    free_host, memcpy_d2h_async_raw, memcpy_h2d_async_raw, stream_synchronize, CudaEvent, OnCard,
 };
 use strata_host::PolyEngine;
 
@@ -165,19 +164,22 @@ pub fn read(
     let calls = core.calls.clone();
     let h_res_ptr = core.h_res;
     let rs_st = core.rs;
-    let ev_in = core.ev_in;
     let home = |c: usize| -> *mut f32 { unsafe { h_res_ptr.add(calls[c].at as usize * r_row) } };
     let half = |c: usize| -> u64 {
         let slot = if host { c % 2 } else { c };
         r0 + (slot * part * std::mem::size_of::<f32>()) as u64
     };
-    let fetch = |c: usize| -> Result<()> {
+    let fetch = |c: usize, ev_in: &CudaEvent| -> Result<()> {
         let dst = half(c);
         let src = home(c);
         let bytes = calls[c].m as usize * r_bytes;
+        // SAFETY: `dst` is within `core.r`, `src` is within pinned `h_res`, and `rs_st` is live.
         unsafe {
             memcpy_h2d_async_raw(dst, src.cast(), bytes, rs_st)?;
-            event_record(ev_in[c % 2], rs_st)?;
+        }
+        // SAFETY: `rs_st` is a live CUDA stream and `ev_in` is an initialized `CudaEvent`.
+        unsafe {
+            ev_in.record_raw(rs_st)?;
         }
         Ok(())
     };
@@ -220,8 +222,8 @@ pub fn read(
 
     let loop_res: Result<bool> = (|| {
         if host {
-            fetch(0)?;
-            fetch(1)?;
+            fetch(0, &core.ev_in[0])?;
+            fetch(1, &core.ev_in[1])?;
         }
         for k in 0..turns {
             let il = core.lo + k;
@@ -239,7 +241,8 @@ pub fn read(
                 core.pos = pos0 + at as i64;
                 core.tok = unsafe { tokens.as_ptr().add(at) };
                 if host {
-                    unsafe { stream_wait_event(core.st, core.ev_in[c % 2])? };
+                    // SAFETY: `core.st` is a live CUDA stream and `ev_in` was recorded on `rs_st`.
+                    unsafe { core.ev_in[c % 2].wait_on_raw(core.st)? };
                 }
                 if il < core.n_layer {
                     model.on_read_layer_call(core, il, &tokens[at..at + m], pos0 + at as i64)?;
@@ -281,9 +284,10 @@ pub fn read(
                 if !host || (last && c + 2 >= n_calls && !out) {
                     continue;
                 }
+                // SAFETY: `core.st` and `core.rs` are live CUDA streams and `ev_out` is initialized.
                 unsafe {
-                    event_record(core.ev_out[c % 2], core.st)?;
-                    stream_wait_event(core.rs, core.ev_out[c % 2])?;
+                    core.ev_out[c % 2].record_raw(core.st)?;
+                    core.ev_out[c % 2].wait_on_raw(core.rs)?;
                 }
                 if !last || out {
                     unsafe {
@@ -291,7 +295,8 @@ pub fn read(
                     }
                 }
                 if !last || c + 2 < n_calls {
-                    fetch(if c + 2 < n_calls { c + 2 } else { c % 2 })?;
+                    let next_c = if c + 2 < n_calls { c + 2 } else { c % 2 };
+                    fetch(next_c, &core.ev_in[next_c % 2])?;
                 }
             }
         }

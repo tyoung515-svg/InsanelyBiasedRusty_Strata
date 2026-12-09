@@ -8,7 +8,6 @@
 //! For `"qwen4exp_loop"`, core layers `[core_start, core_end)` run `n_passes_run` times with
 //! isolated per-pass GDN/QSA state and FP32 cross-pass depth-attention + rank-r forget/gain gates.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -18,9 +17,8 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
-    ck, event_create_disable_timing, event_record, event_synchronize, free_host,
-    memcpy_d2d_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_sync_raw, stream_synchronize,
-    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
+    ck, free_host, memcpy_d2d_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_sync_raw,
+    stream_synchronize, CudaEvent, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use strata_cuda::CudaGraphExec;
 use strata_gguf::MetaValue;
@@ -55,7 +53,6 @@ use strata_ple::{Want, K_TYPE_BF16, K_TYPE_F32};
 
 const K_HC: usize = 4;
 const K_CONV: usize = 4;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_LOOP_NORM_EPS: f32 = 1e-6;
 const K_ATTN_SCORE_FLOATS: usize = 16usize << 20;
 const K_IDX_SCORE_BYTES: usize = 16usize << 20;
@@ -2311,16 +2308,21 @@ impl Qwen4Exp {
         h_in: u64,
         m: usize,
     ) -> Result<()> {
-        if core.ev_hr.is_null() {
-            core.ev_hr = event_create_disable_timing()?;
+        if core.ev_hr.is_empty() {
+            core.ev_hr = CudaEvent::new_disable_timing()?;
         } else {
-            unsafe { event_synchronize(core.ev_hr)? };
+            core.ev_hr.synchronize()?;
         }
+        let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
         for (t, &tok) in tokens.iter().take(m).enumerate() {
             unsafe {
                 core.input(tok, pos + t as i64, core.h_r.add(t * core.n_embd))?;
             }
         }
+        if let Some(t) = emb_t0 {
+            core.draft_embed_ms_cur += t.elapsed().as_secs_f32() * 1000.0;
+        }
+        core.trace_draft_h2d_start()?;
         if m < K_STAGE_ROWS {
             check_rc(
                 unsafe {
@@ -2345,7 +2347,10 @@ impl Qwen4Exp {
                 )?;
             }
         }
-        unsafe { event_record(core.ev_hr, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
+        unsafe { core.ev_hr.record_raw(core.st)? };
+        core.trace_draft_h2d_end()?;
+        core.trace_draft_kern_start()?;
         check_rc(
             unsafe {
                 strata_rms_norm(
@@ -2407,12 +2412,10 @@ impl Qwen4Exp {
         if !full_cached || card == 0 {
             return Ok(false);
         }
-        debug_assert!(
-            core.h_slots.len() >= (il + 1) * core.n_expert
-                && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                    == core.layers[il].slot[..core.n_expert],
-            "draft_moe_card(il={il}): d_slots row was not uploaded after last slot change"
-        );
+        let table = core
+            .slots
+            .verify_layer_committed(il, full_cached, &core.layers[il].slot)?
+            as *const *const c_void;
         let gu_ok = unsafe { strata_native_mmvq_ids_supported(gu_type as i32) > 0 };
         let d_ok = unsafe { strata_native_mmvq_ids_supported(d_type as i32) > 0 };
         if !gu_ok || !d_ok || !self.route_card(core, il, n, core.d_ids, core.d_wts)? {
@@ -2421,8 +2424,6 @@ impl Qwen4Exp {
         }
         core.layers[il].card = 1;
         let rr = (n * core.n_used) as i32;
-        let table = (core.d_slots + (il * core.n_expert * std::mem::size_of::<u64>()) as u64)
-            as *const *const c_void;
         let gate_up = StrataMmvqIds {
             table,
             ids: core.d_ids as *const i32,
@@ -3348,14 +3349,19 @@ impl ArchModel for Qwen4Exp {
         let replay = core.opt.graphs && !core.opt.dump && use_card && l_card == 1;
 
         if replay {
-            if core.ev_hr.is_null() {
-                core.ev_hr = event_create_disable_timing()?;
+            if core.ev_hr.is_empty() {
+                core.ev_hr = CudaEvent::new_disable_timing()?;
             } else {
-                unsafe { event_synchronize(core.ev_hr)? };
+                core.ev_hr.synchronize()?;
             }
+            let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
             unsafe {
                 core.input(token, row, core.h_r)?;
             }
+            if let Some(t) = emb_t0 {
+                core.draft_embed_ms_cur += t.elapsed().as_secs_f32() * 1000.0;
+            }
+            core.trace_draft_h2d_start()?;
             check_rc(
                 unsafe {
                     strata_copy2(
@@ -3370,8 +3376,9 @@ impl ArchModel for Qwen4Exp {
                 },
                 "strata_copy2(draft_replay_embed)",
             )?;
+            // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
             unsafe {
-                event_record(core.ev_hr, core.st)?;
+                core.ev_hr.record_raw(core.st)?;
                 *core.h_at = row;
                 *core.h_at.add(1) = self.turn(core, row);
             }
@@ -3389,6 +3396,7 @@ impl ArchModel for Qwen4Exp {
                 },
                 "strata_copy2(draft_replay_at)",
             )?;
+            core.trace_draft_h2d_end()?;
 
             let saved_pos = core.pos;
             core.pos = row;
@@ -3401,7 +3409,7 @@ impl ArchModel for Qwen4Exp {
                     .is_some_and(|g| core.graph_valid(g))
                 {
                     let h_in = if i == 0 { core.hn } else { own };
-                    let g = core.record_site(0, |core| {
+                    let mut g = core.record_site(0, |core| {
                         check_rc(
                             unsafe {
                                 strata_rms_norm(
@@ -3554,6 +3562,9 @@ impl ArchModel for Qwen4Exp {
 
                         self.run_draft_head_and_pick(core)
                     })?;
+                    if use_card && core.layers[n_layer].full_cached && core.layers[n_layer].card == 1 {
+                        g.set_slot_deps(vec![(n_layer, core.slots.uploaded_gen(n_layer))]);
+                    }
                     self.draft_graphs.insert(gkey, g);
                 }
                 Ok(())
@@ -3561,6 +3572,7 @@ impl ArchModel for Qwen4Exp {
             core.pos = saved_pos;
             res?;
 
+            core.trace_draft_kern_start()?;
             core.launch_graph(&self.draft_graphs[&gkey])?;
             core.stats.gpu_experts += core.n_used as i64;
             return Ok(true);
@@ -3644,7 +3656,8 @@ impl ArchModel for Qwen4Exp {
             },
             "strata_copy2(draft_moe_router)",
         )?;
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         core.in_card_moe = use_card;
         self.moe_shared(core, n_layer, 1)?;
         core.tok = std::ptr::null();
@@ -3675,7 +3688,7 @@ impl ArchModel for Qwen4Exp {
             core.in_card_moe = false;
         } else {
             core.in_card_moe = false;
-            if core.moe_with(self, n_layer, 1, None)? {
+            if core.moe_with(self, n_layer, 1, None::<fn() -> Result<()>>)? {
                 core.moe_add(1)?;
             }
             check_rc(
@@ -4754,71 +4767,22 @@ impl ArchModel for Qwen4Exp {
         Ok(())
     }
 
+    fn route_model(&self, _core: &EngineCore, _il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        Some(crate::core::moe::RouteModel::Qwen4Exp)
+    }
+
     fn route(
         &self,
         core: &EngineCore,
-        _il: usize,
+        il: usize,
         logits: &[f32],
-        _token: i32,
+        token: i32,
         ids: &mut [i32],
         w: &mut [f32],
         tmp: &mut [f32],
     ) {
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let mut mx = logits[0];
-        for &v in &logits[1..n_expert] {
-            if v > mx {
-                mx = v;
-            }
-        }
-        let mut sum = 0.0f32;
-        for i in 0..n_expert {
-            let e = (logits[i] - mx).exp();
-            tmp[i] = e;
-            sum += e;
-        }
-        let inv = 1.0f32 / sum;
-        for v in &mut tmp[..n_expert] {
-            *v *= inv;
-        }
-
-        // `tmp` has `2 * n_expert` floats; second half holds `n_expert` `i32` indices.
-        let (probs, ord_f) = tmp.split_at_mut(n_expert);
-        let ord: &mut [i32] =
-            unsafe { std::slice::from_raw_parts_mut(ord_f.as_mut_ptr().cast::<i32>(), n_expert) };
-        for i in 0..n_expert {
-            ord[i] = i as i32;
-        }
-        let cmp = |&a: &i32, &b: &i32| -> Ordering {
-            let pa = probs[a as usize];
-            let pb = probs[b as usize];
-            if pa != pb {
-                if pa > pb {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            } else {
-                a.cmp(&b)
-            }
-        };
-        if n_used > 0 && n_used <= n_expert {
-            ord.select_nth_unstable_by(n_used - 1, cmp);
-            ord[..n_used].sort_unstable_by(cmp);
-        }
-
-        let mut wsum = 0.0f32;
-        for k in 0..n_used {
-            let id = ord[k];
-            ids[k] = id;
-            let p = probs[id as usize];
-            w[k] = p;
-            wsum += p;
-        }
-        let norm = 1.0f32 / wsum.max(K_MIN_WEIGHT_SUM);
-        for v in &mut w[..n_used] {
-            *v *= norm;
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, tmp);
         }
     }
 

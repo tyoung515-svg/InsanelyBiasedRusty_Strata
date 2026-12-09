@@ -174,7 +174,13 @@ fn write_synth_qwen35_gguf(path: &std::path::Path, cfg: &SynthCfg) {
 fn make_core(path: &std::path::Path, mut opt: EngineOptions) -> EngineCore {
     opt.model = path.to_string_lossy().into_owned();
     let shards = Shards::open(path).unwrap();
-    EngineCore::new(shards, None, opt, 0)
+    EngineCore::new(
+        shards,
+        None,
+        opt,
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    )
 }
 
 #[test]

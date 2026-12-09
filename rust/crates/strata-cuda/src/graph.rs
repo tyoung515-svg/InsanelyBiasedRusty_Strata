@@ -25,8 +25,47 @@ pub const VMM_DEP_ARENA: u8 = 1 << 1;
 pub const VMM_DEP_STAGE: u8 = 1 << 2;
 pub const VMM_DEP_PROMPT: u8 = 1 << 3;
 pub const VMM_DEP_SCRATCH: u8 = 1 << 4;
+pub const VMM_DEP_ALL: u8 =
+    VMM_DEP_KV | VMM_DEP_ARENA | VMM_DEP_STAGE | VMM_DEP_PROMPT | VMM_DEP_SCRATCH;
 
-/// Per-region VMM generation counters plus active scratch pointer identity.
+/// Logical VMM-backed memory region tracked by [`Capturing`] footprint stamps.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VmmRegion {
+    Kv = 0,
+    Arena = 1,
+    Stage = 2,
+    Prompt = 3,
+    Scratch = 4,
+}
+
+impl VmmRegion {
+    pub const COUNT: usize = 5;
+
+    #[inline]
+    pub const fn dep_bit(self) -> u8 {
+        match self {
+            Self::Kv => VMM_DEP_KV,
+            Self::Arena => VMM_DEP_ARENA,
+            Self::Stage => VMM_DEP_STAGE,
+            Self::Prompt => VMM_DEP_PROMPT,
+            Self::Scratch => VMM_DEP_SCRATCH,
+        }
+    }
+}
+
+/// Captured VMM footprint entry `(region, epoch, max_offset)` collected from device-pointer accessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FootprintEntry {
+    pub region: VmmRegion,
+    pub epoch: u64,
+    pub max_offset: usize,
+}
+
+const UNMAP_RING_CAP: usize = 16;
+
+/// Per-region VMM generation counters, active scratch pointer identity, global epoch,
+/// and bounded per-region unmap watermarks for selective footprint invalidation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmmState {
     pub kv_gen: u64,
@@ -34,6 +73,9 @@ pub struct VmmState {
     pub stage_gen: u64,
     pub prompt_gen: u64,
     pub scratch_ptr: u64,
+    pub epoch: u64,
+    pub region_unmap_gen: [u64; VmmRegion::COUNT],
+    pub region_unmaps: [[(u64, usize); UNMAP_RING_CAP]; VmmRegion::COUNT],
 }
 
 impl Default for VmmState {
@@ -44,7 +86,50 @@ impl Default for VmmState {
             stage_gen: 1,
             prompt_gen: 1,
             scratch_ptr: 0,
+            epoch: 1,
+            region_unmap_gen: [0; VmmRegion::COUNT],
+            region_unmaps: [[(0, usize::MAX); UNMAP_RING_CAP]; VmmRegion::COUNT],
         }
+    }
+}
+
+impl VmmState {
+    /// Records an unmap shrinking `region` to `new_mapped` bytes in the bounded watermark ring.
+    pub fn record_unmap(&mut self, region: VmmRegion, new_mapped: usize) {
+        let idx = region as usize;
+        let g = self.region_unmap_gen[idx].wrapping_add(1);
+        self.region_unmap_gen[idx] = g;
+        let slot = (g as usize) % UNMAP_RING_CAP;
+        self.region_unmaps[idx][slot] = (g, new_mapped);
+    }
+
+    #[inline]
+    pub fn region_epoch(&self, region: VmmRegion) -> u64 {
+        self.region_unmap_gen[region as usize]
+    }
+
+    /// Returns `true` iff no unmap since each entry's captured `epoch` crossed `[0..max_offset)`.
+    pub fn footprint_valid(&self, entries: &[FootprintEntry]) -> bool {
+        for &e in entries {
+            let idx = e.region as usize;
+            let cur_g = self.region_unmap_gen[idx];
+            if cur_g == e.epoch {
+                continue;
+            }
+            let diff = cur_g.wrapping_sub(e.epoch);
+            if diff > UNMAP_RING_CAP as u64 {
+                return false;
+            }
+            for step in 1..=diff {
+                let target_g = e.epoch.wrapping_add(step);
+                let slot = (target_g as usize) % UNMAP_RING_CAP;
+                let (rec_g, new_mapped) = self.region_unmaps[idx][slot];
+                if rec_g != target_g || new_mapped < e.max_offset {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -57,6 +142,7 @@ pub struct VmmStamp {
     pub stage_gen: u64,
     pub prompt_gen: u64,
     pub scratch_ptr: u64,
+    pub epoch: u64,
 }
 
 impl VmmStamp {
@@ -69,12 +155,13 @@ impl VmmStamp {
             stage_gen: state.stage_gen,
             prompt_gen: state.prompt_gen,
             scratch_ptr: state.scratch_ptr,
+            epoch: state.epoch,
         }
     }
 
     #[inline]
     pub fn matches(&self, cur: &VmmState) -> bool {
-        if self.deps == 0 {
+        if self.deps == 0 || self.epoch != cur.epoch {
             return false;
         }
         if (self.deps & VMM_DEP_KV) != 0 && self.kv_gen != cur.kv_gen {
@@ -102,9 +189,14 @@ pub struct CudaGraphExec {
     device: i32,
     vmm_gen: u64,
     vmm_stamp: VmmStamp,
+    slot_deps: Vec<(usize, u64)>,
+    footprint: Vec<FootprintEntry>,
+    selective_footprint: bool,
 }
 
+// SAFETY: `cudaGraphExec_t` is an opaque CUDA runtime handle safe to transfer across threads.
 unsafe impl Send for CudaGraphExec {}
+// SAFETY: `cudaGraphLaunch` executes on a caller-provided stream without unsynchronized Rust aliasing.
 unsafe impl Sync for CudaGraphExec {}
 
 impl CudaGraphExec {
@@ -128,11 +220,33 @@ impl CudaGraphExec {
         self.vmm_stamp = stamp;
     }
 
+    pub fn slot_deps(&self) -> &[(usize, u64)] {
+        &self.slot_deps
+    }
+
+    pub fn set_slot_deps(&mut self, deps: Vec<(usize, u64)>) {
+        self.slot_deps = deps;
+    }
+
+    pub fn footprint(&self) -> &[FootprintEntry] {
+        &self.footprint
+    }
+
+    pub fn selective_footprint(&self) -> bool {
+        self.selective_footprint
+    }
+
+    pub fn set_footprint(&mut self, footprint: Vec<FootprintEntry>, selective: bool) {
+        self.footprint = footprint;
+        self.selective_footprint = selective;
+    }
+
     pub fn as_raw(&self) -> *mut c_void {
         self.raw
     }
 
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        // SAFETY: `stream` is a live `CudaStream` belonging to this executable's device context.
         unsafe { self.launch_raw(stream.as_raw()) }
     }
 
@@ -147,6 +261,7 @@ impl Drop for CudaGraphExec {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once on drop.
             unsafe {
                 let _ = cudaGraphExecDestroy(self.raw);
             }
@@ -164,8 +279,11 @@ impl Drop for CaptureGuard {
     fn drop(&mut self) {
         if self.active {
             let mut g: *mut c_void = std::ptr::null_mut();
-            unsafe {
-                if cudaStreamEndCapture(self.stream, &mut g) == CUDA_SUCCESS && !g.is_null() {
+            // SAFETY: `self.stream` is actively capturing; `g` receives any partial graph to clean up.
+            let rc = unsafe { cudaStreamEndCapture(self.stream, &mut g) };
+            if rc == CUDA_SUCCESS && !g.is_null() {
+                // SAFETY: `g` was just returned by `cudaStreamEndCapture` and is uniquely owned here.
+                unsafe {
                     let _ = cudaGraphDestroy(g);
                 }
             }
@@ -181,6 +299,7 @@ pub fn capture_and_instantiate<F>(stream: &CudaStream, f: F) -> Result<CudaGraph
 where
     F: FnOnce() -> Result<()>,
 {
+    // SAFETY: `stream` is a live `CudaStream` whose raw handle stays valid for the duration of capture.
     unsafe { capture_and_instantiate_raw(stream.as_raw(), f) }
 }
 
@@ -218,5 +337,8 @@ where
         device,
         vmm_gen: 0,
         vmm_stamp: VmmStamp::default(),
+        slot_deps: Vec::new(),
+        footprint: Vec::new(),
+        selective_footprint: false,
     })
 }

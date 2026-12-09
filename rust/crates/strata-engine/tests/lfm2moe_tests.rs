@@ -115,7 +115,13 @@ fn make_core(model_path: &std::path::Path) -> EngineCore {
     let mut opt = EngineOptions::default();
     opt.model = model_path.to_string_lossy().into_owned();
     let gg = Shards::open(model_path).unwrap();
-    EngineCore::new(gg, None, opt, 0)
+    EngineCore::new(
+        gg,
+        None,
+        opt,
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    )
 }
 
 #[test]
