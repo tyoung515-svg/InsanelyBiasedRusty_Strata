@@ -9,36 +9,75 @@ If you want to run **Qwen4-35B-A3B** (or **Ling-3.0-tiny** / looped-depth MoE mo
 - **15–0 non-overlapping decode & wall-clock sweep vs. `PolyStrata` (`1k–16k`):** **136.4–146.3 tok/s** MTP decode (**+5.7% to +12.1%**), **100.8–108.3 tok/s** no-draft decode (**+2.7% to +11.7%**), and **9.52s–13.17s** end-to-end wall clock (**−0.55s to −1.21s** faster at every depth, including **143.0 vs. 135.3 tok/s** at 16k).
 - **149.3 tok/s real-world greedy 4k MTP:** Unfollowed greedy generation enables GPU argmax verification (`eval_picks()`, eliminating the 4 MB D2H logits copy per verify window for an extra **+3.9%** over CPU picks).
 - **Up to 3.0× faster prefill & 1.6× faster decode than `InsanelyBiasedStrata (old)`:** 16k prefill jumps from **1,190 → 3,543 tok/s** and 16k wall clock drops from **23.33s → 13.17s** *(honest note: `PolyStrata` still leads prefill at 4k–16k by ~1.6%–9.8%; Rusty leads prefill at 1k–2k)*.
-- **Tiny native Rust control plane + hand-tuned CUDA/PTX engine:** Drop-in OpenAI/SSE `strata-server.exe` (`6.46 MiB`) and `strata-cli.exe` (`6.44 MiB`) with exact `llama.cpp` tokenizer parity, fault-tolerant streaming `<think>` + tool-call parsers, and Windows Job Object VRAM cleanup.
-- **Full modern MoE feature set:** `qwen4exp` + `qwen4exp_loop`, `bailingmoe3` + `bailingmoe3_loop`, 0-VRAM CPU Engram PLE, native Qwen4 Vision (`--mmproj`), quantized KV (`fp16|q8_0|q4_0|iq4_nl`), and GPU-graphed MTP / DFlash speculative drafting.
+- **Pure-Rust CUDA Host Engine (`2.08%` active host C++) + Hand-Tuned `sm_86;89` CUDA Kernels:** 10-crate Rust workspace (**58,208 LOC Rust** vs. **1,239 LOC active host C++**) owns the OpenAI/SSE HTTP server (`strata-server.exe`), CLI (`strata-cli.exe`), tokenizer, CUDA Runtime/Driver VMM, CUDA Graphs, VRAM cache/swap scheduler, sharded GGUF/PLE loader, and all 7 architectures (`strata-poly.exe`), calling hand-tuned CUDA kernels through a thin `strata_kernels.dll` C99 boundary with **byte-identical SASS**, **128/128 bit-exact frozen parity**, **+0 MiB startup VRAM delta**, and **0 `compute-sanitizer` errors**.
+- **Full modern MoE feature set:** `qwen4exp` + `qwen4exp_loop`, `bailingmoe3` + `bailingmoe3_loop`, `gemma4`, `glm5-next`, `deepseek4`, `qwen35moe`, `lfm2moe`, 0-VRAM CPU Engram PLE, native Qwen4 Vision (`--mmproj`), quantized KV (`fp16|q8_0|q4_0|iq4_nl`), and GPU-graphed MTP / DFlash speculative drafting.
 
 ![Qwen4-35B-A3B 4-panel benchmark chart (MTP Decode, No-Draft Decode, MTP Prefill PP, MTP Wall Clock)](docs/paper/qwen4_rusty_vs_poly_phase4_1_1_pp.png)
 
-📄 **Full benchmark & engineering write-up (methodology, ablations, lineage & credits):** [docs/paper/QWEN4_RUSTY_STRATA_REPORT.md](docs/paper/QWEN4_RUSTY_STRATA_REPORT.md)
+📄 **Reports & Engineering Write-ups:**
+- **Phase 4.2 Pure-Rust CUDA Host Engine Port, Build Guide & Verification Ledger:** [docs/paper/PHASE4_2_RUST_ENGINE_PORT.md](docs/paper/PHASE4_2_RUST_ENGINE_PORT.md)
+- **Phase 4.1.1 Qwen4 Benchmark & Optimization Report (methodology, ablations, lineage & credits):** [docs/paper/QWEN4_RUSTY_STRATA_REPORT.md](docs/paper/QWEN4_RUSTY_STRATA_REPORT.md)
 
 **Lineage & Credits:** Built on [InsanelyBiasedStrata](https://github.com/tyoung515-svg/InsanelyBiasedStrata) → [UnbiasedStrata](https://github.com/robertkarl/UnbiasedStrata) → [PolyStrata](https://github.com/VecSzn/PolyStrata) → [Strata](https://github.com/Niko1221/Strata), with Ada/Windows optimization ideas also credited to [Basalt](https://github.com/jesdga95/basalt) and [Adamant](https://github.com/nixcat-dev/adamant).
 
 ---
 
-### Rust Workspace (`rust/crates/*`) & CUDA Engine (`strata-poly`)
+### Rust Workspace (`rust/crates/*`) & Thin `strata_kernels.dll` Boundary
 
-Replaces the C++/`llama.cpp` HTTP server, tokenizer, chat template engine, tool-call parsers, offline Python GGUF/benchmark tooling, and host control plane with a 7-crate Rust workspace while keeping the hand-tuned CUDA/PTX kernels (`strata-poly`) intact:
+Replaces the C++/`llama.cpp` HTTP server, tokenizer, chat template engine, tool-call parsers, offline Python tooling, and the entire `strata-poly` host CUDA engine with a 10-crate Rust workspace (**58,208 LOC Rust** vs. **1,239 LOC active host C++**) while keeping the hand-tuned CUDA/PTX kernels intact behind `strata_kernels.dll`:
   - `strata-gguf`: Zero-copy mmap GGUF v2/v3 reader, writer, and multi-shard splicer supporting all GGML + Strata quant types (`Q2_0`, `NVFP4`, `MXFP4`, `TQ1_0`/`TQ2_0`, `IQ*`, `K`-quants).
-  - `strata-protocol`: Typed `GEN`/`GENI`/`STOP`/`QUIT`/`CACHE` engine line protocol, `SVE1` vision record codec, and async child process supervisor with Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) VRAM cleanup.
+  - `strata-protocol`: Typed `GEN`/`GENI`/`BGEN`/`STOP`/`QUIT`/`CACHE` engine line protocol, `SVE1` vision record codec, and async child process supervisor with Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) VRAM cleanup.
   - `strata-tokenizer`: Native GGUF BPE/SentencePiece tokenizer (exact token-for-token parity with `llama.cpp`), `minijinja` chat templates (`tools/bailing_v3.jinja`, Qwen4, DeepSeek, Gemma 4), and fault-tolerant streaming `<think>` + tool-call parsers (Qwen XML, Bailing/GLM, DeepSeek DSML, Gemma 4).
-  - `strata-server`: Drop-in Rust `axum`/`tokio` OpenAI/SSE HTTP server (`6.46 MiB`, zero `llama.cpp` linkage) with `PictureCache`, vision worker swap support, and Prometheus `/metrics`.
-  - `strata-cli`: Fast native CLI (`6.44 MiB`) replacing Python offline tooling (`inspect`, `convert-dflash`, `gguf-check`, `profile-inspect/merge`, `bench-http`).
-  - `strata-host` + `strata-poly-sys`: Pure-Rust `Conversations` (prefix cache & LRU host parking), `SuffixDrafter`, `DraftPolicy`/`Guesses`, `Sampler` + `TokenConstraint` logit masking, and additive `strata_poly_core` C ABI (`src/poly/poly_c_api.h`).
+  - `strata-server`: Drop-in Rust `axum`/`tokio` OpenAI/SSE HTTP server (zero `llama.cpp` linkage) with `PictureCache`, vision worker swap support, and Prometheus `/metrics`.
+  - `strata-cli`: Fast native CLI replacing Python offline tooling (`inspect`, `convert-dflash`, `gguf-check`, `profile-inspect/merge`, `bench-http`).
+  - `strata-host`: Pure-Rust `Conversations` (prefix cache & LRU host parking), `SuffixDrafter`, `DraftPolicy`/`Guesses`, and `Sampler` + `TokenConstraint` logit masking.
+  - `strata-cuda`: Minimal Rust FFI for CUDA Runtime, Driver VMM (`MappedVmm`), VMM-generation-tracked CUDA Graphs (`CudaGraphExec`), `cuBLAS`, Win32 direct file I/O, CPU topology, and SSE2 NT `stage_copy`.
+  - `strata-ple`: 0-VRAM CPU Engram PLE reader and two-pass sharded GGUF dense-tensor arena uploader.
+  - `strata-engine`: Native Rust `strata-poly.exe` child binary (`engine=rust`), VRAM expert cache & async background swap thread, all 7 model architectures (`qwen4exp`/`qwen4exp_loop`, `bailingmoe3`/`bailingmoe3_loop`, `gemma4`, `glm5-next`, `deepseek4`, `qwen35moe`, `lfm2moe`), startup shared-`cudart` / single-DLL verification, and sticky CUDA fault child exit.
+  - `strata-poly-sys`: Optional legacy C++ `strata_poly_core` bindings (kept isolated; never loaded alongside `strata_kernels.dll`).
 
-### Quick Start (Rust Stack + CUDA Engine)
+### Quick Start (Build, Verify & Serve — Windows 11 + MSVC 2022 + CUDA 13.x)
 
 ```powershell
-.\build.ps1 rust          # builds rust\target\release\strata-server.exe and strata-cli.exe
-.\build.ps1 rust-test     # runs all Rust workspace tests + Windows E2E HTTP gate
-.\build.ps1 rust-poly     # builds CUDA strata_poly_core + strata-poly.exe + Rust release workspace
+git clone https://github.com/tyoung515-svg/InsanelyBiasedRusty_Strata.git
+cd InsanelyBiasedRusty_Strata
+git submodule update --init
+
+.\build.ps1 -Target rust-engine -CudaArchs "86;89"  # builds strata_kernels.dll + Rust strata-poly.exe, strata-server.exe, strata-cli.exe
+.\build.ps1 -Target rust-test   -CudaArchs "86;89"  # runs all 10 Rust crates (all 7 arch suites) + Windows E2E HTTP gate
+.\build.ps1 -Target poly        -CudaArchs "86;89"  # builds C++ oracle strata-poly.exe (engine=cpp)
+.\build.ps1 -Target gpu-test    -CudaArchs "86;89"  # runs 37 CUDA/C++ kernel tests + 15 bailingmoe3 parity checks
+python tools\ab_cpp_vs_rust_engine.py --reps 3      # real C++ vs. Rust A/B gate (identity, 128-tok parity, VRAM parity, 1k/4k/16k perf)
 ```
 
-### Measured Base-Model A/B: Old (`unbiased-strata.exe`) vs. New Rust (`strata-server.exe`) on RTX 4070 Ti SUPER 16 GB
+Serve **Qwen4-35B-A3B** using the native Rust server + Rust CUDA host engine (`rust\target\release\strata-poly.exe`):
+
+```powershell
+.\rust\target\release\strata-server.exe --engine strata-poly `
+  -m path\to\Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf `
+  --alias qwen4-35b-a3b --host 127.0.0.1 --port 8094 --jinja `
+  -- --model path\to\Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf `
+     --kv q8_0 --max-context 32768 --conversation-cache-mib 2048
+```
+
+### Phase 4.2 Real C++ (`engine=cpp`) vs. Rust (`engine=rust`) Verification (`Qwen4-35B-A3B-UD-IQ4_NL`, `q8_0` KV)
+
+- **Multi-Arch & SASS Parity:** `cuobjdump --list-elf` confirms 31 `sm_86` + 31 `sm_89` cubins (`4,763` funcs) in both `strata_kernels.dll` and `strata-poly.exe`; `cuobjdump -sass` (`sm_89`) confirms **byte-identical SASS** on both fast-math and non-fast-math kernels.
+- **Memory & VMM Safety (`compute-sanitizer --tool memcheck`):** **0 errors** on short MTP decode and **0 errors** on 4,096-token multi-batch prefill + VMM `lend_prompt`/`take_prompt` + `widen_stage`/`narrow_stage` + MTP decode.
+- **Exact Parity & Startup VRAM:** **6/6** frozen `STRATA_FREEZE_EXPERTS=1` cases **128/128 bit-exact** (CPU offload + GPU 1k/4k, `no_draft` & MTP); startup residency **6,469 vs. 6,469** experts and **509 vs. 509 MiB** free VRAM (**+0 MiB delta**).
+
+| Depth | Mode | Rust PP (tok/s) | C++ PP (tok/s) | PP Δ | Rust TTFT (ms) | C++ TTFT (ms) | Rust Dec (tok/s) | C++ Dec (tok/s) | Dec Δ | VRAM Hit % (R / C) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1k** | `no_draft` | 1,178.0 | 1,145.4 | **+2.85%** | 869 | 894 | 101.64 | 115.97 | -12.36%* | 78.9 / 77.6 |
+| **1k** | `mtp` | 1,102.7 | 1,086.8 | **+1.46%** | 929 | 942 | 135.60 | 137.10 | **-1.09%** | 80.1 / 78.0 |
+| **4k** | `no_draft` | 2,850.9 | 2,806.3 | **+1.59%** | 1,437 | 1,460 | 94.81 | 99.57 | -4.78%* | 91.3 / 91.3 |
+| **4k** | `mtp` | 2,702.9 | 2,697.6 | **+0.20%** | 1,515 | 1,518 | 143.90 | 145.39 | **-1.02%** | 90.2 / 90.3 |
+| **16k** | `no_draft` | 3,623.5 | 3,637.1 | **-0.37%** | 4,522 | 4,505 | 110.34 | 109.42 | **+0.84%** | 92.2 / 92.2 |
+| **16k** | `mtp` | 3,532.8 | 3,528.0 | **+0.14%** | 4,638 | 4,644 | 145.94 | 147.67 | **-1.17%** | 91.4 / 91.4 |
+
+*\*3-rep interleaved medians (`--follow --lookup 0 --max-new 256`). Full ranges, swaps, MTP acceptance, and Phase 4.3 decode optimization notes are in [docs/paper/PHASE4_2_RUST_ENGINE_PORT.md](docs/paper/PHASE4_2_RUST_ENGINE_PORT.md).*
+
+### Measured Base-Model Frontend A/B: Old (`unbiased-strata.exe`) vs. New Rust (`strata-server.exe`) on RTX 4070 Ti SUPER 16 GB
 
 | Base Model | Frontend | RSS | `/tokenize` Parity | Math (`17*23`) | Tool Call (`get_weather`) | `bench-http` (3×64 stream) |
 |---|---|---:|---|---|---|---|

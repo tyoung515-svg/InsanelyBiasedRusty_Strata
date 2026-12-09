@@ -41,3 +41,33 @@ include/strata/program/** linguist-vendored
 include/strata/quant/** linguist-vendored
 include/strata/qwen35/** linguist-vendored
 include/strata/spec/** linguist-vendored
+
+# Superseded C++ strata-poly host oracle files (kept for C++ vs Rust A/B verification and gpu-test).
+# Active host C++ remains un-vendored: src/poly/strata_kernels_c_api.{h,cpp} and src/poly/cpu_experts.{hpp,cpp}.
+src/poly/engine.cpp linguist-vendored
+src/poly/engine.hpp linguist-vendored
+src/poly/main.cpp linguist-vendored
+src/poly/qwen4exp.cpp linguist-vendored
+src/poly/qwen4exp.hpp linguist-vendored
+src/poly/bailingmoe3.cpp linguist-vendored
+src/poly/bailingmoe3.hpp linguist-vendored
+src/poly/gemma4.cpp linguist-vendored
+src/poly/gemma4.hpp linguist-vendored
+src/poly/glm5next.cpp linguist-vendored
+src/poly/glm5next.hpp linguist-vendored
+src/poly/deepseek4.cpp linguist-vendored
+src/poly/deepseek4.hpp linguist-vendored
+src/poly/qwen35.cpp linguist-vendored
+src/poly/qwen35.hpp linguist-vendored
+src/poly/lfm2moe.cpp linguist-vendored
+src/poly/lfm2moe.hpp linguist-vendored
+src/poly/conversations.hpp linguist-vendored
+src/poly/guesses.hpp linguist-vendored
+src/poly/cpu_topology.hpp linguist-vendored
+src/poly/stage_copy.hpp linguist-vendored
+src/poly/runtime.hpp linguist-vendored
+src/poly/poly_c_api.cpp linguist-vendored
+src/poly/poly_c_api.h linguist-vendored
+src/poly/*_test.cpp linguist-vendored
+src/poly/expert_parity.cpp linguist-vendored
+src/poly/draft_race_test.cpp linguist-vendored
