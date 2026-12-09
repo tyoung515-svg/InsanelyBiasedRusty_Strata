@@ -426,12 +426,7 @@ fn fmt_miss_hist(a: [u64; 10], b: [u64; 10]) -> String {
 }
 
 fn phase43_trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("STRATA_POLY_PHASE43_TRACE")
-            .map(|v| !v.is_empty() && !v.starts_with('0'))
-            .unwrap_or(false)
-    })
+    strata_engine::core::phase43_trace_enabled()
 }
 
 fn fmt_sites(a: [u64; 8], b: [u64; 8]) -> String {
@@ -535,7 +530,7 @@ impl Session {
             decode_ms: 0.0,
             finish: "length",
         };
-        let trace = phase43_trace_enabled();
+        let trace = self.kept.engine().core().phase43_trace;
         let pin_draft = self.kept.engine().core().freeze_experts;
         let snap_req0 = if trace {
             Phase43Snap::from_core(self.kept.engine().core())

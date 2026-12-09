@@ -559,6 +559,17 @@ impl Default for Seq {
     }
 }
 
+/// Cached opt-in flag for Phase 4.3 diagnostic trace counters (`STRATA_POLY_PHASE43_TRACE`).
+#[inline]
+pub fn phase43_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("STRATA_POLY_PHASE43_TRACE")
+            .map(|v| !v.is_empty() && !v.starts_with('0'))
+            .unwrap_or(false)
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Way {
     pub ms: f64,
@@ -669,6 +680,7 @@ pub struct EngineCore {
     pub vmm_gen: u64,
     pub vmm_state: VmmState,
     pub poisoned: Option<String>,
+    pub phase43_trace: bool,
     pub graph_records_total: u64,
     pub graph_record_ms_total: f64,
     pub graph_records_by_site: [u64; 8],
@@ -963,6 +975,7 @@ impl EngineCore {
             vmm_gen: 1,
             vmm_state: VmmState::default(),
             poisoned: None,
+            phase43_trace: phase43_trace_enabled(),
             graph_records_total: 0,
             graph_record_ms_total: 0.0,
             graph_records_by_site: [0; 8],
@@ -2514,7 +2527,7 @@ impl EngineCore {
 
     pub fn bump_vmm_gen_site(&mut self, site: usize) {
         self.vmm_gen = self.vmm_gen.wrapping_add(1);
-        if site < self.vmm_gen_bumps_by_site.len() {
+        if self.phase43_trace && site < self.vmm_gen_bumps_by_site.len() {
             self.vmm_gen_bumps_by_site[site] += 1;
         }
         match site {
@@ -3824,17 +3837,6 @@ mod tests {
 
     #[test]
     fn freeze_experts_option_and_unfreeze_refreeze_roundtrip() {
-        struct DummyArch;
-        impl ArchModel for DummyArch {
-            fn load_geometry(&mut self, _core: &mut EngineCore) -> Result<()> { Ok(()) }
-            fn load_layer(&mut self, _core: &mut EngineCore, _il: usize) -> Result<()> { Ok(()) }
-            fn scratch_bytes(&self, _core: &EngineCore, _rows: usize) -> usize { 0 }
-            fn assign_scratch(&mut self, _core: &mut EngineCore) {}
-            fn layer_head(&mut self, _core: &mut EngineCore, _il: usize, _n: usize) -> Result<()> { Ok(()) }
-            fn route(&self, _core: &EngineCore, _il: usize, _logits: &[f32], _token: i32, _ids: &mut [i32], _w: &mut [f32], _tmp: &mut [f32]) {}
-            fn moe_shared(&mut self, _core: &mut EngineCore, _il: usize, _n: usize) -> Result<()> { Ok(()) }
-        }
-
         let p = std::env::temp_dir().join(format!(
             "strata_freeze_opt_{}.gguf",
             std::process::id()
@@ -3853,7 +3855,10 @@ mod tests {
         let mut core = EngineCore::new(shards, None, opts, 0);
         core.freeze_experts = core.opt.freeze_experts;
         core.freeze_experts_asked = core.freeze_experts;
-        let mut eng = PolyEngineImpl::new(core, Box::new(DummyArch));
+        let mut eng = PolyEngineImpl::new(
+            core,
+            Box::new(crate::arch::qwen4exp::Qwen4Exp::new(false)),
+        );
 
         assert!(eng.core().freeze_experts);
         eng.unfreeze_experts().unwrap();

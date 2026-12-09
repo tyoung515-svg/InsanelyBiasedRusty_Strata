@@ -342,14 +342,7 @@ pub fn draft(
     if i == 0 {
         unsafe { stream_synchronize(core.st)? };
     }
-    let trace_gpu = {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("STRATA_POLY_PHASE43_TRACE")
-                .map(|v| !v.is_empty() && !v.starts_with('0'))
-                .unwrap_or(false)
-        })
-    };
+    let trace_gpu = core.phase43_trace;
     if trace_gpu {
         if core.ev_draft_t0.is_null() {
             core.ev_draft_t0 = strata_cuda::runtime::event_create_timed()?;

@@ -53,7 +53,7 @@ pub fn record_with_deps(
     deps: u8,
     mut work: impl FnMut(&mut EngineCore) -> Result<()>,
 ) -> Result<CudaGraphExec> {
-    let t0 = Instant::now();
+    let t0 = core.phase43_trace.then(Instant::now);
     core.recording = true;
     let stream = core.st;
     let mut work_err: Option<anyhow::Error> = None;
@@ -75,10 +75,12 @@ pub fn record_with_deps(
             exec.set_vmm_gen(core.vmm_gen);
             exec.set_vmm_stamp(VmmStamp::capture(deps, &core.vmm_state));
             core.recorded = true;
-            core.graph_records_total += 1;
-            core.graph_record_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
-            if site < core.graph_records_by_site.len() {
-                core.graph_records_by_site[site] += 1;
+            if let Some(t0) = t0 {
+                core.graph_records_total += 1;
+                core.graph_record_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                if site < core.graph_records_by_site.len() {
+                    core.graph_records_by_site[site] += 1;
+                }
             }
             Ok(exec)
         }
@@ -209,5 +211,20 @@ mod tests {
         unsafe { stream_synchronize(core.st).unwrap() };
 
         drop(region);
+    }
+
+    #[test]
+    fn trace_flag_gates_diagnostic_vmm_bump_counters_only() {
+        let mut core = dummy_core();
+        core.phase43_trace = false;
+        let kv0 = core.vmm_state.kv_gen;
+        core.bump_vmm_gen_site(0);
+        assert_eq!(core.vmm_state.kv_gen, kv0 + 1);
+        assert_eq!(core.vmm_gen_bumps_by_site[0], 0);
+
+        core.phase43_trace = true;
+        core.bump_vmm_gen_site(0);
+        assert_eq!(core.vmm_state.kv_gen, kv0 + 2);
+        assert_eq!(core.vmm_gen_bumps_by_site[0], 1);
     }
 }
