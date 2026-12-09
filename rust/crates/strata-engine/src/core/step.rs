@@ -32,6 +32,7 @@ fn launch_replayed_vec(
     key: usize,
     mut work: impl FnMut(&mut EngineCore, &mut dyn ArchModel) -> Result<()>,
 ) -> Result<()> {
+    let cur_gen = core.vmm_gen;
     let missing = {
         let l = &mut core.layers[il];
         let v = match kind {
@@ -43,7 +44,7 @@ fn launch_replayed_vec(
         if v.len() <= key {
             v.resize_with(key + 1, || None);
         }
-        v[key].is_none()
+        !v[key].as_ref().is_some_and(|g| g.vmm_gen() == cur_gen)
     };
     if missing {
         let g = super::graph::record(core, |c| work(c, model))?;
@@ -558,7 +559,8 @@ pub(crate) fn run(
                 for k in si..sj {
                     key.push(model.head_key(core, sched[k].il, n) as i32);
                 }
-                if !core.passes.contains_key(&key) {
+                let cur_gen = core.vmm_gen;
+                if !core.passes.get(&key).is_some_and(|g| g.vmm_gen() == cur_gen) {
                     let g: CudaGraphExec = super::graph::record(core, |c| {
                         for k in si..sj {
                             let st = sched[k];
@@ -740,10 +742,11 @@ pub fn eval(
         };
 
         if replay {
+            let cur_gen = core.vmm_gen;
             let need = if picks {
-                core.tail_picks.is_none()
+                !core.tail_picks.as_ref().is_some_and(|g| g.vmm_gen() == cur_gen)
             } else {
-                core.tail.is_none()
+                !core.tail.as_ref().is_some_and(|g| g.vmm_gen() == cur_gen)
             };
             if need {
                 let g = super::graph::record(core, |c| tail_work(c, model))?;
@@ -1123,7 +1126,12 @@ pub fn step(
             core.pos = keep_pos;
             core.rows_of = rows_vec.clone();
             let res: Result<()> = if step_replay && core.layers[il].fixed {
-                if !core.layers[il].rows_heads.contains_key(&key) {
+                let cur_gen = core.vmm_gen;
+                if !core.layers[il]
+                    .rows_heads
+                    .get(&key)
+                    .is_some_and(|g| g.vmm_gen() == cur_gen)
+                {
                     let g = super::graph::record(core, |c| model.layer_head(c, il, n))?;
                     core.layers[il].rows_heads.insert(key.clone(), g);
                 }

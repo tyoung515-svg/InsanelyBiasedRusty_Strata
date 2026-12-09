@@ -24,6 +24,7 @@ extern "C" {
 pub struct CudaGraphExec {
     raw: *mut c_void,
     device: i32,
+    vmm_gen: u64,
 }
 
 unsafe impl Send for CudaGraphExec {}
@@ -32,6 +33,14 @@ unsafe impl Sync for CudaGraphExec {}
 impl CudaGraphExec {
     pub fn device(&self) -> i32 {
         self.device
+    }
+
+    pub fn vmm_gen(&self) -> u64 {
+        self.vmm_gen
+    }
+
+    pub fn set_vmm_gen(&mut self, gen: u64) {
+        self.vmm_gen = gen;
     }
 
     pub fn as_raw(&self) -> *mut c_void {
@@ -119,5 +128,9 @@ where
         let _ = cudaGraphDestroy(g);
     }
     ck(made, "cudaGraphInstantiateWithFlags")?;
-    Ok(CudaGraphExec { raw: exec, device })
+    Ok(CudaGraphExec {
+        raw: exec,
+        device,
+        vmm_gen: 0,
+    })
 }

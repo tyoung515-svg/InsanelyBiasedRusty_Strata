@@ -8,6 +8,34 @@ pub type CudaEventRaw = *mut c_void;
 
 pub const CUDA_SUCCESS: i32 = 0;
 pub const CUDA_ERROR_NOT_READY: i32 = 600;
+pub const CUDA_ERROR_ILLEGAL_ADDRESS: i32 = 700;
+pub const CUDA_ERROR_DEVICE_UNINITIALIZED: i32 = 708;
+pub const CUDA_ERROR_ASSERT: i32 = 710;
+pub const CUDA_ERROR_HARDWARE_STACK_ERROR: i32 = 714;
+pub const CUDA_ERROR_ILLEGAL_INSTRUCTION: i32 = 715;
+pub const CUDA_ERROR_MISALIGNED_ADDRESS: i32 = 716;
+pub const CUDA_ERROR_INVALID_ADDRESS_SPACE: i32 = 717;
+pub const CUDA_ERROR_INVALID_PC: i32 = 718;
+pub const CUDA_ERROR_LAUNCH_FAILURE: i32 = 719;
+pub const CUDA_ERROR_SYSTEM_NOT_READY: i32 = 802;
+
+/// Returns `true` if the CUDA runtime/driver error code represents a sticky context-corrupting
+/// fault (e.g., `CUDA_ERROR_ILLEGAL_ADDRESS = 700`) from which the child process cannot recover.
+pub fn is_sticky_cuda_error(code: i32) -> bool {
+    matches!(
+        code,
+        CUDA_ERROR_ILLEGAL_ADDRESS
+            | CUDA_ERROR_DEVICE_UNINITIALIZED
+            | CUDA_ERROR_ASSERT
+            | CUDA_ERROR_HARDWARE_STACK_ERROR
+            | CUDA_ERROR_ILLEGAL_INSTRUCTION
+            | CUDA_ERROR_MISALIGNED_ADDRESS
+            | CUDA_ERROR_INVALID_ADDRESS_SPACE
+            | CUDA_ERROR_INVALID_PC
+            | CUDA_ERROR_LAUNCH_FAILURE
+            | CUDA_ERROR_SYSTEM_NOT_READY
+    )
+}
 pub const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x04;
 pub const CUDA_STREAM_NON_BLOCKING: u32 = 0x01;
 pub const CUDA_EVENT_DISABLE_TIMING: u32 = 0x02;
@@ -34,6 +62,17 @@ pub enum CudaError {
     Cublas { what: String, status: i32 },
     #[error("{0}")]
     Message(String),
+}
+
+impl CudaError {
+    pub fn is_sticky(&self) -> bool {
+        match self {
+            CudaError::Runtime { code, .. } | CudaError::Driver { code, .. } => {
+                is_sticky_cuda_error(*code)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, CudaError>;

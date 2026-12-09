@@ -173,6 +173,7 @@ pub fn lin(
     }
 
     if core.mmq.is_some()
+        && !core.recording
         && n >= K_STAGE_ROWS
         && MmqCtx::fits(w.dtype as i32, w.n_out as i64, w.n_in as i64)?
     {
@@ -326,6 +327,7 @@ pub fn lin_pair(
 
 pub fn lin_fits_mmq(core: &EngineCore, w: &Dev, n: usize) -> bool {
     core.mmq.is_some()
+        && !core.recording
         && n >= K_STAGE_ROWS
         && w.dtype != K_TYPE_F32
         && w.dtype != K_TYPE_BF16
@@ -333,7 +335,10 @@ pub fn lin_fits_mmq(core: &EngineCore, w: &Dev, n: usize) -> bool {
 }
 
 pub fn batched(core: &EngineCore, il: usize, n: usize) -> bool {
-    core.mmq.is_some() && core.layers[il].mmq && n >= core.opt.stage_rows as usize
+    core.mmq.is_some()
+        && !core.recording
+        && core.layers[il].mmq
+        && n >= core.opt.stage_rows as usize
 }
 
 struct FirstFnCtx<'a> {
@@ -897,6 +902,9 @@ pub fn moe_rows(
     il: usize,
     n: usize,
 ) -> Result<()> {
+    if core.recording {
+        bail!("Mmq (moe_rows) must never execute during CUDA graph capture");
+    }
     let Some(model) = model else {
         bail!("moe_rows() called without ArchModel (use moe_rows_with)");
     };

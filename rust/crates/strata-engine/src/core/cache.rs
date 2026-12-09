@@ -768,10 +768,12 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         core.cached -= 1;
     }
 
-    if !core.st.is_null() {
-        unsafe { stream_synchronize(core.st)? };
-    }
+    core.sync_all_streams()?;
+    let before = core.arena.mapped;
     vmm::vmm_unmap(&mut core.arena, cut)?;
+    if core.arena.mapped < before {
+        core.bump_vmm_gen();
+    }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
     }
@@ -1035,7 +1037,12 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
     core.cached = 0;
     core.exp_at = 0;
     if core.exp != 0 && core.vmm {
+        core.sync_all_streams()?;
+        let before = core.arena.mapped;
         vmm::vmm_unmap(&mut core.arena, 0)?;
+        if core.arena.mapped < before {
+            core.bump_vmm_gen();
+        }
         core.exp = 0;
     } else if core.exp != 0 {
         let exp = core.exp;

@@ -139,6 +139,7 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         return Ok(0);
     }
     let _card = OnCard::new(core.device, core.split)?;
+    core.sync_all_streams()?;
     device_synchronize()?;
     let mut freed = 0usize;
     for k in &mut core.kv {
@@ -147,6 +148,9 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         let target = ((rows as usize + per - 1) / per) * k.bytes;
         vmm_unmap(&mut k.vmm, target)?;
         freed += had.saturating_sub(k.vmm.mapped);
+    }
+    if freed > 0 {
+        core.bump_vmm_gen();
     }
     core.kv_rows = rows;
     Ok(freed)
@@ -200,18 +204,15 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
         return Ok(());
     }
     if core.stage_lent {
-        unsafe {
-            if !core.up.is_null() {
-                stream_synchronize(core.up)?;
-            }
-            if !core.st.is_null() {
-                stream_synchronize(core.st)?;
-            }
-        }
+        core.sync_all_streams()?;
+        let before = core.stage_map.mapped;
         vmm_unmap(
             &mut core.stage_map,
             core.stage_narrow + 256 + K_TAIL_BYTES,
         )?;
+        if core.stage_map.mapped < before {
+            core.bump_vmm_gen();
+        }
         core.stage_bytes = core.stage_narrow;
         core.staged_il = -1;
         core.stage_lent = false;
@@ -225,6 +226,7 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
 }
 
 pub fn use_scratch(core: &mut EngineCore, model: &mut dyn ArchModel, batch: bool) {
+    let changed = core.prompt_scratch != batch;
     core.scratch = if batch {
         core.scratch_batch
     } else {
@@ -240,6 +242,9 @@ pub fn use_scratch(core: &mut EngineCore, model: &mut dyn ArchModel, batch: bool
     core.shared_scratch(streams);
     model.assign_scratch(core);
     core.prompt_scratch = batch;
+    if changed {
+        core.bump_vmm_gen();
+    }
 }
 
 pub fn take_prompt(core: &mut EngineCore) -> Result<()> {
@@ -313,12 +318,12 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
     {
         return Ok(());
     }
-    unsafe {
-        if !core.st.is_null() {
-            stream_synchronize(core.st)?;
-        }
-    }
+    core.sync_all_streams()?;
+    let before = core.prompt_map.mapped;
     vmm_unmap(&mut core.prompt_map, 0)?;
+    if core.prompt_map.mapped < before {
+        core.bump_vmm_gen();
+    }
     core.prompt_lent = true;
     core.budget += up_to(core.prompt_bytes, core.grain);
     let _ = cache::grow_cache(core, core.prompt_bytes)?;

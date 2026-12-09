@@ -663,6 +663,7 @@ pub struct EngineCore {
     pub h_at: *mut i64,
     pub recording: bool,
     pub recorded: bool,
+    pub vmm_gen: u64,
     pub rows_of: Option<Vec<Row>>,
 
     // Device scratch pointers (byte addresses)
@@ -936,6 +937,7 @@ impl EngineCore {
             h_at: std::ptr::null_mut(),
             recording: false,
             recorded: false,
+            vmm_gen: 1,
             rows_of: None,
             r: 0,
             cur: 0,
@@ -2406,7 +2408,30 @@ impl EngineCore {
         graph::record(self, work)
     }
 
+    pub fn sync_all_streams(&self) -> Result<()> {
+        let _card = OnCard::new(self.device, self.split)?;
+        unsafe {
+            for st in [self.st, self.up, self.swap_st, self.rs] {
+                if !st.is_null() {
+                    stream_synchronize(st)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bump_vmm_gen(&mut self) {
+        self.vmm_gen = self.vmm_gen.wrapping_add(1);
+    }
+
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
+        if g.vmm_gen() != self.vmm_gen {
+            bail!(
+                "refusing to replay stale CUDA graph (graph vmm_gen={} != current vmm_gen={})",
+                g.vmm_gen(),
+                self.vmm_gen
+            );
+        }
         unsafe { g.launch_raw(self.st) }.map_err(Into::into)
     }
 

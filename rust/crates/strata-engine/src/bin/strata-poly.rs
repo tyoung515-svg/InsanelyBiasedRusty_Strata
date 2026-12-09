@@ -33,6 +33,27 @@ fn system_seed() -> u64 {
     nanos ^ 0x9E37_79B9_7F4A_7C15
 }
 
+fn is_fatal_cuda_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(ce) = cause.downcast_ref::<strata_cuda::CudaError>() {
+            if ce.is_sticky() {
+                return true;
+            }
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        if msg.contains("illegal memory access")
+            || msg.contains("illegal address")
+            || msg.contains("misaligned address")
+            || msg.contains("illegal instruction")
+            || msg.contains("unspecified launch failure")
+            || msg.contains("cuda_error_illegal_address")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn sampling_penalizes(s: &Sampling) -> bool {
     s.penalty_last_n != 0
         && (s.penalty_repeat != 1.0 || s.penalty_freq != 0.0 || s.penalty_present != 0.0)
@@ -1085,7 +1106,14 @@ fn serve(ss: &mut Session) -> i32 {
                         eng.max_rows()
                     );
                 }
-                Err(e) => println!("ERR VRAM: {e}"),
+                Err(e) => {
+                    println!("ERR VRAM: {e}");
+                    let _ = io::stdout().flush();
+                    if is_fatal_cuda_error(&e) {
+                        eprintln!("strata-poly: fatal CUDA error ({e}); exiting for supervisor restart");
+                        return 1;
+                    }
+                }
             }
             let _ = io::stdout().flush();
             continue;
@@ -1173,10 +1201,14 @@ fn serve(ss: &mut Session) -> i32 {
         })();
 
         if let Err(e) = prep_res {
-            ss.kept.drop();
-            let _ = ss.kept.engine_mut().reset();
             println!("ERR {e}");
             let _ = io::stdout().flush();
+            if is_fatal_cuda_error(&e) {
+                eprintln!("strata-poly: fatal CUDA error ({e}); exiting for supervisor restart");
+                return 1;
+            }
+            ss.kept.drop();
+            let _ = ss.kept.engine_mut().reset();
             continue;
         }
 
@@ -1298,6 +1330,12 @@ fn serve(ss: &mut Session) -> i32 {
         let r = match gen_res {
             Ok(res) => res,
             Err(e) => {
+                if is_fatal_cuda_error(&e) {
+                    println!("ERR {e}");
+                    let _ = io::stdout().flush();
+                    eprintln!("strata-poly: fatal CUDA error ({e}); exiting for supervisor restart");
+                    return 1;
+                }
                 if failed {
                     return 1;
                 }
