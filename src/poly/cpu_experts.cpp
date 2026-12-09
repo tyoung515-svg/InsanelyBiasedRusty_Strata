@@ -315,7 +315,7 @@ void cpu_experts_run_with_gpu(Workers* workers, const CpuExpert* experts, int n_
     const bool has_gpu = gpu_batch && gpu_batch->n_cached > 0;
     const bool has_task0 = has_gpu || first_fn != nullptr;
     const auto launch = [&] {
-        if (gpu_batch && gpu_batch->split) {
+        if (gpu_batch && (gpu_batch->split || gpu_batch->device != 0)) {
             const cudaError_t e = cudaSetDevice(gpu_batch->device);
             if (e != cudaSuccess)
                 throw std::runtime_error(std::string("cudaSetDevice: ") + cudaGetErrorString(e));

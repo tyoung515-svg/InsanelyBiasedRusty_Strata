@@ -488,20 +488,25 @@ pub(crate) fn run(
                 for k in 0..2 {
                     let m = half(core, model, &mut at, k);
                     let add = if late_k >= 0 {
-                        let core_ptr1: *mut EngineCore = core;
+                        struct SendPtr<T: ?Sized>(*mut T);
+                        // SAFETY: Task 0 runs mutually exclusively with the caller's read-only
+                        // MoE dispatch metadata while `cpu_experts_run` joins all workers before
+                        // returning; the pointers remain valid for the duration of `moe()`.
+                        unsafe impl<T: ?Sized> Send for SendPtr<T> {}
+                        let core_ptr1 = SendPtr(core as *mut EngineCore);
                         let core_ptr2: *mut EngineCore = core;
-                        let model_ptr1: *mut (dyn ArchModel + '_) = model;
+                        let model_ptr1 = SendPtr(model as *mut (dyn ArchModel + '_));
                         let model_ptr2: *mut (dyn ArchModel + '_) = model;
                         let lk = late_k as usize;
                         let lsi = late_si;
                         let ladd = late_add;
-                        let at_ptr: *mut isize = &mut at;
+                        let at_ptr = SendPtr(&mut at as *mut isize);
                         let mut cb_err: Option<anyhow::Error> = None;
                         let mut other = || -> Result<()> {
-                            let c_ref = unsafe { &mut *core_ptr1 };
-                            let m_ref = unsafe { &mut *model_ptr1 };
-                            let a_ref = unsafe { &mut *at_ptr };
-                            if c_ref.split {
+                            let c_ref = unsafe { &mut *core_ptr1.0 };
+                            let m_ref = unsafe { &mut *model_ptr1.0 };
+                            let a_ref = unsafe { &mut *at_ptr.0 };
+                            if c_ref.split || c_ref.device != 0 {
                                 set_device(c_ref.device)?;
                             }
                             if let Err(e) = go_on(c_ref, m_ref, a_ref, lk, lsi, ladd) {

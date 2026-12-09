@@ -2386,7 +2386,7 @@ impl EngineCore {
         model: &dyn ArchModel,
         il: usize,
         n: usize,
-        first: Option<&mut dyn FnMut() -> Result<()>>,
+        first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
     ) -> Result<bool> {
         moe::moe(self, Some(model), il, n, first)
     }

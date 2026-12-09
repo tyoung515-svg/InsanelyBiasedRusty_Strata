@@ -342,7 +342,7 @@ pub fn batched(core: &EngineCore, il: usize, n: usize) -> bool {
 }
 
 struct FirstFnCtx<'a> {
-    cb: &'a mut dyn FnMut() -> Result<()>,
+    cb: &'a mut (dyn FnMut() -> Result<()> + Send),
     err: Option<anyhow::Error>,
 }
 
@@ -360,7 +360,15 @@ unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
             }
         }
     }));
-    res.unwrap_or(-1)
+    match res {
+        Ok(rc) => rc,
+        Err(_) => {
+            let _ = std::panic::catch_unwind(|| {
+                eprintln!("strata-poly: panic caught at FFI boundary in first_fn_trampoline");
+            });
+            -1
+        }
+    }
 }
 
 pub fn moe(
@@ -368,7 +376,7 @@ pub fn moe(
     model: Option<&dyn ArchModel>,
     il: usize,
     n: usize,
-    first: Option<&mut dyn FnMut() -> Result<()>>,
+    first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
 ) -> Result<bool> {
     let Some(model) = model else {
         bail!("moe() called without ArchModel (use moe_with)");
@@ -381,7 +389,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
     model: &M,
     il: usize,
     n: usize,
-    mut first: Option<&mut dyn FnMut() -> Result<()>>,
+    mut first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
 ) -> Result<bool> {
     let e_row = core.n_embd;
     let t0 = Instant::now();
