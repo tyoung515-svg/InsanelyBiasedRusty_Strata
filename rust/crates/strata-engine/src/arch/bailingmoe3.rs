@@ -34,7 +34,6 @@ use crate::kernels::{
 const K_CONV: usize = 4;
 const K_MLA_SPLITS: i32 = 128;
 const K_MLA_SPLIT_MAX_ROWS: i32 = 8;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_LOOP_NORM_EPS: f32 = 1e-6;
 
 #[inline]
@@ -3203,106 +3202,30 @@ impl ArchModel for BailingMoe3 {
         Ok(())
     }
 
+    fn route_model(&self, _core: &EngineCore, il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        let probs_b = self.blocks.get(il).map(|b| b.probs_b.as_slice()).unwrap_or(&[]);
+        Some(crate::core::moe::RouteModel::Bailing {
+            gating_func: self.gating_func,
+            n_expert_groups: self.n_expert_groups,
+            n_group_used: self.n_group_used,
+            w_norm: self.w_norm,
+            w_scale: self.w_scale,
+            probs_b,
+        })
+    }
+
     fn route(
         &self,
         core: &EngineCore,
         il: usize,
         logits: &[f32],
-        _token: i32,
+        token: i32,
         ids: &mut [i32],
         w: &mut [f32],
         tmp: &mut [f32],
     ) {
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let bias = self.blocks.get(il).map(|b| b.probs_b.as_slice()).unwrap_or(&[]);
-        let (probs, pick) = tmp.split_at_mut(n_expert);
-        let probs = &mut probs[..n_expert];
-        let pick = &mut pick[..n_expert];
-
-        if self.gating_func == 2 {
-            for e in 0..n_expert {
-                probs[e] = 1.0 / (1.0 + (-logits[e]).exp());
-                pick[e] = probs[e] + bias.get(e).copied().unwrap_or(0.0);
-            }
-        } else {
-            let mut mx = logits[0];
-            for &v in &logits[1..n_expert] {
-                mx = mx.max(v);
-            }
-            let mut s = 0.0f32;
-            for e in 0..n_expert {
-                let ex = (logits[e] - mx).exp();
-                probs[e] = ex;
-                s += ex;
-            }
-            for e in 0..n_expert {
-                probs[e] /= s;
-                pick[e] = probs[e] + bias.get(e).copied().unwrap_or(0.0);
-            }
-        }
-
-        if self.n_expert_groups > 1 && self.n_group_used < self.n_expert_groups {
-            let n_groups = self.n_expert_groups as usize;
-            let n_group_used = self.n_group_used as usize;
-            let per_grp = n_expert / n_groups;
-            let mut gscore = [0.0f32; 64];
-            for g in 0..n_groups {
-                let base = g * per_grp;
-                let mut m1 = f32::NEG_INFINITY;
-                let mut m2 = f32::NEG_INFINITY;
-                for i in 0..per_grp {
-                    let v = pick[base + i];
-                    if v > m1 {
-                        m2 = m1;
-                        m1 = v;
-                    } else if v > m2 {
-                        m2 = v;
-                    }
-                }
-                gscore[g] = if per_grp > 1 { m1 + m2 } else { m1 };
-            }
-            let mut keep_mask = 0u64;
-            for _ in 0..n_group_used {
-                let mut best = 0usize;
-                for g in 1..n_groups {
-                    if gscore[g] > gscore[best] {
-                        best = g;
-                    }
-                }
-                gscore[best] = f32::NEG_INFINITY;
-                keep_mask |= 1u64 << best;
-            }
-            for e in 0..n_expert {
-                if ((keep_mask >> (e / per_grp)) & 1) == 0 {
-                    pick[e] = f32::NEG_INFINITY;
-                }
-            }
-        }
-
-        let mut sum = 0.0f32;
-        for k in 0..n_used {
-            let mut best = 0usize;
-            for e in 1..n_expert {
-                if pick[e] > pick[best] {
-                    best = e;
-                }
-            }
-            pick[best] = f32::NEG_INFINITY;
-            ids[k] = best as i32;
-            w[k] = probs[best];
-            sum += w[k];
-        }
-        let denom = if self.w_norm {
-            sum.max(K_MIN_WEIGHT_SUM)
-        } else {
-            1.0
-        };
-        for k in 0..n_used {
-            w[k] /= denom;
-            if self.w_scale != 0.0 {
-                w[k] *= self.w_scale;
-            }
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, tmp);
         }
     }
 

@@ -175,7 +175,13 @@ fn make_core(model_path: &std::path::Path, draft_path: Option<&std::path::Path>,
     }
     let gg = Shards::open(model_path).unwrap();
     let dg = draft_path.map(|p| Shards::open(p).unwrap());
-    EngineCore::new(gg, dg, opt, 0)
+    EngineCore::new(
+        gg,
+        dg,
+        opt,
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    )
 }
 
 #[test]
