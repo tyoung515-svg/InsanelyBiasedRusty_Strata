@@ -951,11 +951,14 @@ fn assert_logits_close(a: &[f32], b: &[f32], label: &str, tol: f32) {
     );
 }
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn qwen4_graph_mode_transitions_match_no_graphs() {
     use strata_engine::core::PolyEngineImpl;
     use strata_host::PolyEngine;
 
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
         strata_cuda::runtime::device_count().unwrap_or(0) > 0,
         "GPU required for qwen4_graph_mode_transitions_match_no_graphs"
@@ -1083,6 +1086,7 @@ fn qwen4_slot_table_freshness_and_replay_e2e() {
     use strata_engine::core::PolyEngineImpl;
     use strata_host::PolyEngine;
 
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
         strata_cuda::runtime::device_count().unwrap_or(0) > 0,
         "GPU required for qwen4_slot_table_freshness_and_replay_e2e"
