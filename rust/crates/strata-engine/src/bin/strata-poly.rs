@@ -41,6 +41,7 @@ fn is_fatal_cuda_msg(msg: &str) -> bool {
         || lower.contains("illegal instruction")
         || lower.contains("unspecified launch failure")
         || lower.contains("cuda_error_illegal_address")
+        || lower.contains("engine poisoned")
 }
 
 fn is_fatal_cuda_error(err: &anyhow::Error) -> bool {

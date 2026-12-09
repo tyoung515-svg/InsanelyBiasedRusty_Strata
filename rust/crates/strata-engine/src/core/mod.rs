@@ -668,6 +668,7 @@ pub struct EngineCore {
     pub recorded: bool,
     pub vmm_gen: u64,
     pub vmm_state: VmmState,
+    pub poisoned: Option<String>,
     pub graph_records_total: u64,
     pub graph_record_ms_total: f64,
     pub graph_records_by_site: [u64; 8],
@@ -961,6 +962,7 @@ impl EngineCore {
             recorded: false,
             vmm_gen: 1,
             vmm_state: VmmState::default(),
+            poisoned: None,
             graph_records_total: 0,
             graph_record_ms_total: 0.0,
             graph_records_by_site: [0; 8],
@@ -2530,12 +2532,27 @@ impl EngineCore {
         }
     }
 
+    pub fn poison(&mut self, reason: impl Into<String>) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some(reason.into());
+        }
+        self.bump_vmm_gen();
+    }
+
+    pub fn check_poisoned(&self) -> Result<()> {
+        if let Some(ref reason) = self.poisoned {
+            bail!("engine poisoned: {reason}");
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
-        g.vmm_stamp().matches(&self.vmm_state)
+        self.poisoned.is_none() && g.vmm_stamp().matches(&self.vmm_state)
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
+        self.check_poisoned()?;
         if !self.graph_valid(g) {
             bail!(
                 "refusing to replay stale CUDA graph (stamp={:?} != current={:?})",
@@ -2979,6 +2996,7 @@ impl PolyEngineImpl {
     }
 
     pub fn bind(&mut self, seq: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::bind(&mut self.core, self.model.as_mut(), seq).map_err(map_host_err)
     }
 
@@ -2991,14 +3009,17 @@ impl PolyEngineImpl {
     }
 
     pub fn step(&mut self, seqs: &[i32], tokens: &[i32]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::step(&mut self.core, self.model.as_mut(), seqs, tokens).map_err(map_host_err)
     }
 
     pub fn copy_seq(&mut self, from: i32, to: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::copy_seq(&mut self.core, self.model.as_mut(), from, to).map_err(map_host_err)
     }
 
     pub fn resize_cache(&mut self, mib: i32) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         self.unfreeze_experts()?;
         let mut res = cache::resize_card_cache(&mut self.core, mib).map_err(map_host_err);
         if res.is_ok() {
@@ -3140,6 +3161,7 @@ impl PolyEngineImpl {
 
 impl PolyEngine for PolyEngineImpl {
     fn reset(&mut self) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let _card = OnCard::new(self.core.device, self.core.split)
             .map_err(|e| HostError::Engine(e.to_string()))?;
         vmm::end_read_with(&mut self.core, self.model.as_mut()).map_err(map_host_err)?;
@@ -3189,6 +3211,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn eval(&mut self, tokens: &[i32], want_logits: bool) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::eval(&mut self.core, self.model.as_mut(), tokens, want_logits).map_err(map_host_err)
     }
 
@@ -3208,6 +3231,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn window(&mut self, tokens: &[i32]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::window(&mut self.core, self.model.as_mut(), tokens).map_err(map_host_err)
     }
 
@@ -3232,6 +3256,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn keep(&mut self, n: usize) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         step::keep(&mut self.core, self.model.as_mut(), n).map_err(map_host_err)
     }
 
@@ -3260,6 +3285,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn draft(&mut self, token: i32, i: usize) -> strata_host::Result<(i32, f32)> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         draft::draft(&mut self.core, self.model.as_mut(), token, i).map_err(map_host_err)
     }
 
@@ -3288,14 +3314,17 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn save_state(&mut self, dst: &mut [u8]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::save_state(&mut self.core, self.model.as_ref(), dst).map_err(map_host_err)
     }
 
     fn load_state(&mut self, src: &[u8], pos: i64) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::load_state(&mut self.core, self.model.as_mut(), src, pos).map_err(map_host_err)
     }
 
     fn save_rows(&mut self, first: i64, n: i64, dst: &mut [u8]) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::save_rows(&mut self.core, self.model.as_mut(), first, n, dst).map_err(map_host_err)
     }
 
@@ -3307,6 +3336,7 @@ impl PolyEngine for PolyEngineImpl {
         first: i64,
         n: i64,
     ) -> strata_host::Result<()> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         state::load_rows(
             &mut self.core,
             self.model.as_mut(),
@@ -3320,6 +3350,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn trim_kv(&mut self, end: i64) -> strata_host::Result<usize> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let mut freed = vmm::trim_card_kv(&mut self.core, end).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             freed += next.trim_kv(end)?;
@@ -3328,6 +3359,7 @@ impl PolyEngine for PolyEngineImpl {
     }
 
     fn mind_vram(&mut self) -> strata_host::Result<bool> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         let mut changed = cache::mind_card_vram(&mut self.core).map_err(map_host_err)?;
         if let Some(ref mut next) = self.core.next {
             if next.mind_vram()? {
@@ -3347,6 +3379,7 @@ impl PolyEngine for PolyEngineImpl {
         marks: &mut [(i32, &mut [u8])],
         progress: Option<&mut dyn FnMut(i32, i32) -> bool>,
     ) -> strata_host::Result<bool> {
+        self.core.check_poisoned().map_err(map_host_err)?;
         read::read(
             &mut self.core,
             self.model.as_mut(),
