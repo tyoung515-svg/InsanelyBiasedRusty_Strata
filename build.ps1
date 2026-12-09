@@ -151,12 +151,7 @@ try {
             if (Test-Path $kernelsDll) {
                 Copy-Item -Force $kernelsDll $releaseDir
             }
-            $polyDll = Join-Path $binNative "strata_poly_core.dll"
-            if (Test-Path $polyDll) {
-                Copy-Item -Force $polyDll $releaseDir
-            }
             $env:STRATA_KERNELS_LIB_DIR = $binNative
-            $env:STRATA_POLY_LIB_DIR = $binNative
             $env:PATH = "$binNative;$env:PATH"
             $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
             Run-Checked cargo @("build", "--release", "--workspace", "--manifest-path", $manifest)
@@ -166,14 +161,11 @@ try {
             $binNative = Join-Path $RepoRoot "$BuildDir\bin"
             $releaseDir = Join-Path $RepoRoot "rust\target\release"
             New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-            foreach ($dllName in @("strata_kernels.dll", "strata_poly_core.dll")) {
-                $dllPath = Join-Path $binNative $dllName
-                if (Test-Path $dllPath) {
-                    Copy-Item -Force $dllPath $releaseDir
-                }
+            $kernelsDll = Join-Path $binNative "strata_kernels.dll"
+            if (Test-Path $kernelsDll) {
+                Copy-Item -Force $kernelsDll $releaseDir
             }
             $env:STRATA_KERNELS_LIB_DIR = $binNative
-            $env:STRATA_POLY_LIB_DIR = $binNative
             $env:PATH = "$binNative;$env:PATH"
             $manifest = Join-Path $RepoRoot "rust\Cargo.toml"
             Run-Checked cargo @("test", "--workspace", "--manifest-path", $manifest)

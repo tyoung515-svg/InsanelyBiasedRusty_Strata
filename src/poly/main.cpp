@@ -1161,7 +1161,10 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         };
-        if (a == "--serve") want_serve = true;
+        if (a == "--version") {
+            std::printf("strata-poly engine=cpp version=" STRATA_VERSION "\n");
+            return 0;
+        } else if (a == "--serve") want_serve = true;
         else if (a == "--no-gpu-experts" || a == "--any-node" || a == "--no-graphs" || a == "--kv-whole" ||
                  a == "--no-draft" || a == "--draft-head-q4" || a == "--dump-layers") {
             set_opt(a.c_str(), "1");
@@ -1228,6 +1231,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    std::fprintf(stderr, "strata-poly: engine=cpp\n");
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();
@@ -1236,6 +1240,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
+        std::fprintf(stderr, "strata-poly: startup engine=cpp cached_experts=%d total_experts=%d vram_free_mib=%lld\n",
+                     engine.cached_experts(), engine.total_experts(), (long long) engine.vram_free_mib());
         if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "

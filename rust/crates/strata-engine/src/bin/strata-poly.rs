@@ -1707,6 +1707,10 @@ fn main() {
         };
 
         match a {
+            "--version" => {
+                println!("strata-poly engine=rust version={STRATA_VERSION}");
+                std::process::exit(0);
+            }
             "--serve" => want_serve = true,
             "--no-gpu-experts"
             | "--any-node"
@@ -1864,6 +1868,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    eprintln!("strata-poly: engine=rust");
     let run_result: anyhow::Result<i32> = (|| {
         let t0 = Instant::now();
         let tail_skip = o.tail_skip;
@@ -1875,6 +1880,12 @@ fn main() {
             engine.total_experts(),
             engine.cached_gib(),
             engine.threads()
+        );
+        eprintln!(
+            "strata-poly: startup engine=rust cached_experts={} total_experts={} vram_free_mib={}",
+            engine.cached_experts(),
+            engine.total_experts(),
+            engine.vram_free_mib()
         );
         if tail_skip > 0 {
             eprintln!(
