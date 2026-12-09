@@ -612,7 +612,7 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         core.h_slots.resize(total, 0);
     }
     let mut any_full = false;
-    let mut any_dirty = first_init;
+    let mut any_dirty = false;
     for il in 0..n_all {
         let l = &mut core.layers[il];
         if !l.moe || l.slot.is_empty() {
@@ -620,19 +620,20 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
             continue;
         }
         let mut full = true;
-        let base = il * ne;
         for e in 0..ne {
-            let p = l.slot[e];
-            if p == 0 {
+            if l.slot[e] == 0 {
                 full = false;
-            }
-            if !any_dirty && core.h_slots[base + e] != p {
-                any_dirty = true;
+                break;
             }
         }
         l.full_cached = full;
         if full {
             any_full = true;
+            // Only `full_cached` layers ever read `d_slots` (`moe_card_with` / `draft_moe_card`).
+            let base = il * ne;
+            if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+                any_dirty = true;
+            }
         }
     }
     if !any_full {
@@ -655,7 +656,7 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
             let mut uploaded = false;
             for il in 0..n_all {
                 let l = &core.layers[il];
-                if !l.moe || l.slot.is_empty() {
+                if !l.moe || !l.full_cached || l.slot.is_empty() {
                     continue;
                 }
                 let base = il * ne;
@@ -684,7 +685,7 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         } else {
             for il in 0..n_all {
                 let l = &core.layers[il];
-                if l.moe && !l.slot.is_empty() {
+                if l.moe && l.full_cached && !l.slot.is_empty() {
                     core.h_slots[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
                 }
             }
