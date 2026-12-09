@@ -773,10 +773,15 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     }
 
     core.sync_all_streams()?;
-    let before = core.arena.mapped;
-    vmm::vmm_unmap(&mut core.arena, cut)?;
-    if core.arena.mapped < before {
+    if core.arena.would_unmap(cut) {
         core.bump_vmm_gen_site(4);
+    }
+    let before = core.arena.mapped;
+    if let Err(e) = vmm::vmm_unmap(&mut core.arena, cut) {
+        if core.arena.mapped < before {
+            core.poison(format!("partial arena VMM shrink failed: {e}"));
+        }
+        return Err(e);
     }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
@@ -1042,10 +1047,15 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
     core.exp_at = 0;
     if core.exp != 0 && core.vmm {
         core.sync_all_streams()?;
-        let before = core.arena.mapped;
-        vmm::vmm_unmap(&mut core.arena, 0)?;
-        if core.arena.mapped < before {
+        if core.arena.would_unmap(0) {
             core.bump_vmm_gen_site(5);
+        }
+        let before = core.arena.mapped;
+        if let Err(e) = vmm::vmm_unmap(&mut core.arena, 0) {
+            if core.arena.mapped < before {
+                core.poison(format!("partial arena VMM resize unmap failed: {e}"));
+            }
+            return Err(e);
         }
         core.exp = 0;
     } else if core.exp != 0 {

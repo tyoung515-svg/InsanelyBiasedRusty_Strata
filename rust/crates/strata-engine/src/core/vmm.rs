@@ -140,16 +140,32 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
     }
     let _card = OnCard::new(core.device, core.split)?;
     device_synchronize()?;
+    let will_unmap = core.kv.iter().any(|k| {
+        let per = k.per.max(1) as usize;
+        let target = ((rows as usize + per - 1) / per) * k.bytes;
+        k.vmm.would_unmap(target)
+    });
+    if will_unmap {
+        core.bump_vmm_gen_site(0);
+    }
     let mut freed = 0usize;
+    let mut any_changed = false;
     for k in &mut core.kv {
         let had = k.vmm.mapped;
         let per = k.per.max(1) as usize;
         let target = ((rows as usize + per - 1) / per) * k.bytes;
-        vmm_unmap(&mut k.vmm, target)?;
-        freed += had.saturating_sub(k.vmm.mapped);
-    }
-    if freed > 0 {
-        core.bump_vmm_gen_site(0);
+        let res = vmm_unmap(&mut k.vmm, target);
+        let delta = had.saturating_sub(k.vmm.mapped);
+        freed += delta;
+        if delta > 0 {
+            any_changed = true;
+        }
+        if let Err(e) = res {
+            if any_changed {
+                core.poison(format!("partial KV VMM trim failed: {e}"));
+            }
+            return Err(e);
+        }
     }
     core.kv_rows = rows;
     Ok(freed)
@@ -204,13 +220,16 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
     }
     if core.stage_lent {
         core.sync_compute_and_prefetch_streams()?;
-        let before = core.stage_map.mapped;
-        vmm_unmap(
-            &mut core.stage_map,
-            core.stage_narrow + 256 + K_TAIL_BYTES,
-        )?;
-        if core.stage_map.mapped < before {
+        let target = core.stage_narrow + 256 + K_TAIL_BYTES;
+        if core.stage_map.would_unmap(target) {
             core.bump_vmm_gen_site(1);
+        }
+        let before = core.stage_map.mapped;
+        if let Err(e) = vmm_unmap(&mut core.stage_map, target) {
+            if core.stage_map.mapped < before {
+                core.poison(format!("partial stage VMM unmap failed: {e}"));
+            }
+            return Err(e);
         }
         core.stage_bytes = core.stage_narrow;
         core.staged_il = -1;
@@ -319,10 +338,15 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         return Ok(());
     }
     core.sync_all_streams()?;
-    let before = core.prompt_map.mapped;
-    vmm_unmap(&mut core.prompt_map, 0)?;
-    if core.prompt_map.mapped < before {
+    if core.prompt_map.would_unmap(0) {
         core.bump_vmm_gen_site(3);
+    }
+    let before = core.prompt_map.mapped;
+    if let Err(e) = vmm_unmap(&mut core.prompt_map, 0) {
+        if core.prompt_map.mapped < before {
+            core.poison(format!("partial prompt VMM unmap failed: {e}"));
+        }
+        return Err(e);
     }
     core.prompt_lent = true;
     core.budget += up_to(core.prompt_bytes, core.grain);
@@ -373,5 +397,37 @@ mod tests {
         assert_eq!(kv_rows_for(&core, 3072), 4096);
         assert_eq!(kv_rows_for(&core, 3073), 8192);
         assert_eq!(kv_rows_for(&core, 9000), 8192);
+    }
+
+    #[test]
+    fn poison_invalidates_vmm_state_and_rejects_check() {
+        let p = std::env::temp_dir().join(format!(
+            "strata_vmm_poison_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let gen0 = core.vmm_gen;
+        let kv0 = core.vmm_state.kv_gen;
+        let arena0 = core.vmm_state.arena_gen;
+        assert!(core.check_poisoned().is_ok());
+
+        core.poison("partial KV VMM trim failed");
+        assert!(core.vmm_gen > gen0);
+        assert!(core.vmm_state.kv_gen > kv0);
+        assert!(core.vmm_state.arena_gen > arena0);
+        assert!(core
+            .check_poisoned()
+            .unwrap_err()
+            .to_string()
+            .contains("engine poisoned"));
     }
 }
