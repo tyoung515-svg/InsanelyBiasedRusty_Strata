@@ -34,7 +34,9 @@ use strata_cuda::runtime::{
     stream_synchronize, CudaEvent, CudaStreamRaw, OnCard, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
 };
 use strata_cuda::vmm::{vmm_supported, MappedVmm};
-use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec, VmmState};
+use strata_cuda::{
+    default_threads, stage_copy_streaming_available, CudaGraphExec, VmmRegion, VmmState,
+};
 use strata_gguf::{MetaValue, TensorInfo};
 use strata_host::engine::HostImage;
 use strata_host::{HostError, PolyEngine};
@@ -2719,10 +2721,24 @@ impl EngineCore {
     }
 
     #[inline]
+    pub fn record_unmap(&mut self, region: VmmRegion, new_mapped: usize) {
+        self.vmm_state.record_unmap(region, new_mapped);
+    }
+
+    #[inline]
     pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
-        !self.is_poisoned()
-            && g.vmm_stamp().matches(&self.vmm_state)
-            && self.slots.deps_valid(g.slot_deps(), &self.layers)
+        if self.is_poisoned() || !self.slots.deps_valid(g.slot_deps(), &self.layers) {
+            return false;
+        }
+        if g.selective_footprint() {
+            let st = g.vmm_stamp();
+            st.epoch == self.vmm_state.epoch
+                && ((st.deps & strata_cuda::VMM_DEP_SCRATCH) == 0
+                    || st.scratch_ptr == self.vmm_state.scratch_ptr)
+                && self.vmm_state.footprint_valid(g.footprint())
+        } else {
+            g.vmm_stamp().matches(&self.vmm_state)
+        }
     }
 
     pub fn trace_draft_begin(&mut self) -> Result<()> {

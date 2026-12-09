@@ -28,7 +28,44 @@ pub const VMM_DEP_SCRATCH: u8 = 1 << 4;
 pub const VMM_DEP_ALL: u8 =
     VMM_DEP_KV | VMM_DEP_ARENA | VMM_DEP_STAGE | VMM_DEP_PROMPT | VMM_DEP_SCRATCH;
 
-/// Per-region VMM generation counters plus active scratch pointer identity and global epoch.
+/// Logical VMM-backed memory region tracked by [`Capturing`] footprint stamps.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VmmRegion {
+    Kv = 0,
+    Arena = 1,
+    Stage = 2,
+    Prompt = 3,
+    Scratch = 4,
+}
+
+impl VmmRegion {
+    pub const COUNT: usize = 5;
+
+    #[inline]
+    pub const fn dep_bit(self) -> u8 {
+        match self {
+            Self::Kv => VMM_DEP_KV,
+            Self::Arena => VMM_DEP_ARENA,
+            Self::Stage => VMM_DEP_STAGE,
+            Self::Prompt => VMM_DEP_PROMPT,
+            Self::Scratch => VMM_DEP_SCRATCH,
+        }
+    }
+}
+
+/// Captured VMM footprint entry `(region, epoch, max_offset)` collected from device-pointer accessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FootprintEntry {
+    pub region: VmmRegion,
+    pub epoch: u64,
+    pub max_offset: usize,
+}
+
+const UNMAP_RING_CAP: usize = 16;
+
+/// Per-region VMM generation counters, active scratch pointer identity, global epoch,
+/// and bounded per-region unmap watermarks for selective footprint invalidation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmmState {
     pub kv_gen: u64,
@@ -37,6 +74,8 @@ pub struct VmmState {
     pub prompt_gen: u64,
     pub scratch_ptr: u64,
     pub epoch: u64,
+    pub region_unmap_gen: [u64; VmmRegion::COUNT],
+    pub region_unmaps: [[(u64, usize); UNMAP_RING_CAP]; VmmRegion::COUNT],
 }
 
 impl Default for VmmState {
@@ -48,7 +87,49 @@ impl Default for VmmState {
             prompt_gen: 1,
             scratch_ptr: 0,
             epoch: 1,
+            region_unmap_gen: [0; VmmRegion::COUNT],
+            region_unmaps: [[(0, usize::MAX); UNMAP_RING_CAP]; VmmRegion::COUNT],
         }
+    }
+}
+
+impl VmmState {
+    /// Records an unmap shrinking `region` to `new_mapped` bytes in the bounded watermark ring.
+    pub fn record_unmap(&mut self, region: VmmRegion, new_mapped: usize) {
+        let idx = region as usize;
+        let g = self.region_unmap_gen[idx].wrapping_add(1);
+        self.region_unmap_gen[idx] = g;
+        let slot = (g as usize) % UNMAP_RING_CAP;
+        self.region_unmaps[idx][slot] = (g, new_mapped);
+    }
+
+    #[inline]
+    pub fn region_epoch(&self, region: VmmRegion) -> u64 {
+        self.region_unmap_gen[region as usize]
+    }
+
+    /// Returns `true` iff no unmap since each entry's captured `epoch` crossed `[0..max_offset)`.
+    pub fn footprint_valid(&self, entries: &[FootprintEntry]) -> bool {
+        for &e in entries {
+            let idx = e.region as usize;
+            let cur_g = self.region_unmap_gen[idx];
+            if cur_g == e.epoch {
+                continue;
+            }
+            let diff = cur_g.wrapping_sub(e.epoch);
+            if diff > UNMAP_RING_CAP as u64 {
+                return false;
+            }
+            for step in 1..=diff {
+                let target_g = e.epoch.wrapping_add(step);
+                let slot = (target_g as usize) % UNMAP_RING_CAP;
+                let (rec_g, new_mapped) = self.region_unmaps[idx][slot];
+                if rec_g != target_g || new_mapped < e.max_offset {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -109,6 +190,8 @@ pub struct CudaGraphExec {
     vmm_gen: u64,
     vmm_stamp: VmmStamp,
     slot_deps: Vec<(usize, u64)>,
+    footprint: Vec<FootprintEntry>,
+    selective_footprint: bool,
 }
 
 // SAFETY: `cudaGraphExec_t` is an opaque CUDA runtime handle safe to transfer across threads.
@@ -143,6 +226,19 @@ impl CudaGraphExec {
 
     pub fn set_slot_deps(&mut self, deps: Vec<(usize, u64)>) {
         self.slot_deps = deps;
+    }
+
+    pub fn footprint(&self) -> &[FootprintEntry] {
+        &self.footprint
+    }
+
+    pub fn selective_footprint(&self) -> bool {
+        self.selective_footprint
+    }
+
+    pub fn set_footprint(&mut self, footprint: Vec<FootprintEntry>, selective: bool) {
+        self.footprint = footprint;
+        self.selective_footprint = selective;
     }
 
     pub fn as_raw(&self) -> *mut c_void {
@@ -242,5 +338,7 @@ where
         vmm_gen: 0,
         vmm_stamp: VmmStamp::default(),
         slot_deps: Vec::new(),
+        footprint: Vec::new(),
+        selective_footprint: false,
     })
 }

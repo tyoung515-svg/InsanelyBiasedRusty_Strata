@@ -1,7 +1,7 @@
 //! VMM address reservation, mapping/unmapping, KV cover/trim, and prompt-lending (M2.1b).
 
 use anyhow::{bail, Result};
-use strata_cuda::runtime::{device_synchronize, mem_get_info, stream_synchronize, OnCard};
+use strata_cuda::runtime::{device_synchronize, mem_get_info, OnCard};
 use strata_cuda::vmm::MappedVmm;
 
 use crate::arch::ArchModel;
@@ -159,6 +159,7 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         freed += delta;
         if delta > 0 {
             any_changed = true;
+            core.vmm_state.record_unmap(strata_cuda::VmmRegion::Kv, k.vmm.mapped);
         }
         if let Err(e) = res {
             if any_changed {
@@ -223,6 +224,9 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
                 core.poison(format!("partial stage VMM unmap failed: {e}"));
             }
             return Err(e);
+        }
+        if core.stage_map.mapped < before {
+            core.record_unmap(strata_cuda::VmmRegion::Stage, core.stage_map.mapped);
         }
         core.stage_bytes = core.stage_narrow;
         core.staged_il = -1;
@@ -336,6 +340,9 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
             core.poison(format!("partial prompt VMM unmap failed: {e}"));
         }
         return Err(e);
+    }
+    if core.prompt_map.mapped < before {
+        core.record_unmap(strata_cuda::VmmRegion::Prompt, core.prompt_map.mapped);
     }
     core.prompt_lent = true;
     core.budget += up_to(core.prompt_bytes, core.grain);

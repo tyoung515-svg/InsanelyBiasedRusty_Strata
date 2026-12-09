@@ -790,6 +790,9 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         }
         return Err(e);
     }
+    if core.arena.mapped < before {
+        core.record_unmap(strata_cuda::VmmRegion::Arena, core.arena.mapped);
+    }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
     }
@@ -1066,6 +1069,9 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
                 core.poison(format!("partial arena VMM resize unmap failed: {e}"));
             }
             return Err(e);
+        }
+        if core.arena.mapped < before {
+            core.record_unmap(strata_cuda::VmmRegion::Arena, core.arena.mapped);
         }
         core.exp = 0;
     } else if core.exp != 0 {

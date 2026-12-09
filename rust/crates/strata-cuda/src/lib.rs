@@ -13,8 +13,9 @@ pub mod vmm;
 
 pub use blas::CublasHandle;
 pub use graph::{
-    capture_and_instantiate, capture_and_instantiate_raw, CudaGraphExec, VmmStamp, VmmState,
-    VMM_DEP_ALL, VMM_DEP_ARENA, VMM_DEP_KV, VMM_DEP_PROMPT, VMM_DEP_SCRATCH, VMM_DEP_STAGE,
+    capture_and_instantiate, capture_and_instantiate_raw, CudaGraphExec, FootprintEntry,
+    VmmRegion, VmmStamp, VmmState, VMM_DEP_ALL, VMM_DEP_ARENA, VMM_DEP_KV, VMM_DEP_PROMPT,
+    VMM_DEP_SCRATCH, VMM_DEP_STAGE,
 };
 pub use platform::cpu_topology::{
     default_threads, detect_win32_cpu_topology, lower_background_thread_priority,
