@@ -8,6 +8,7 @@
 #include "moe_grouped.hpp"
 #include "qwen4_fused.hpp"
 #include "qwen4_gr_fused.hpp"
+#include "qwen4_qsa_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include "ggml.h"
@@ -349,6 +350,13 @@ int32_t strata_poly_moe_fused_run(int32_t gt, int32_t dt, const strata_poly_moe_
         fa.n_embd = a->n_embd;
         fa.n_ff = a->n_ff;
         return strata::poly::poly_moe_fused_run(gt, dt, fa, s);
+    });
+}
+
+int32_t strata_q4_qsa_v3_enabled(void) { return run_bool([&] { return strata::poly::q4_qsa_v3_enabled(); }); }
+int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* k, const uint16_t* v, const strata_kvq8_t* kq, const strata_kvq8_t* vq, const uint8_t* knv4, const uint8_t* vnv4, const int32_t* si, int32_t cap, const int32_t* cnt, float* out, float* pb, size_t pf, int32_t d, int32_t nh, int32_t nkv, int32_t rows, float scl, int32_t ring, void* s, const float* qg, void* q8_out) {
+    return run_bool([&] {
+        return strata::poly::q4_qsa_attend_v3(q, k, v, to_kvq8(kq), to_kvq8(vq), knv4, vnv4, si, cap, cnt, out, pb, pf, d, nh, nkv, rows, scl, ring, s, qg, q8_out);
     });
 }
 

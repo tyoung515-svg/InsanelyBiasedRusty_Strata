@@ -2108,7 +2108,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
                                       src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu
-                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu
+                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu src/poly/qwen4_qsa_tc.cu
                                       src/core/conversation_memory.cpp)
   set_target_properties(strata_poly_core_static PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/static_lib")
@@ -2157,7 +2157,8 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
     src/poly/kernels_qwen4.cu
     src/poly/qwen4_fused.cu
     src/poly/qwen4_gr_fused.cu
-    src/poly/moe_grouped.cu)
+    src/poly/moe_grouped.cu
+    src/poly/qwen4_qsa_tc.cu)
   target_compile_definitions(strata_kernels_abi PRIVATE STRATA_KERNELS_BUILDING_DLL=1)
   target_include_directories(strata_kernels_abi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2210,7 +2211,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                       src/poly/lfm2moe.cpp src/poly/bailingmoe3.cpp src/poly/cpu_experts.cpp
                                       src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_bailing.cu
                                       src/poly/kernels_qwen4.cu src/poly/qwen4_fused.cu
-                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu
+                                      src/poly/qwen4_gr_fused.cu src/poly/moe_grouped.cu src/poly/qwen4_qsa_tc.cu
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml

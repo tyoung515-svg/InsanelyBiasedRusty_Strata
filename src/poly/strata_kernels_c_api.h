@@ -336,6 +336,9 @@ STRATA_KERNELS_API int32_t strata_poly_moe_fused_enabled(void);
 STRATA_KERNELS_API int32_t strata_poly_moe_fused_supported(int32_t gu_type, int32_t d_type, int32_t n_embd, int32_t n_ff);
 STRATA_KERNELS_API int32_t strata_poly_moe_fused_run(int32_t gu_type, int32_t d_type, const strata_poly_moe_fused_args_t* args, void* stream);
 
+STRATA_KERNELS_API int32_t strata_q4_qsa_v3_enabled(void);
+STRATA_KERNELS_API int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, const strata_kvq8_t* kq8, const strata_kvq8_t* vq8, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, const int32_t* sel_ids, int32_t sel_cap, const int32_t* sel_count, float* out, float* part_buf, size_t part_floats, int32_t dim, int32_t n_head, int32_t n_kv, int32_t rows, float scale, int32_t ring, void* stream, const float* qg, void* q8_out);
+
 // ---- 11. Native MMVQ (native_mmvq.cu) ----
 
 STRATA_KERNELS_API size_t strata_native_q8_1_bytes(int32_t n_in, int32_t ncols);

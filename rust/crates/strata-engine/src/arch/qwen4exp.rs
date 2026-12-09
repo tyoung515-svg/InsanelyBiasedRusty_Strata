@@ -45,7 +45,8 @@ use crate::kernels::{
     strata_q4_gr_split_silu_quant, strata_q4_gr_up_gate_mean_quant, strata_q4_gr_write,
     strata_q4_gr_write_norm_quant, strata_q4_likeliest_remap, strata_q4_moe_combine_gr_write,
     strata_q4_mul_sigmoid_q8_1, strata_q4_qsa_attend, strata_q4_qsa_attend_part_floats,
-    strata_q4_qsa_score, strata_q4_qsa_topk, strata_q4_swiglu_clamp_q8_1, strata_qwen4_attend_sparse,
+    strata_q4_qsa_attend_v3, strata_q4_qsa_score, strata_q4_qsa_topk, strata_q4_swiglu_clamp_q8_1,
+    strata_qwen4_attend_sparse,
     strata_qwen4_grouped_rms_norm, strata_qwen4_idx_pool, strata_qwen4_idx_store_raw,
     strata_qwen4_loop_store_summary, strata_qwen4_mtp_concat, strata_qwen4_ple_dilated_conv_silu_add,
     strata_qwen4_ple_gate_value, strata_qwen4_sparse_work_floats, strata_qwen4_split_2,
@@ -2129,6 +2130,9 @@ impl Qwen4Exp {
             }
         }
 
+        let mut v3_gated_done = false;
+        let q_wo =
+            n < K_STAGE_ROWS && (self.n_head * self.head_dim) % 32 == 0 && is_quant_mat(wo.dtype);
         if dense_rows < n {
             let first = dense_rows;
             let m = n - first;
@@ -2243,18 +2247,36 @@ impl Qwen4Exp {
             let q_tail = off_f32(self.q, q_off);
             let att_tail = off_f32(self.att, q_off);
             if matches!(core.opt.kv_format, KvFmt::Fp16 | KvFmt::Q8_0) {
-                check_rc(
+                let fuse_gate = first == 0;
+                let qg_sub = if fuse_gate {
+                    self.qg as *const f32
+                } else {
+                    std::ptr::null()
+                };
+                let q8_sub = if fuse_gate && q_wo {
+                    self.attn_q8 as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                };
+                let out_sub = if fuse_gate && q_wo {
+                    std::ptr::null_mut()
+                } else {
+                    att_tail as *mut f32
+                };
+                let used_v3 = check_bool(
                     unsafe {
-                        strata_q4_qsa_attend(
+                        strata_q4_qsa_attend_v3(
                             q_tail as *const f32,
                             keys as *const u16,
                             vals as *const u16,
                             &kq,
                             &vq,
+                            std::ptr::null(),
+                            std::ptr::null(),
                             self.sel as *const i32,
                             self.sel_stride as i32,
                             self.sel_count as *const i32,
-                            att_tail as *mut f32,
+                            out_sub,
                             self.sparse_tmp as *mut f32,
                             self.sparse_tmp_floats,
                             self.head_dim as i32,
@@ -2264,10 +2286,41 @@ impl Qwen4Exp {
                             scale,
                             0,
                             core.st,
+                            qg_sub,
+                            q8_sub,
                         )
                     },
-                    "strata_q4_qsa_attend",
+                    "strata_q4_qsa_attend_v3",
                 )?;
+                if used_v3 {
+                    v3_gated_done = fuse_gate;
+                } else {
+                    check_rc(
+                        unsafe {
+                            strata_q4_qsa_attend(
+                                q_tail as *const f32,
+                                keys as *const u16,
+                                vals as *const u16,
+                                &kq,
+                                &vq,
+                                self.sel as *const i32,
+                                self.sel_stride as i32,
+                                self.sel_count as *const i32,
+                                att_tail as *mut f32,
+                                self.sparse_tmp as *mut f32,
+                                self.sparse_tmp_floats,
+                                self.head_dim as i32,
+                                self.n_head as i32,
+                                self.n_kv as i32,
+                                m as i32,
+                                scale,
+                                0,
+                                core.st,
+                            )
+                        },
+                        "strata_q4_qsa_attend",
+                    )?;
+                }
             } else {
                 check_rc(
                     unsafe {
@@ -2298,7 +2351,17 @@ impl Qwen4Exp {
             }
         }
 
-        if n < K_STAGE_ROWS && (self.n_head * self.head_dim) % 32 == 0 && is_quant_mat(wo.dtype) {
+        if v3_gated_done {
+            core.lin(
+                &wo,
+                self.att,
+                core.ao,
+                n,
+                if q_wo { self.attn_q8 } else { 0 },
+                0,
+                false,
+            )?;
+        } else if q_wo {
             check_rc(
                 unsafe {
                     strata_q4_mul_sigmoid_q8_1(

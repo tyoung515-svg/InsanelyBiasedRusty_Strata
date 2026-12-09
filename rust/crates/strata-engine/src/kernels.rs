@@ -1718,6 +1718,32 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn strata_q4_qsa_v3_enabled() -> i32;
+    pub fn strata_q4_qsa_attend_v3(
+        q: *const f32,
+        keys: *const u16,
+        vals: *const u16,
+        kq8: *const StrataKvq8,
+        vq8: *const StrataKvq8,
+        k_nvfp4: *const u8,
+        v_nvfp4: *const u8,
+        sel_ids: *const i32,
+        sel_cap: i32,
+        sel_count: *const i32,
+        out: *mut f32,
+        part_buf: *mut f32,
+        part_floats: usize,
+        dim: i32,
+        n_head: i32,
+        n_kv: i32,
+        rows: i32,
+        scale: f32,
+        ring: i32,
+        stream: *mut c_void,
+        qg: *const f32,
+        q8_out: *mut c_void,
+    ) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
