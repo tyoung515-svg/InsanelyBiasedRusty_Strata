@@ -415,12 +415,18 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
 
     for at in (0..n).step_by(K_CPU_ROWS) {
         let m = K_CPU_ROWS.min(n - at);
-        let mut host = [StrataCpuExpert::default(); K_CPU_ROWS * K_MAX_USED];
-        let mut cached_slots = [std::ptr::null::<u8>(); K_CPU_ROWS * K_MAX_USED];
-        let mut cached_weights = [0.0f32; K_CPU_ROWS * K_MAX_USED];
-        let mut cached_rows = [0i32; K_CPU_ROWS * K_MAX_USED];
-        let mut host_e = [0i32; K_CPU_ROWS * K_MAX_USED];
-        let mut host_k = [0i32; K_CPU_ROWS * K_MAX_USED];
+        let mut host: [std::mem::MaybeUninit<StrataCpuExpert>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_slots: [std::mem::MaybeUninit<*const u8>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_weights: [std::mem::MaybeUninit<f32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut cached_rows: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut host_e: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut host_k: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
         let mut n_host = 0usize;
         let mut n_cached = 0usize;
 
@@ -455,21 +461,21 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 }
                 let s = core.layers[il].slot[e];
                 if s != 0 {
-                    cached_slots[n_cached] = s as *const u8;
-                    cached_weights[n_cached] = w[k];
-                    cached_rows[n_cached] = (at + t) as i32;
+                    cached_slots[n_cached].write(s as *const u8);
+                    cached_weights[n_cached].write(w[k]);
+                    cached_rows[n_cached].write((at + t) as i32);
                     n_cached += 1;
                     continue;
                 }
-                host_e[n_host] = e as i32;
-                host_k[n_host] = k as i32;
-                host[n_host] = StrataCpuExpert {
+                host_e[n_host].write(e as i32);
+                host_k[n_host].write(k as i32);
+                host[n_host].write(StrataCpuExpert {
                     gate: unsafe { exp_gate.add(e * gu_stride) },
                     up: unsafe { exp_up.add(e * gu_stride) },
                     down: unsafe { exp_down.add(e * d_bytes) },
                     weight: w[k],
                     row: t as i32,
-                };
+                });
                 n_host += 1;
             }
         }
@@ -478,8 +484,11 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             let mut kept = 0usize;
             for i in 0..n_host {
                 let mut low = true;
+                let ei = unsafe { host_e[i].assume_init() };
                 for j in 0..n_host {
-                    if host_e[j] == host_e[i] && host_k[j] < core.opt.tail_skip {
+                    if unsafe { host_e[j].assume_init() } == ei
+                        && unsafe { host_k[j].assume_init() } < core.opt.tail_skip
+                    {
                         low = false;
                         break;
                     }
@@ -487,7 +496,8 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 if low {
                     core.stats.tail_experts += 1;
                 } else {
-                    host[kept] = host[i];
+                    let item = unsafe { host[i].assume_init() };
+                    host[kept].write(item);
                     kept += 1;
                 }
             }
@@ -517,9 +527,9 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             _pad1: 0,
             gu_bytes,
             xq_row,
-            slots: cached_slots.as_ptr(),
-            weights: cached_weights.as_ptr(),
-            rows: cached_rows.as_ptr(),
+            slots: cached_slots.as_ptr().cast(),
+            weights: cached_weights.as_ptr().cast(),
+            rows: cached_rows.as_ptr().cast(),
             xq: core.xq as *const c_void,
             g: core.g as *mut f32,
             h: core.h as *mut f32,
@@ -558,7 +568,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
         let rc = unsafe {
             strata_cpu_experts_run(
                 workers_ptr,
-                host.as_ptr(),
+                host.as_ptr().cast(),
                 n_host as i32,
                 m as i32,
                 gu_type as i32,

@@ -467,6 +467,10 @@ pub fn settle_swaps(core: &mut EngineCore) -> Result<()> {
 }
 
 pub fn follow(core: &mut EngineCore, written: i32) -> Result<()> {
+    follow_ex(core, written, false)
+}
+
+pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<()> {
     check_swap_error(core)?;
     if core.freeze_experts {
         return Ok(());
@@ -592,7 +596,7 @@ pub fn follow(core: &mut EngineCore, written: i32) -> Result<()> {
     core.trade_at.clear();
     core.trade_at.resize(core.n_trade, 0);
     let mut asked = false;
-    let mut synced_st = false;
+    let mut synced_st = st_idle;
     while n_free > 0 {
         let mut best: isize = -1;
         let mut gain = 0.0f32;

@@ -139,7 +139,6 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         return Ok(0);
     }
     let _card = OnCard::new(core.device, core.split)?;
-    core.sync_all_streams()?;
     device_synchronize()?;
     let mut freed = 0usize;
     for k in &mut core.kv {
@@ -204,7 +203,7 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
         return Ok(());
     }
     if core.stage_lent {
-        core.sync_all_streams()?;
+        core.sync_compute_and_prefetch_streams()?;
         let before = core.stage_map.mapped;
         vmm_unmap(
             &mut core.stage_map,
@@ -319,7 +318,7 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
     {
         return Ok(());
     }
-    core.sync_all_streams()?;
+    core.sync_compute_and_prefetch_streams()?;
     let before = core.prompt_map.mapped;
     vmm_unmap(&mut core.prompt_map, 0)?;
     if core.prompt_map.mapped < before {

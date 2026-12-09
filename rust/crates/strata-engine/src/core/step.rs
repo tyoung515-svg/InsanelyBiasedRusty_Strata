@@ -256,7 +256,7 @@ pub(crate) fn run(
     unsafe { stream_synchronize(core.st)? };
     if core.n_swap > 0 {
         super::cache::settle_swaps(core)?;
-        super::cache::follow(core, if n < K_STAGE_ROWS { n as i32 } else { 0 })?;
+        super::cache::follow_ex(core, if n < K_STAGE_ROWS { n as i32 } else { 0 }, true)?;
     }
 
     core.tok = tokens.as_ptr();
@@ -829,20 +829,10 @@ pub fn window(
     let mut timed = t > 1 && !core.all_cached();
     let recorded = std::mem::replace(&mut core.recorded, false);
     if timed && !core.freeze_experts {
-        let env_halves = match std::env::var("STRATA_POLY_HALVES") {
-            Ok(v) if !v.is_empty() => {
-                if v.starts_with('0') {
-                    0
-                } else {
-                    1
-                }
-            }
-            _ => -1,
-        };
         let force_halves = if core.opt.halves >= 0 {
             core.opt.halves
         } else {
-            env_halves
+            core.env_halves
         };
         if force_halves >= 0 {
             core.halves = force_halves != 0;
@@ -1042,7 +1032,7 @@ pub fn step(
 
     unsafe { stream_synchronize(core.st)? };
     if core.n_swap > 0 {
-        super::cache::follow(core, n as i32)?;
+        super::cache::follow_ex(core, n as i32, true)?;
     }
     core.tok = tokens.as_ptr();
     core.windowed = false;

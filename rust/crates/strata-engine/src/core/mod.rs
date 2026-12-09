@@ -672,6 +672,7 @@ pub struct EngineCore {
     pub graph_record_ms_total: f64,
     pub graph_records_by_site: [u64; 8],
     pub vmm_gen_bumps_by_site: [u64; 6],
+    pub env_halves: i32,
     pub rows_of: Option<Vec<Row>>,
 
     // Device scratch pointers (byte addresses)
@@ -951,6 +952,16 @@ impl EngineCore {
             graph_record_ms_total: 0.0,
             graph_records_by_site: [0; 8],
             vmm_gen_bumps_by_site: [0; 6],
+            env_halves: match std::env::var("STRATA_POLY_HALVES") {
+                Ok(v) if !v.is_empty() => {
+                    if v.starts_with('0') {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                _ => -1,
+            },
             rows_of: None,
             r: 0,
             cur: 0,
@@ -2439,6 +2450,19 @@ impl EngineCore {
                 if !st.is_null() {
                     stream_synchronize(st)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_compute_and_prefetch_streams(&self) -> Result<()> {
+        let _card = OnCard::new(self.device, self.split)?;
+        unsafe {
+            if !self.up.is_null() {
+                stream_synchronize(self.up)?;
+            }
+            if !self.st.is_null() {
+                stream_synchronize(self.st)?;
             }
         }
         Ok(())
