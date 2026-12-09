@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn kv_rows_for_whole_and_growing() {
-        let p = std::env::temp_dir().join(format!("strata_vmm_empty_{}.gguf", std::process::id()));
+        let p = crate::core::test_unique_temp_path("strata_vmm_empty", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -410,10 +410,7 @@ mod tests {
 
     #[test]
     fn poison_invalidates_vmm_state_and_rejects_check() {
-        let p = std::env::temp_dir().join(format!(
-            "strata_vmm_poison_{}.gguf",
-            std::process::id()
-        ));
+        let p = crate::core::test_unique_temp_path("strata_vmm_poison", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -448,10 +445,7 @@ mod tests {
 
     #[test]
     fn lend_prompt_without_model_rejects_active_prompt_scratch() {
-        let p = std::env::temp_dir().join(format!(
-            "strata_vmm_lend_guard_{}.gguf",
-            std::process::id()
-        ));
+        let p = crate::core::test_unique_temp_path("strata_vmm_lend_guard", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());

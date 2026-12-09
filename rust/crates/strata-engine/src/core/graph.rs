@@ -180,16 +180,15 @@ mod tests {
             stream_synchronize,
         };
         use strata_cuda::vmm::{vmm_supported, MappedVmm};
-        if device_count().unwrap_or(0) <= 0 {
-            return;
-        }
+        assert!(
+            device_count().expect("cudaGetDeviceCount failed") > 0,
+            "vmm_unmap_refuses_stale_and_remap_replays_cleanly requires a CUDA device"
+        );
         set_device(0).unwrap();
-        let Ok(Some(grain)) = vmm_supported(0) else {
-            return;
-        };
-        if grain == 0 {
-            return;
-        }
+        let grain = vmm_supported(0)
+            .expect("cuMemGetAllocationGranularity failed")
+            .expect("device 0 does not support CUDA VMM");
+        assert!(grain > 0, "CUDA VMM granularity must be > 0");
         let mut core = dummy_core();
         core.device = 0;
         core.vmm = true;

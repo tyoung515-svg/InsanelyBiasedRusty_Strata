@@ -69,12 +69,17 @@ pub fn draft_input(
         core.ev_hr.synchronize()?;
     }
 
+    let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
     for (t, &tok) in tokens.iter().take(n).enumerate() {
         unsafe {
             core.input(tok, row + t as i64, core.h_r.add(t * e))?;
         }
     }
+    if let Some(t) = emb_t0 {
+        core.draft_embed_ms_cur += t.elapsed().as_secs_f32() * 1000.0;
+    }
 
+    core.trace_draft_h2d_start()?;
     if n < K_STAGE_ROWS {
         check_rc(
             unsafe {
@@ -102,6 +107,8 @@ pub fn draft_input(
     }
     // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
     unsafe { core.ev_hr.record_raw(core.st)? };
+    core.trace_draft_h2d_end()?;
+    core.trace_draft_kern_start()?;
 
     check_rc(
         unsafe {
@@ -315,7 +322,9 @@ pub fn draft(
     i: usize,
 ) -> Result<(i32, f32)> {
     if let Some(ref mut next) = core.next {
-        return next.draft(token, i).map_err(|e| anyhow::anyhow!("{e}"));
+        let out = next.draft(token, i).map_err(|e| anyhow::anyhow!("{e}"));
+        core.last_draft_timing = next.last_draft_timing();
+        return out;
     }
     let _card = OnCard::new(core.device, core.split)?;
     if !core.draft {
@@ -327,6 +336,10 @@ pub fn draft(
     if core.pos + (i as i64) >= core.opt.max_context as i64 {
         bail!("draft: the position is outside the context");
     }
+    let trace_gpu = core.phase43_trace;
+    let draft_t0 = trace_gpu.then(std::time::Instant::now);
+    core.last_draft_timing = None;
+
     super::vmm::end_read_with(core, model)?;
     super::vmm::cover(core, core.pos + (i as i64) + 1)?;
 
@@ -335,45 +348,71 @@ pub fn draft(
             core.ahead_pos = core.pos;
             core.ahead_tok = token;
         }
+        if let Some(t0) = draft_t0 {
+            core.last_draft_timing = Some(super::DraftTimingSample {
+                stream_elapsed_ms: 0.0,
+                host_embed_ms: 0.0,
+                h2d_ms: 0.0,
+                kernel_ms: 0.0,
+                end_to_end_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                cached: true,
+            });
+        }
         return Ok((cached_tok, cached_prob));
     }
 
     if i == 0 {
         unsafe { stream_synchronize(core.st)? };
     }
-    let trace_gpu = core.phase43_trace;
-    if trace_gpu {
-        if core.ev_draft_t0.is_empty() {
-            core.ev_draft_t0 = CudaEvent::new_timed()?;
+    core.trace_draft_begin()?;
+    let run_res: Result<()> = (|| {
+        if !model.draft_step_pick(core, token, i)? {
+            model.draft_step(core, token, i)?;
+            let dv = core.draft_rows() as i32;
+            check_rc(
+                unsafe {
+                    strata_likeliest(
+                        core.logits_dev as *const f32,
+                        dv,
+                        core.h_guess,
+                        core.st.cast(),
+                    )
+                },
+                "strata_likeliest(draft)",
+            )?;
         }
-        if core.ev_draft_t1.is_empty() {
-            core.ev_draft_t1 = CudaEvent::new_timed()?;
-        }
-        // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t0` is initialized above.
-        unsafe { core.ev_draft_t0.record_raw(core.st)? };
-    }
-    if !model.draft_step_pick(core, token, i)? {
-        model.draft_step(core, token, i)?;
-        let dv = core.draft_rows() as i32;
-        check_rc(
-            unsafe {
-                strata_likeliest(
-                    core.logits_dev as *const f32,
-                    dv,
-                    core.h_guess,
-                    core.st.cast(),
-                )
-            },
-            "strata_likeliest(draft)",
-        )?;
-    }
-    if trace_gpu {
-        // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t1` is initialized above.
+        Ok(())
+    })();
+    let trace_was_active = core.draft_trace_active;
+    core.draft_trace_active = false;
+    run_res?;
+
+    if trace_was_active {
+        // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t1` was initialized in `trace_draft_begin`.
         unsafe { core.ev_draft_t1.record_raw(core.st)? };
     }
     unsafe { stream_synchronize(core.st)? };
-    if trace_gpu {
-        core.last_draft_gpu_ms = core.ev_draft_t0.elapsed_time(&core.ev_draft_t1)?;
+    if trace_was_active {
+        let stream_elapsed_ms = core.ev_draft_t0.elapsed_time(&core.ev_draft_t1)?;
+        let h2d_ms = if core.draft_has_h2d_split {
+            core.ev_draft_h2d_t0.elapsed_time(&core.ev_draft_h2d_t1)?
+        } else {
+            0.0
+        };
+        let kernel_ms = if core.draft_has_kern_split {
+            core.ev_draft_kern_t0.elapsed_time(&core.ev_draft_t1)?
+        } else {
+            stream_elapsed_ms
+        };
+        let end_to_end_ms = draft_t0.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        core.last_draft_timing = Some(super::DraftTimingSample {
+            stream_elapsed_ms,
+            host_embed_ms: core.draft_embed_ms_cur,
+            h2d_ms,
+            kernel_ms,
+            end_to_end_ms,
+            cached: false,
+        });
     }
     if i == 0 {
         core.ahead_pos = core.pos;

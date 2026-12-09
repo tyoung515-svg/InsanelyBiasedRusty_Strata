@@ -2570,10 +2570,7 @@ mod tests {
         use crate::core::{EngineOptions, Layer};
         use strata_ple::Shards;
 
-        let p = std::env::temp_dir().join(format!(
-            "strata_moe_slots_{tag}_{}.gguf",
-            std::process::id()
-        ));
+        let p = crate::core::test_unique_temp_path(&format!("strata_moe_slots_{tag}"), "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());

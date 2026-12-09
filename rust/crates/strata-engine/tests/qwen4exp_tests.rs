@@ -7,7 +7,13 @@ use strata_gguf::GgufWriter;
 use strata_ple::Shards;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("strata_qwen4exp_{tag}_{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!(
+        "strata_qwen4exp_{tag}_{}_{seq}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -950,9 +956,10 @@ fn qwen4_graph_mode_transitions_match_no_graphs() {
     use strata_engine::core::PolyEngineImpl;
     use strata_host::PolyEngine;
 
-    if strata_cuda::runtime::device_count().unwrap_or(0) <= 0 {
-        return;
-    }
+    assert!(
+        strata_cuda::runtime::device_count().unwrap_or(0) > 0,
+        "GPU required for qwen4_graph_mode_transitions_match_no_graphs"
+    );
 
     let dir = temp_dir("graph_mode_transition");
     let model_path = dir.join("qwen4_1l.gguf");

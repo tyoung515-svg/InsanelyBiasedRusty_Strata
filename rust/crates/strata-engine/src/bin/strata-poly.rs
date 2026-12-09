@@ -549,7 +549,11 @@ impl Session {
         let mut mtp_stop_wants: u64 = 0;
         let mut mtp_stop_cap: u64 = 0;
         let mut mtp_step_ms: [Vec<f64>; 4] = Default::default();
-        let mut mtp_gpu_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_stream_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_embed_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_h2d_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_kern_ms: [Vec<f64>; 4] = Default::default();
+        let mut mtp_cached_cnt: u64 = 0;
 
         let n = ids.len() as i64;
         let t0 = Instant::now();
@@ -762,9 +766,18 @@ impl Session {
                         let (tok_d, p) = self.kept.engine_mut().draft(from, n_d)?;
                         let step_ms = ms_since(asked_at);
                         if trace {
-                            mtp_step_ms[n_d.min(3)].push(step_ms);
-                            mtp_gpu_ms[n_d.min(3)]
-                                .push(self.kept.engine().core().last_draft_gpu_ms as f64);
+                            let b = n_d.min(3);
+                            mtp_step_ms[b].push(step_ms);
+                            if let Some(sample) = self.kept.engine().last_draft_timing() {
+                                if sample.cached {
+                                    mtp_cached_cnt += 1;
+                                } else {
+                                    mtp_stream_ms[b].push(sample.stream_elapsed_ms as f64);
+                                    mtp_embed_ms[b].push(sample.host_embed_ms as f64);
+                                    mtp_h2d_ms[b].push(sample.h2d_ms as f64);
+                                    mtp_kern_ms[b].push(sample.kernel_ms as f64);
+                                }
+                            }
                         }
                         d[n_d] = tok_d;
                         let wants_more = self.guesses.takes(
@@ -976,27 +989,34 @@ impl Session {
                     ));
                 }
             }
-            let mut gpu_parts = Vec::new();
-            for (idx, v) in mtp_gpu_ms.iter_mut().enumerate() {
-                if v.is_empty() {
-                    gpu_parts.push(format!("i{}=0/0.00/0.00", idx));
-                } else {
-                    v.sort_by(|a, b| a.total_cmp(b));
-                    let mean = v.iter().sum::<f64>() / (v.len() as f64);
-                    let med = v[v.len() / 2];
-                    gpu_parts.push(format!(
-                        "i{}={}/{:.3}/{:.3}(min={:.3},max={:.3})",
-                        idx,
-                        v.len(),
-                        mean,
-                        med,
-                        v[0],
-                        v[v.len() - 1]
-                    ));
+            let fmt_timing_buckets = |arr: &mut [Vec<f64>; 4]| -> String {
+                let mut parts = Vec::with_capacity(4);
+                for (idx, v) in arr.iter_mut().enumerate() {
+                    if v.is_empty() {
+                        parts.push(format!("i{}=0/0.00/0.00", idx));
+                    } else {
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let mean = v.iter().sum::<f64>() / (v.len() as f64);
+                        let med = v[v.len() / 2];
+                        parts.push(format!(
+                            "i{}={}/{:.3}/{:.3}(min={:.3},max={:.3})",
+                            idx,
+                            v.len(),
+                            mean,
+                            med,
+                            v[0],
+                            v[v.len() - 1]
+                        ));
+                    }
                 }
-            }
+                parts.join(",")
+            };
+            let stream_str = fmt_timing_buckets(&mut mtp_stream_ms);
+            let embed_str = fmt_timing_buckets(&mut mtp_embed_ms);
+            let h2d_str = fmt_timing_buckets(&mut mtp_h2d_ms);
+            let kern_str = fmt_timing_buckets(&mut mtp_kern_ms);
             eprintln!(
-                "strata-poly: phase43_trace mtp_draft rounds={} hist_nd=[0:{},1:{},2:{},3:{},4+:{}] stop=[takes={},wants={},cap={}] step_ms=[{}] draft_gpu_ms=[{}]",
+                "strata-poly: phase43_trace mtp_draft rounds={} hist_nd=[0:{},1:{},2:{},3:{},4+:{}] stop=[takes={},wants={},cap={}] step_ms=[{}] draft_stream_elapsed_ms=[{}] draft_embed_ms=[{}] draft_h2d_ms=[{}] draft_kernel_ms=[{}] draft_cached={}",
                 mtp_rounds,
                 mtp_hist_nd[0],
                 mtp_hist_nd[1],
@@ -1007,7 +1027,11 @@ impl Session {
                 mtp_stop_wants,
                 mtp_stop_cap,
                 step_parts.join(","),
-                gpu_parts.join(",")
+                stream_str,
+                embed_str,
+                h2d_str,
+                kern_str,
+                mtp_cached_cnt
             );
             let p2_calls = snap_dec_end.p2_calls.saturating_sub(snap_prompt_end.p2_calls);
             let p2_zero = snap_dec_end.p2_zero_miss.saturating_sub(snap_prompt_end.p2_zero_miss);

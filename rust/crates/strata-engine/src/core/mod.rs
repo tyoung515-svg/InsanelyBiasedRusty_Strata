@@ -188,6 +188,23 @@ impl TensorRef {
     }
 }
 
+/// Phase 4.3/4.4 speculative draft step timing breakdown recorded when `STRATA_PHASE43_TRACE=1`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DraftTimingSample {
+    /// Total CUDA stream elapsed time (`ev_draft_t0` -> `ev_draft_t1`) in milliseconds.
+    pub stream_elapsed_ms: f32,
+    /// Host embedding lookup duration (`core.input(...)`) in milliseconds.
+    pub host_embed_ms: f32,
+    /// Host-to-device staging transfer time on the CUDA stream in milliseconds.
+    pub h2d_ms: f32,
+    /// Device compute / graph execution time on the CUDA stream in milliseconds.
+    pub kernel_ms: f32,
+    /// Wall-clock end-to-end `draft()` call duration in milliseconds.
+    pub end_to_end_ms: f32,
+    /// True if satisfied by cached speculative lookahead (`draft_cached`).
+    pub cached: bool,
+}
+
 /// Engine configuration matching `strata::poly::Options` in `src/poly/engine.hpp`.
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -913,7 +930,14 @@ pub struct EngineCore {
     pub slots: SlotTable,
     pub ev_draft_t0: CudaEvent,
     pub ev_draft_t1: CudaEvent,
-    pub last_draft_gpu_ms: f32,
+    pub ev_draft_h2d_t0: CudaEvent,
+    pub ev_draft_h2d_t1: CudaEvent,
+    pub ev_draft_kern_t0: CudaEvent,
+    pub draft_trace_active: bool,
+    pub draft_embed_ms_cur: f32,
+    pub draft_has_h2d_split: bool,
+    pub draft_has_kern_split: bool,
+    pub last_draft_timing: Option<DraftTimingSample>,
 
     pub stage: u64,
     pub stage_map: MappedVmm,
@@ -1196,7 +1220,14 @@ impl EngineCore {
             slots: SlotTable::new(),
             ev_draft_t0: CudaEvent::empty(),
             ev_draft_t1: CudaEvent::empty(),
-            last_draft_gpu_ms: 0.0,
+            ev_draft_h2d_t0: CudaEvent::empty(),
+            ev_draft_h2d_t1: CudaEvent::empty(),
+            ev_draft_kern_t0: CudaEvent::empty(),
+            draft_trace_active: false,
+            draft_embed_ms_cur: 0.0,
+            draft_has_h2d_split: false,
+            draft_has_kern_split: false,
+            last_draft_timing: None,
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
             stage_narrow: 0,
@@ -2688,6 +2719,64 @@ impl EngineCore {
             && self.slots.deps_valid(g.slot_deps(), &self.layers)
     }
 
+    pub fn trace_draft_begin(&mut self) -> Result<()> {
+        if !self.phase43_trace || self.recording {
+            self.draft_trace_active = false;
+            return Ok(());
+        }
+        if self.ev_draft_t0.is_empty() {
+            self.ev_draft_t0 = CudaEvent::new_timed()?;
+        }
+        if self.ev_draft_t1.is_empty() {
+            self.ev_draft_t1 = CudaEvent::new_timed()?;
+        }
+        if self.ev_draft_h2d_t0.is_empty() {
+            self.ev_draft_h2d_t0 = CudaEvent::new_timed()?;
+        }
+        if self.ev_draft_h2d_t1.is_empty() {
+            self.ev_draft_h2d_t1 = CudaEvent::new_timed()?;
+        }
+        if self.ev_draft_kern_t0.is_empty() {
+            self.ev_draft_kern_t0 = CudaEvent::new_timed()?;
+        }
+        self.draft_embed_ms_cur = 0.0;
+        self.draft_has_h2d_split = false;
+        self.draft_has_kern_split = false;
+        self.draft_trace_active = true;
+        // SAFETY: `self.st` is a live CUDA stream and `ev_draft_t0` is initialized above.
+        unsafe { self.ev_draft_t0.record_raw(self.st)? };
+        Ok(())
+    }
+
+    #[inline]
+    pub fn trace_draft_h2d_start(&mut self) -> Result<()> {
+        if self.draft_trace_active && !self.recording && !self.draft_has_h2d_split {
+            // SAFETY: `self.st` is a live CUDA stream and `ev_draft_h2d_t0` is timed.
+            unsafe { self.ev_draft_h2d_t0.record_raw(self.st)? };
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn trace_draft_h2d_end(&mut self) -> Result<()> {
+        if self.draft_trace_active && !self.recording {
+            // SAFETY: `self.st` is a live CUDA stream and `ev_draft_h2d_t1` is timed.
+            unsafe { self.ev_draft_h2d_t1.record_raw(self.st)? };
+            self.draft_has_h2d_split = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn trace_draft_kern_start(&mut self) -> Result<()> {
+        if self.draft_trace_active && !self.recording && !self.draft_has_kern_split {
+            // SAFETY: `self.st` is a live CUDA stream and `ev_draft_kern_t0` is timed.
+            unsafe { self.ev_draft_kern_t0.record_raw(self.st)? };
+            self.draft_has_kern_split = true;
+        }
+        Ok(())
+    }
+
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
         self.check_poisoned()?;
         if !self.graph_valid(g) {
@@ -2930,6 +3019,9 @@ impl Drop for EngineCore {
         self.slots.clear();
         self.ev_draft_t0 = CudaEvent::empty();
         self.ev_draft_t1 = CudaEvent::empty();
+        self.ev_draft_h2d_t0 = CudaEvent::empty();
+        self.ev_draft_h2d_t1 = CudaEvent::empty();
+        self.ev_draft_kern_t0 = CudaEvent::empty();
         self.swap_slots = Arc::new(Vec::new());
 
         // SAFETY: All streams were synchronized above and are destroyed once on teardown.
@@ -3114,6 +3206,12 @@ impl PolyEngineImpl {
 
     pub fn core_mut(&mut self) -> &mut EngineCore {
         &mut self.core
+    }
+
+    pub fn last_draft_timing(&self) -> Option<DraftTimingSample> {
+        self.core
+            .last_draft_timing
+            .or_else(|| self.core.next.as_ref().and_then(|n| n.last_draft_timing()))
     }
 
     pub fn model(&self) -> &dyn ArchModel {
@@ -3701,6 +3799,13 @@ type _UnusedChar = c_char;
 type _UnusedVoid = c_void;
 
 #[cfg(test)]
+pub(crate) fn test_unique_temp_path(tag: &str, ext: &str) -> std::path::PathBuf {
+    static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{tag}_{}_{seq}.{ext}", std::process::id()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use strata_ple::Shards;
@@ -3747,7 +3852,7 @@ mod tests {
 
     #[test]
     fn snap_tokens_and_room_calculations() {
-        let p = std::env::temp_dir().join(format!("strata_mod_empty_{}.gguf", std::process::id()));
+        let p = test_unique_temp_path("strata_mod_empty", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -3782,7 +3887,7 @@ mod tests {
 
     #[test]
     fn seq_state_and_seq_buf_bound_and_parked() {
-        let p = std::env::temp_dir().join(format!("strata_seq_empty_{}.gguf", std::process::id()));
+        let p = test_unique_temp_path("strata_seq_empty", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -3925,7 +4030,7 @@ mod tests {
             }
         }
 
-        let p = std::env::temp_dir().join(format!("strata_picks_empty_{}.gguf", std::process::id()));
+        let p = test_unique_temp_path("strata_picks_empty", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -3987,10 +4092,7 @@ mod tests {
 
     #[test]
     fn freeze_experts_option_and_unfreeze_refreeze_roundtrip() {
-        let p = std::env::temp_dir().join(format!(
-            "strata_freeze_opt_{}.gguf",
-            std::process::id()
-        ));
+        let p = test_unique_temp_path("strata_freeze_opt", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -4025,10 +4127,7 @@ mod tests {
 
     #[test]
     fn sticky_cuda_fault_poisons_engine_and_blocks_subsequent_calls() {
-        let p = std::env::temp_dir().join(format!(
-            "strata_sticky_poison_{}.gguf",
-            std::process::id()
-        ));
+        let p = test_unique_temp_path("strata_sticky_poison", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -4039,10 +4138,7 @@ mod tests {
         let _ = std::fs::remove_file(&p);
 
         for code in [700, 719, 802] {
-            let p_iter = std::env::temp_dir().join(format!(
-                "strata_sticky_poison_{code}_{}.gguf",
-                std::process::id()
-            ));
+            let p_iter = test_unique_temp_path(&format!("strata_sticky_poison_{code}"), "gguf");
             std::fs::write(&p_iter, &buf).unwrap();
             let iter_shards = Shards::open(&p_iter).unwrap();
             let _ = std::fs::remove_file(&p_iter);

@@ -2313,11 +2313,16 @@ impl Qwen4Exp {
         } else {
             core.ev_hr.synchronize()?;
         }
+        let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
         for (t, &tok) in tokens.iter().take(m).enumerate() {
             unsafe {
                 core.input(tok, pos + t as i64, core.h_r.add(t * core.n_embd))?;
             }
         }
+        if let Some(t) = emb_t0 {
+            core.draft_embed_ms_cur += t.elapsed().as_secs_f32() * 1000.0;
+        }
+        core.trace_draft_h2d_start()?;
         if m < K_STAGE_ROWS {
             check_rc(
                 unsafe {
@@ -2344,6 +2349,8 @@ impl Qwen4Exp {
         }
         // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
         unsafe { core.ev_hr.record_raw(core.st)? };
+        core.trace_draft_h2d_end()?;
+        core.trace_draft_kern_start()?;
         check_rc(
             unsafe {
                 strata_rms_norm(
@@ -3347,9 +3354,14 @@ impl ArchModel for Qwen4Exp {
             } else {
                 core.ev_hr.synchronize()?;
             }
+            let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
             unsafe {
                 core.input(token, row, core.h_r)?;
             }
+            if let Some(t) = emb_t0 {
+                core.draft_embed_ms_cur += t.elapsed().as_secs_f32() * 1000.0;
+            }
+            core.trace_draft_h2d_start()?;
             check_rc(
                 unsafe {
                     strata_copy2(
@@ -3384,6 +3396,7 @@ impl ArchModel for Qwen4Exp {
                 },
                 "strata_copy2(draft_replay_at)",
             )?;
+            core.trace_draft_h2d_end()?;
 
             let saved_pos = core.pos;
             core.pos = row;
@@ -3559,6 +3572,7 @@ impl ArchModel for Qwen4Exp {
             core.pos = saved_pos;
             res?;
 
+            core.trace_draft_kern_start()?;
             core.launch_graph(&self.draft_graphs[&gkey])?;
             core.stats.gpu_experts += core.n_used as i64;
             return Ok(true);

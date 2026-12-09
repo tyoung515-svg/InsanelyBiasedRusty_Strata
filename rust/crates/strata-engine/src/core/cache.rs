@@ -1195,7 +1195,7 @@ mod tests {
 
     #[test]
     fn read_profile_parses_valid_and_ignores_invalid() {
-        let path = std::env::temp_dir().join(format!("strata_prof_{}.txt", std::process::id()));
+        let path = crate::core::test_unique_temp_path("strata_prof", "txt");
         std::fs::write(&path, "0 3 15\n1 2 42\n99 0 10\nbad line\n0 -1 5\n").unwrap();
         let mut prior = Vec::new();
         read_profile(path.to_str().unwrap(), 2, 4, &mut prior);
