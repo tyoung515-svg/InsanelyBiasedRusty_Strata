@@ -672,28 +672,29 @@ pub fn batched(core: &EngineCore, il: usize, n: usize) -> bool {
         && n >= core.opt.stage_rows as usize
 }
 
-struct FirstFnCtx<'a> {
-    cb: &'a mut (dyn FnMut() -> Result<()> + Send),
+struct FirstFnCtx<F> {
+    cb: F,
     err: Option<anyhow::Error>,
+    panic_payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
-unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
+unsafe extern "C" fn first_fn_trampoline<F>(ctx: *mut c_void) -> i32
+where
+    F: FnMut() -> Result<()> + Send,
+{
     if ctx.is_null() {
         return -1;
     }
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let state = &mut *ctx.cast::<FirstFnCtx<'_>>();
-        match (state.cb)() {
-            Ok(()) => 0,
-            Err(e) => {
-                state.err = Some(e);
-                -1
-            }
+    // SAFETY: `ctx` points to a valid `FirstFnCtx<F>` owned on the caller's stack for the duration of `strata_cpu_experts_run`.
+    let state = unsafe { &mut *ctx.cast::<FirstFnCtx<F>>() };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.cb)())) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            state.err = Some(e);
+            -1
         }
-    }));
-    match res {
-        Ok(rc) => rc,
-        Err(_) => {
+        Err(payload) => {
+            state.panic_payload = Some(payload);
             let _ = std::panic::catch_unwind(|| {
                 eprintln!("strata-poly: panic caught at FFI boundary in first_fn_trampoline");
             });
@@ -702,26 +703,32 @@ unsafe extern "C" fn first_fn_trampoline(ctx: *mut c_void) -> i32 {
     }
 }
 
-pub fn moe(
+pub fn moe<F>(
     core: &mut EngineCore,
     model: Option<&dyn ArchModel>,
     il: usize,
     n: usize,
-    first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
-) -> Result<bool> {
+    first: Option<F>,
+) -> Result<bool>
+where
+    F: FnMut() -> Result<()> + Send,
+{
     let Some(model) = model else {
         bail!("moe() called without ArchModel (use moe_with)");
     };
     moe_with_model(core, model, il, n, first)
 }
 
-pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
+pub(crate) fn moe_with_model<M: ArchModel + ?Sized, F>(
     core: &mut EngineCore,
     model: &M,
     il: usize,
     n: usize,
-    mut first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
-) -> Result<bool> {
+    mut first: Option<F>,
+) -> Result<bool>
+where
+    F: FnMut() -> Result<()> + Send,
+{
     let e_row = core.n_embd;
     let t0 = Instant::now();
     core.current_ev().synchronize()?;
@@ -901,13 +908,20 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             any_host = true;
         }
         let mut first_ctx_storage = if want_first {
-            first.take().map(|cb| FirstFnCtx { cb, err: None })
+            first.take().map(|cb| FirstFnCtx {
+                cb,
+                err: None,
+                panic_payload: None,
+            })
         } else {
             None
         };
         let (first_fn, first_ctx_ptr): (StrataNoexceptFn, *mut c_void) =
             if let Some(ref mut ctx) = first_ctx_storage {
-                (Some(first_fn_trampoline), (ctx as *mut FirstFnCtx<'_>).cast())
+                (
+                    Some(first_fn_trampoline::<F>),
+                    (ctx as *mut FirstFnCtx<F>).cast(),
+                )
             } else {
                 (None, std::ptr::null_mut())
             };
@@ -932,6 +946,9 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             )
         };
         if let Some(mut ctx) = first_ctx_storage {
+            if let Some(payload) = ctx.panic_payload.take() {
+                std::panic::resume_unwind(payload);
+            }
             if let Some(e) = ctx.err.take() {
                 return Err(e);
             }
@@ -2579,43 +2596,42 @@ mod tests {
 
     #[test]
     fn first_fn_trampoline_handles_ok_err_and_panic() {
+        fn run_trampoline<F: FnMut() -> Result<()> + Send>(cb: F) -> (i32, Option<anyhow::Error>, bool) {
+            let mut ctx = FirstFnCtx {
+                cb,
+                err: None,
+                panic_payload: None,
+            };
+            let fn_ptr = first_fn_trampoline::<F>;
+            // SAFETY: `ctx` is stack-allocated and matches `F` for `fn_ptr`.
+            let rc = unsafe { fn_ptr((&mut ctx as *mut FirstFnCtx<F>).cast::<c_void>()) };
+            (rc, ctx.err, ctx.panic_payload.is_some())
+        }
+
         let mut ok_called = false;
-        let mut ok_cb = || -> Result<()> {
+        let (rc_ok, err_ok, pan_ok) = run_trampoline(|| -> Result<()> {
             ok_called = true;
             Ok(())
-        };
-        let mut ctx_ok = FirstFnCtx {
-            cb: &mut ok_cb,
-            err: None,
-        };
-        let rc_ok = unsafe { first_fn_trampoline((&mut ctx_ok as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        });
         assert_eq!(rc_ok, 0);
-        assert!(ctx_ok.err.is_none());
-        drop(ctx_ok);
-        drop(ok_cb);
+        assert!(err_ok.is_none());
+        assert!(!pan_ok);
         assert!(ok_called);
 
-        let mut err_cb = || -> Result<()> { anyhow::bail!("boom") };
-        let mut ctx_err = FirstFnCtx {
-            cb: &mut err_cb,
-            err: None,
-        };
-        let rc_err =
-            unsafe { first_fn_trampoline((&mut ctx_err as *mut FirstFnCtx<'_>).cast::<c_void>()) };
+        let (rc_err, err_err, pan_err) = run_trampoline(|| -> Result<()> { anyhow::bail!("boom") });
         assert_eq!(rc_err, -1);
-        assert!(ctx_err.err.is_some());
+        assert!(err_err.is_some());
+        assert!(!pan_err);
 
-        let mut panic_cb = || -> Result<()> { panic!("unexpected panic") };
-        let mut ctx_panic = FirstFnCtx {
-            cb: &mut panic_cb,
-            err: None,
-        };
-        let rc_panic = unsafe {
-            first_fn_trampoline((&mut ctx_panic as *mut FirstFnCtx<'_>).cast::<c_void>())
-        };
+        let (rc_panic, err_panic, pan_panic) =
+            run_trampoline(|| -> Result<()> { panic!("unexpected panic") });
         assert_eq!(rc_panic, -1);
+        assert!(err_panic.is_none());
+        assert!(pan_panic);
+
+        // SAFETY: passing null context must return `-1` without dereferencing.
         assert_eq!(
-            unsafe { first_fn_trampoline(std::ptr::null_mut::<c_void>()) },
+            unsafe { first_fn_trampoline::<fn() -> Result<()>>(std::ptr::null_mut::<c_void>()) },
             -1
         );
     }

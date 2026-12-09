@@ -2463,13 +2463,16 @@ impl EngineCore {
         moe::batched(self, il, n)
     }
 
-    pub fn moe_with(
+    pub fn moe_with<F>(
         &mut self,
         model: &dyn ArchModel,
         il: usize,
         n: usize,
-        first: Option<&mut (dyn FnMut() -> Result<()> + Send)>,
-    ) -> Result<bool> {
+        first: Option<F>,
+    ) -> Result<bool>
+    where
+        F: FnMut() -> Result<()> + Send,
+    {
         moe::moe(self, Some(model), il, n, first)
     }
 

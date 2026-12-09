@@ -272,7 +272,7 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
 
     model.moe_shared(core, n_layer, 1)?;
     core.tok = std::ptr::null();
-    if super::moe::moe_with_model(core, model, n_layer, 1, None)? {
+    if super::moe::moe_with_model(core, model, n_layer, 1, None::<fn() -> Result<()>>)? {
         core.moe_add(1)?;
     }
 

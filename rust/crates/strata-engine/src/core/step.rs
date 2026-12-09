@@ -137,7 +137,7 @@ pub(crate) fn layer(
         // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
         unsafe { core.current_ev().record_raw(core.st)? };
         model.moe_shared(core, il, n)?;
-        if super::moe::moe(core, Some(model), il, n, None)? {
+        if super::moe::moe(core, Some(model), il, n, None::<fn() -> Result<()>>)? {
             core.moe_add(n)?;
         }
     }
@@ -545,7 +545,7 @@ pub(crate) fn run(
                         }
                         moe_res?
                     } else {
-                        super::moe::moe(core, Some(model), st.il, m, None)?
+                        super::moe::moe(core, Some(model), st.il, m, None::<fn() -> Result<()>>)?
                     };
                     late_k = k as isize;
                     late_si = si as isize;
@@ -651,7 +651,7 @@ pub(crate) fn run(
                 } else {
                     false
                 };
-                if !did_card && super::moe::moe(core, Some(model), st.il, n, None)? {
+                if !did_card && super::moe::moe(core, Some(model), st.il, n, None::<fn() -> Result<()>>)? {
                     core.moe_add(n)?;
                 }
             }
@@ -1218,7 +1218,7 @@ pub fn step(
                 core.stats.gpu_experts += (n * core.n_used) as i64;
             } else {
                 core.in_card_moe = false;
-                if super::moe::moe(core, Some(model), il, n, None)? {
+                if super::moe::moe(core, Some(model), il, n, None::<fn() -> Result<()>>)? {
                     core.moe_add(n)?;
                 }
             }

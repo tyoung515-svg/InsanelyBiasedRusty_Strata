@@ -3675,7 +3675,7 @@ impl ArchModel for Qwen4Exp {
             core.in_card_moe = false;
         } else {
             core.in_card_moe = false;
-            if core.moe_with(self, n_layer, 1, None)? {
+            if core.moe_with(self, n_layer, 1, None::<fn() -> Result<()>>)? {
                 core.moe_add(1)?;
             }
             check_rc(
