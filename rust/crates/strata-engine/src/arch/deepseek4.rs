@@ -32,7 +32,6 @@ use crate::kernels::{
 
 const K_HC: usize = 4;
 const K_SCORE_BYTES: usize = 128 << 20;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_TYPE_I32: u32 = 26;
 
 extern "C" {
@@ -1954,6 +1953,17 @@ impl ArchModel for DeepSeek4 {
         Ok(())
     }
 
+    fn route_model(&self, core: &EngineCore, il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        let b = &self.blocks[il];
+        Some(crate::core::moe::RouteModel::DeepSeek {
+            n_vocab: core.n_vocab,
+            w_norm: self.w_norm,
+            w_scale: self.w_scale,
+            probs_b: &b.probs_b,
+            by_token: &b.by_token,
+        })
+    }
+
     fn route(
         &self,
         core: &EngineCore,
@@ -1964,51 +1974,8 @@ impl ArchModel for DeepSeek4 {
         w: &mut [f32],
         tmp: &mut [f32],
     ) {
-        let b = &self.blocks[il];
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let (probs, pick) = tmp.split_at_mut(n_expert);
-        for e in 0..n_expert {
-            let x = logits[e];
-            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-            probs[e] = sp.sqrt();
-        }
-        let mut sum = 0.0f32;
-        if !b.by_token.is_empty() && token >= 0 && (token as usize) < core.n_vocab {
-            let base = (token as usize) * n_used;
-            for k in 0..n_used {
-                let eid = b.by_token[base + k];
-                ids[k] = eid;
-                w[k] = probs[eid as usize];
-                sum += w[k];
-            }
-        } else {
-            for e in 0..n_expert {
-                pick[e] = probs[e] + b.probs_b[e];
-            }
-            for k in 0..n_used {
-                let mut best = 0usize;
-                for e in 1..n_expert {
-                    if pick[e] > pick[best] {
-                        best = e;
-                    }
-                }
-                pick[best] = f32::NEG_INFINITY;
-                ids[k] = best as i32;
-                w[k] = probs[best];
-                sum += w[k];
-            }
-        }
-        let denom = if self.w_norm {
-            sum.max(K_MIN_WEIGHT_SUM)
-        } else {
-            1.0
-        };
-        for k in 0..n_used {
-            w[k] /= denom;
-            if self.w_scale != 0.0 {
-                w[k] *= self.w_scale;
-            }
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, tmp);
         }
     }
 

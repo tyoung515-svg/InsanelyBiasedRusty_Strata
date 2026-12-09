@@ -3,8 +3,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use strata_cuda::runtime::{
-    event_record, memcpy_d2d_async_raw, memcpy_d2h_async_raw, set_device, stream_synchronize,
-    OnCard,
+    memcpy_d2d_async_raw, memcpy_d2h_async_raw, set_device, stream_synchronize, OnCard,
 };
 use strata_cuda::CudaGraphExec;
 use strata_host::PolyEngine;
@@ -42,8 +41,7 @@ fn launch_replayed_vec(
     key: usize,
     mut work: impl FnMut(&mut EngineCore, &mut dyn ArchModel) -> Result<()>,
 ) -> Result<()> {
-    let vmm_state = core.vmm_state;
-    let missing = {
+    {
         let l = &mut core.layers[il];
         let v = match kind {
             GraphVecKind::Heads => &mut l.heads,
@@ -54,7 +52,16 @@ fn launch_replayed_vec(
         if v.len() <= key {
             v.resize_with(key + 1, || None);
         }
-        !v[key].as_ref().is_some_and(|g| g.vmm_stamp().matches(&vmm_state))
+    }
+    let missing = {
+        let l = &core.layers[il];
+        let v = match kind {
+            GraphVecKind::Heads => &l.heads,
+            GraphVecKind::Shared => &l.shared,
+            GraphVecKind::Tail => &l.tail,
+            GraphVecKind::CardMoe => &l.card_moe,
+        };
+        v[key].as_ref().map_or(true, |g| !core.graph_valid(g) || core.is_poisoned())
     };
     if missing {
         let site = match kind {
@@ -63,7 +70,10 @@ fn launch_replayed_vec(
             GraphVecKind::Tail => 3,
             GraphVecKind::CardMoe => 4,
         };
-        let g = super::graph::record_site(core, site, |c| work(c, model))?;
+        let mut g = super::graph::record_site(core, site, |c| work(c, model))?;
+        if matches!(kind, GraphVecKind::CardMoe) {
+            g.set_slot_deps(vec![(il, core.slots.uploaded_gen(il))]);
+        }
         let l = &mut core.layers[il];
         let v = match kind {
             GraphVecKind::Heads => &mut l.heads,
@@ -140,9 +150,10 @@ pub(crate) fn layer(
     if core.batched(il, n) {
         super::moe::moe_rows(core, Some(model), il, n)?;
     } else {
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         model.moe_shared(core, il, n)?;
-        if super::moe::moe(core, Some(model), il, n, None)? {
+        if super::moe::moe(core, Some(model), il, n, None::<fn() -> Result<()>>)? {
             core.moe_add(n)?;
         }
     }
@@ -382,7 +393,8 @@ pub(crate) fn run(
         if !core.layers[il].moe || core.batched(il, m) {
             return Ok(());
         }
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         if replay {
             let key = moe_graph_key(rec, core.in_card_moe, core.bell, total_recs);
             launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
@@ -436,7 +448,10 @@ pub(crate) fn run(
             };
             let snap_off = (bits & low_mask).count_ones() as usize * core.rec_n;
             core.snap_at = core.snap + (snap_off * std::mem::size_of::<f32>()) as u64;
-            core.ev = core.ev_row[k];
+            core.ev = k;
+            if super::route_trace::enabled() {
+                super::route_trace::set_row_base(first[k]);
+            }
             m
         };
 
@@ -480,10 +495,13 @@ pub(crate) fn run(
             if at != 0 {
                 model.shift_rows(core, -at);
             }
-            core.ev = core.ev_row[0];
+            core.ev = 0;
             core.snap_bits = bits;
             core.snap_at = core.snap;
             model.set_loop_pass(0);
+            if super::route_trace::enabled() {
+                super::route_trace::set_row_base(0);
+            }
         };
 
         let mut late_k: isize = -1;
@@ -544,7 +562,7 @@ pub(crate) fn run(
                         }
                         moe_res?
                     } else {
-                        super::moe::moe(core, Some(model), st.il, m, None)?
+                        super::moe::moe(core, Some(model), st.il, m, None::<fn() -> Result<()>>)?
                     };
                     late_k = k as isize;
                     late_si = si as isize;
@@ -589,7 +607,7 @@ pub(crate) fn run(
                         key.push(model.head_key(core, sched[k].il, n) as i32);
                     }
                     if !core.passes.get(&key).is_some_and(|g| core.graph_valid(g)) {
-                        let g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
+                        let mut g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
                             for k in si..sj {
                                 let st = sched[k];
                                 if st.pass_start {
@@ -615,6 +633,14 @@ pub(crate) fn run(
                             }
                             Ok(())
                         })?;
+                        let slot_deps: Vec<(usize, u64)> = (si..sj)
+                            .filter(|&k| {
+                                let l = &core.layers[sched[k].il];
+                                l.moe && l.full_cached && l.card == 1
+                            })
+                            .map(|k| (sched[k].il, core.slots.uploaded_gen(sched[k].il)))
+                            .collect();
+                        g.set_slot_deps(slot_deps);
                         core.passes.insert(key.clone(), g);
                     }
                     if let Some(g) = core.passes.get(&key) {
@@ -670,7 +696,7 @@ pub(crate) fn run(
                     } else {
                         false
                     };
-                    if !did_card && super::moe::moe(core, Some(model), st.il, n, None)? {
+                    if !did_card && super::moe::moe(core, Some(model), st.il, n, None::<fn() -> Result<()>>)? {
                         core.moe_add(n)?;
                     }
                 }
@@ -719,6 +745,14 @@ pub fn eval(
     let _card = OnCard::new(core.device, core.split)?;
     if n < K_STAGE_ROWS {
         vmm::end_read_with(core, model)?;
+    }
+    if super::route_trace::enabled() {
+        let phase = if n >= K_STAGE_ROWS {
+            super::route_trace::PHASE_PREFILL
+        } else {
+            super::route_trace::PHASE_DECODE
+        };
+        super::route_trace::set_step(phase, 0);
     }
     run(core, model, tokens)?;
     if n >= K_STAGE_ROWS && core.n_swap > 0 && !core.freeze_experts && !core.all_cached() {
@@ -838,6 +872,9 @@ pub fn eval(
     }
     core.pos += n as i64;
     core.stats.tokens += n as i64;
+    if super::route_trace::enabled() {
+        super::route_trace::flush();
+    }
     Ok(())
 }
 
@@ -897,6 +934,9 @@ pub fn window(
     core.windowed = true;
     core.snap_bits = core.snap_tokens(t);
     core.snap_at = core.snap;
+    if super::route_trace::enabled() {
+        super::route_trace::set_step(super::route_trace::PHASE_WINDOW, 0);
+    }
     let run_res = run(core, model, tokens);
     core.windowed = false;
     core.snap_bits = 0;
@@ -983,6 +1023,9 @@ pub fn window(
     }
     core.recorded = core.recorded || recorded;
     core.win = t;
+    if super::route_trace::enabled() {
+        super::route_trace::flush();
+    }
     Ok(())
 }
 
@@ -1213,7 +1256,8 @@ pub fn step(
             core.in_card_moe = false;
             super::moe::moe_rows(core, Some(model), il, n)?;
         } else {
-            unsafe { event_record(core.ev, core.st)? };
+            // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
             let l = &core.layers[il];
             let will_card = unsafe {
                 card && (l.full_cached || core.bell)
@@ -1251,7 +1295,7 @@ pub fn step(
                 core.stats.gpu_experts += (n * core.n_used) as i64;
             } else {
                 core.in_card_moe = false;
-                if super::moe::moe(core, Some(model), il, n, None)? {
+                if super::moe::moe(core, Some(model), il, n, None::<fn() -> Result<()>>)? {
                     core.moe_add(n)?;
                 }
             }
