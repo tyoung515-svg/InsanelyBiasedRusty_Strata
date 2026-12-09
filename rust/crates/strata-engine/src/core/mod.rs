@@ -20,11 +20,10 @@ use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
-    device_count, event_create_disable_timing, event_destroy, free, free_host, get_device, malloc,
-    malloc_host, mem_get_info, memcpy_d2h_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_async_raw,
-    memcpy_h2d_sync_raw, memset_async_raw, set_device, set_device_flags, stream_create_nonblocking,
-    stream_destroy, stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
-    CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
+    device_count, free, free_host, get_device, malloc, malloc_host, mem_get_info,
+    memcpy_d2h_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_async_raw, memcpy_h2d_sync_raw,
+    memset_async_raw, set_device, set_device_flags, stream_create_nonblocking, stream_destroy,
+    stream_synchronize, CudaEvent, CudaStreamRaw, OnCard, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
 };
 use strata_cuda::vmm::{vmm_supported, MappedVmm};
 use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec, VmmState};
@@ -488,7 +487,7 @@ pub struct SwapSlot {
     pub e: AtomicUsize,
     pub slot: AtomicU64,
     pub pinned: *mut u8,
-    pub done: CudaEventRaw,
+    pub done: CudaEvent,
 }
 
 unsafe impl Send for SwapSlot {}
@@ -502,7 +501,7 @@ impl Default for SwapSlot {
             e: AtomicUsize::new(0),
             slot: AtomicU64::new(0),
             pinned: std::ptr::null_mut(),
-            done: std::ptr::null_mut(),
+            done: CudaEvent::empty(),
         }
     }
 }
@@ -737,17 +736,17 @@ pub struct EngineCore {
     pub freeze_experts: bool,
     pub freeze_experts_asked: bool,
 
-    pub ev: CudaEventRaw,
-    pub ev_row: [CudaEventRaw; 8],
-    pub ev_stage: [CudaEventRaw; 2],
-    pub ev_ahead: CudaEventRaw,
-    pub ev_free: CudaEventRaw,
-    pub ev_in: [CudaEventRaw; 2],
-    pub ev_out: [CudaEventRaw; 2],
-    pub ev_hr: CudaEventRaw,
+    pub ev: usize,
+    pub ev_row: [CudaEvent; 8],
+    pub ev_stage: [CudaEvent; 2],
+    pub ev_ahead: CudaEvent,
+    pub ev_free: CudaEvent,
+    pub ev_in: [CudaEvent; 2],
+    pub ev_out: [CudaEvent; 2],
+    pub ev_hr: CudaEvent,
     /// Event fence recorded on `st` before `follow()` trades an evicted slot so `swap_st` never overwrites
     /// a slot still being read by kernels on `st` (Wave 1 Audit Condition #2).
-    pub follow_fence: CudaEventRaw,
+    pub follow_fence: CudaEvent,
 
     pub swap_st: CudaStreamRaw,
     pub up: CudaStreamRaw,
@@ -839,11 +838,11 @@ pub struct EngineCore {
     pub h_slots: Vec<u64>,
     pub h_slots_pin: [*mut u64; 2],
     pub h_slots_cap: usize,
-    pub ev_slots: [CudaEventRaw; 2],
+    pub ev_slots: [CudaEvent; 2],
     pub slots_buf: usize,
     pub slots_ready: [bool; 2],
-    pub ev_draft_t0: CudaEventRaw,
-    pub ev_draft_t1: CudaEventRaw,
+    pub ev_draft_t0: CudaEvent,
+    pub ev_draft_t1: CudaEvent,
     pub last_draft_gpu_ms: f32,
 
     pub stage: u64,
@@ -1033,15 +1032,15 @@ impl EngineCore {
             map_quit: Arc::new(AtomicBool::new(false)),
             freeze_experts: false,
             freeze_experts_asked: false,
-            ev: std::ptr::null_mut(),
-            ev_row: [std::ptr::null_mut(); 8],
-            ev_stage: [std::ptr::null_mut(); 2],
-            ev_ahead: std::ptr::null_mut(),
-            ev_free: std::ptr::null_mut(),
-            ev_in: [std::ptr::null_mut(); 2],
-            ev_out: [std::ptr::null_mut(); 2],
-            ev_hr: std::ptr::null_mut(),
-            follow_fence: std::ptr::null_mut(),
+            ev: 0,
+            ev_row: std::array::from_fn(|_| CudaEvent::empty()),
+            ev_stage: [CudaEvent::empty(), CudaEvent::empty()],
+            ev_ahead: CudaEvent::empty(),
+            ev_free: CudaEvent::empty(),
+            ev_in: [CudaEvent::empty(), CudaEvent::empty()],
+            ev_out: [CudaEvent::empty(), CudaEvent::empty()],
+            ev_hr: CudaEvent::empty(),
+            follow_fence: CudaEvent::empty(),
             swap_st: std::ptr::null_mut(),
             up: std::ptr::null_mut(),
             rs: std::ptr::null_mut(),
@@ -1121,11 +1120,11 @@ impl EngineCore {
             h_slots: Vec::new(),
             h_slots_pin: [std::ptr::null_mut(); 2],
             h_slots_cap: 0,
-            ev_slots: [std::ptr::null_mut(); 2],
+            ev_slots: [CudaEvent::empty(), CudaEvent::empty()],
             slots_buf: 0,
             slots_ready: [false; 2],
-            ev_draft_t0: std::ptr::null_mut(),
-            ev_draft_t1: std::ptr::null_mut(),
+            ev_draft_t0: CudaEvent::empty(),
+            ev_draft_t1: CudaEvent::empty(),
             last_draft_gpu_ms: 0.0,
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
@@ -1191,6 +1190,11 @@ impl EngineCore {
             prior_counts: Vec::new(),
             stats: Stats::default(),
         }
+    }
+
+    #[inline]
+    pub fn current_ev(&self) -> &CudaEvent {
+        &self.ev_row[self.ev]
     }
 
     #[inline]
@@ -1936,8 +1940,10 @@ impl EngineCore {
                 self.h_slots_pin[0] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
                 self.h_slots_pin[1] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
                 self.h_slots_cap = slots_total;
-                self.ev_slots[0] = event_create_disable_timing()?;
-                self.ev_slots[1] = event_create_disable_timing()?;
+                self.ev_slots = [
+                    CudaEvent::new_disable_timing()?,
+                    CudaEvent::new_disable_timing()?,
+                ];
                 self.slots_buf = 0;
                 self.slots_ready = [false; 2];
             }
@@ -2000,17 +2006,17 @@ impl EngineCore {
             }
             for b in 0..2 {
                 self.h_stage[b] = self.hmalloc(self.chunk_bytes, "pinned memory")?;
-                self.ev_stage[b] = strata_cuda::runtime::event_create_disable_timing()?;
+                self.ev_stage[b] = CudaEvent::new_disable_timing()?;
             }
-            self.ev_ahead = strata_cuda::runtime::event_create_disable_timing()?;
-            self.ev_free = strata_cuda::runtime::event_create_disable_timing()?;
+            self.ev_ahead = CudaEvent::new_disable_timing()?;
+            self.ev_free = CudaEvent::new_disable_timing()?;
             self.up = stream_create_nonblocking()?;
             self.ids.resize(rr, 0);
             self.first.resize(self.n_expert, 0);
 
             for b in 0..2 {
-                self.ev_in[b] = strata_cuda::runtime::event_create_disable_timing()?;
-                self.ev_out[b] = strata_cuda::runtime::event_create_disable_timing()?;
+                self.ev_in[b] = CudaEvent::new_disable_timing()?;
+                self.ev_out[b] = CudaEvent::new_disable_timing()?;
             }
             self.rs = stream_create_nonblocking()?;
         }
@@ -2095,10 +2101,10 @@ impl EngineCore {
 
         self.st = stream_create_nonblocking()?;
         for row in &mut self.ev_row {
-            *row = strata_cuda::runtime::event_create_disable_timing()?;
+            *row = CudaEvent::new_disable_timing()?;
         }
-        self.ev = self.ev_row[0];
-        self.follow_fence = strata_cuda::runtime::event_create_disable_timing()?;
+        self.ev = 0;
+        self.follow_fence = CudaEvent::new_disable_timing()?;
         let blas_ctx = unsafe { BlasCtx::new(self.st) }?;
         self.blas = blas_ctx.as_raw();
         self.blas_guard = Some(blas_ctx);
@@ -2785,39 +2791,22 @@ impl Drop for EngineCore {
             }
         }
 
+        self.ev = 0;
+        self.ev_row = std::array::from_fn(|_| CudaEvent::empty());
+        self.ev_stage = [CudaEvent::empty(), CudaEvent::empty()];
+        self.ev_ahead = CudaEvent::empty();
+        self.ev_free = CudaEvent::empty();
+        self.ev_in = [CudaEvent::empty(), CudaEvent::empty()];
+        self.ev_out = [CudaEvent::empty(), CudaEvent::empty()];
+        self.ev_hr = CudaEvent::empty();
+        self.follow_fence = CudaEvent::empty();
+        self.ev_slots = [CudaEvent::empty(), CudaEvent::empty()];
+        self.ev_draft_t0 = CudaEvent::empty();
+        self.ev_draft_t1 = CudaEvent::empty();
+        self.swap_slots = Arc::new(Vec::new());
+
+        // SAFETY: All streams were synchronized above and are destroyed once on teardown.
         unsafe {
-            // Note: `self.ev` aliases `self.ev_row[k]` (destroyed in the `self.ev_row` loop below).
-            self.ev = std::ptr::null_mut();
-            for ev in [
-                self.ev_stage[0],
-                self.ev_stage[1],
-                self.ev_ahead,
-                self.ev_free,
-                self.ev_in[0],
-                self.ev_in[1],
-                self.ev_out[0],
-                self.ev_out[1],
-                self.ev_hr,
-                self.follow_fence,
-                self.ev_slots[0],
-                self.ev_slots[1],
-                self.ev_draft_t0,
-                self.ev_draft_t1,
-            ] {
-                if !ev.is_null() {
-                    let _ = event_destroy(ev);
-                }
-            }
-            for ev in self.ev_row {
-                if !ev.is_null() {
-                    let _ = event_destroy(ev);
-                }
-            }
-            for slot in self.swap_slots.iter() {
-                if !slot.done.is_null() {
-                    let _ = event_destroy(slot.done);
-                }
-            }
             for st in [self.swap_st, self.up, self.rs, self.st] {
                 if !st.is_null() {
                     let _ = stream_destroy(st);

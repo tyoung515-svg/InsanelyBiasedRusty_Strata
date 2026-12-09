@@ -18,9 +18,8 @@ use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
-    ck, event_create_disable_timing, event_record, event_synchronize, free_host,
-    memcpy_d2d_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_sync_raw, stream_synchronize,
-    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
+    ck, free_host, memcpy_d2d_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_sync_raw,
+    stream_synchronize, CudaEvent, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use strata_cuda::CudaGraphExec;
 use strata_gguf::MetaValue;
@@ -2311,10 +2310,10 @@ impl Qwen4Exp {
         h_in: u64,
         m: usize,
     ) -> Result<()> {
-        if core.ev_hr.is_null() {
-            core.ev_hr = event_create_disable_timing()?;
+        if core.ev_hr.is_empty() {
+            core.ev_hr = CudaEvent::new_disable_timing()?;
         } else {
-            unsafe { event_synchronize(core.ev_hr)? };
+            core.ev_hr.synchronize()?;
         }
         for (t, &tok) in tokens.iter().take(m).enumerate() {
             unsafe {
@@ -2345,7 +2344,8 @@ impl Qwen4Exp {
                 )?;
             }
         }
-        unsafe { event_record(core.ev_hr, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
+        unsafe { core.ev_hr.record_raw(core.st)? };
         check_rc(
             unsafe {
                 strata_rms_norm(
@@ -3348,10 +3348,10 @@ impl ArchModel for Qwen4Exp {
         let replay = core.opt.graphs && !core.opt.dump && use_card && l_card == 1;
 
         if replay {
-            if core.ev_hr.is_null() {
-                core.ev_hr = event_create_disable_timing()?;
+            if core.ev_hr.is_empty() {
+                core.ev_hr = CudaEvent::new_disable_timing()?;
             } else {
-                unsafe { event_synchronize(core.ev_hr)? };
+                core.ev_hr.synchronize()?;
             }
             unsafe {
                 core.input(token, row, core.h_r)?;
@@ -3370,8 +3370,9 @@ impl ArchModel for Qwen4Exp {
                 },
                 "strata_copy2(draft_replay_embed)",
             )?;
+            // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
             unsafe {
-                event_record(core.ev_hr, core.st)?;
+                core.ev_hr.record_raw(core.st)?;
                 *core.h_at = row;
                 *core.h_at.add(1) = self.turn(core, row);
             }
@@ -3644,7 +3645,8 @@ impl ArchModel for Qwen4Exp {
             },
             "strata_copy2(draft_moe_router)",
         )?;
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         core.in_card_moe = use_card;
         self.moe_shared(core, n_layer, 1)?;
         core.tok = std::ptr::null();

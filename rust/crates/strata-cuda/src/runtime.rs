@@ -565,6 +565,7 @@ impl CudaStream {
 
     pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live `CudaStream` and `event.as_raw()` is a live `CudaEvent`.
         unsafe { stream_wait_event(self.raw, event.as_raw()) }
     }
 }
@@ -573,6 +574,7 @@ impl Drop for CudaStream {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once here.
             unsafe {
                 let _ = cudaStreamDestroy(self.raw);
             }
@@ -581,16 +583,36 @@ impl Drop for CudaStream {
     }
 }
 
-/// RAII wrapper for a `cudaEventDisableTiming` CUDA event.
+/// RAII wrapper for a CUDA event (`cudaEventDisableTiming` or timed).
 pub struct CudaEvent {
     raw: CudaEventRaw,
     device: i32,
 }
 
+// SAFETY: CUDA event handles are thread-safe to send across threads and query/record on streams.
 unsafe impl Send for CudaEvent {}
+// SAFETY: CUDA event handles may be queried or waited on from any thread once created.
 unsafe impl Sync for CudaEvent {}
 
+impl Default for CudaEvent {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl CudaEvent {
+    /// Creates an empty (uninitialized) `CudaEvent` placeholder without calling into CUDA.
+    pub const fn empty() -> Self {
+        Self {
+            raw: std::ptr::null_mut(),
+            device: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_null()
+    }
+
     pub fn new_disable_timing() -> Result<Self> {
         let device = get_device()?;
         Ok(Self {
@@ -599,32 +621,74 @@ impl CudaEvent {
         })
     }
 
+    pub fn new_timed() -> Result<Self> {
+        let device = get_device()?;
+        Ok(Self {
+            raw: event_create_timed()?,
+            device,
+        })
+    }
+
     pub fn device(&self) -> i32 {
         self.device
     }
 
-    pub fn as_raw(&self) -> CudaEventRaw {
+    pub(crate) fn as_raw(&self) -> CudaEventRaw {
         self.raw
     }
 
     pub fn record(&self, stream: &CudaStream) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        // SAFETY: `self.raw` is a live CUDA event and `stream.as_raw()` is a live `CudaStream`.
         unsafe { event_record(self.raw, stream.as_raw()) }
     }
 
     /// # Safety
     /// `stream` must be a valid CUDA stream handle.
     pub unsafe fn record_raw(&self, stream: CudaStreamRaw) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         event_record(self.raw, stream)
     }
 
+    /// Enqueues a wait on this event onto a raw CUDA stream handle.
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle.
+    pub unsafe fn wait_on_raw(&self, stream: CudaStreamRaw) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        stream_wait_event(stream, self.raw)
+    }
+
     pub fn synchronize(&self) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live CUDA event on `self.device`.
         unsafe { event_synchronize(self.raw) }
     }
 
     pub fn query(&self) -> Result<bool> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live CUDA event on `self.device`.
         unsafe { event_query(self.raw) }
+    }
+
+    pub fn elapsed_time(&self, end: &CudaEvent) -> Result<f32> {
+        if self.raw.is_null() || end.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        // SAFETY: Both `self.raw` and `end.raw` are live CUDA events; CUDA validates timing/completion.
+        unsafe { event_elapsed_time(self.raw, end.raw) }
     }
 }
 
@@ -632,6 +696,7 @@ impl Drop for CudaEvent {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once here.
             unsafe {
                 let _ = cudaEventDestroy(self.raw);
             }

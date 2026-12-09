@@ -7,9 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use strata_cuda::runtime::{
-    event_create_disable_timing, event_query, event_record, free, mem_get_info,
-    memcpy_d2d_async_raw, memcpy_h2d_async_raw, set_device, stream_create_nonblocking,
-    stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
+    free, mem_get_info, memcpy_d2d_async_raw, memcpy_h2d_async_raw, set_device,
+    stream_create_nonblocking, stream_synchronize, CudaEvent, CudaStreamRaw, OnCard,
 };
 use strata_cuda::{ram_available, stage_copy_streaming};
 
@@ -346,11 +345,12 @@ fn follow_loop(ctx: FollowerCtx) {
             let e = s.e.load(Ordering::Relaxed);
             let dst_slot = s.slot.load(Ordering::Relaxed);
             let pinned = s.pinned;
-            let done = s.done;
+            let done = &s.done;
             drop(lk);
 
             let l = ctx.layers[il];
             let gu = l.gu_bytes;
+            // SAFETY: `g_src`/`u_src`/`d_src` point into immutable GGUF mmap and `pinned` is exclusively owned while `at == SWAP_ASKED`.
             unsafe {
                 let g_src = (l.exp_gate as *const u8).add(e * l.gu_stride);
                 let u_src = (l.exp_up as *const u8).add(e * l.gu_stride);
@@ -365,8 +365,9 @@ fn follow_loop(ctx: FollowerCtx) {
                     std::ptr::copy_nonoverlapping(d_src, pinned.add(2 * gu), l.d_bytes);
                 }
                 memcpy_h2d_async_raw(dst_slot, pinned, 2 * gu + l.d_bytes, swap_st)?;
-                event_record(done, swap_st)?;
             }
+            // SAFETY: `swap_st` is a live CUDA stream owned by the coordinator until follower joins.
+            unsafe { done.record_raw(swap_st)? };
             s.at.store(SWAP_SENT, Ordering::Release);
             lk = ctx.swap_m.lock().unwrap_or_else(|e| e.into_inner());
         }
@@ -402,7 +403,7 @@ pub fn start_swaps(core: &mut EngineCore) -> Result<()> {
     for _ in 0..count {
         let s = SwapSlot::default();
         let pinned = core.hmalloc(core.slot_max, "pinned memory")?;
-        let done: CudaEventRaw = event_create_disable_timing()?;
+        let done = CudaEvent::new_disable_timing()?;
         slots.push(SwapSlot {
             pinned,
             done,
@@ -480,7 +481,7 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
     for j in 0..core.n_swap {
         let s = &core.swap_slots[j];
         if s.at.load(Ordering::Acquire) == SWAP_SENT {
-            let arrived = unsafe { event_query(s.done)? };
+            let arrived = s.done.query()?;
             if !arrived {
                 continue;
             }
@@ -890,8 +891,8 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
 
     if !core.h_stage[0].is_null()
         && !core.h_stage[1].is_null()
-        && !core.ev_stage[0].is_null()
-        && !core.ev_stage[1].is_null()
+        && !core.ev_stage[0].is_empty()
+        && !core.ev_stage[1].is_empty()
         && core.chunk_bytes >= core.slot_max
     {
         let stream_stage = core.stream_stage_on();
@@ -911,8 +912,7 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
             let cnt = tj - ti;
             core.stage_turn ^= 1;
             let h = core.h_stage[core.stage_turn];
-            let left = core.ev_stage[core.stage_turn];
-            unsafe { strata_cuda::runtime::event_synchronize(left)? };
+            core.ev_stage[core.stage_turn].synchronize()?;
 
             let mut off = Vec::with_capacity(cnt);
             let mut cur_off = 0usize;
@@ -976,7 +976,8 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
                 l.slot[c.e] = s;
                 core.cached += 1;
             }
-            unsafe { event_record(left, core.st)? };
+            // SAFETY: `core.st` is a live CUDA stream and `ev_stage` is initialized in `alloc()`.
+            unsafe { core.ev_stage[core.stage_turn].record_raw(core.st)? };
             ti = tj;
         }
         // Phase 4.1.1 Fix #1: synchronize st_ on parallel pinned upload path.

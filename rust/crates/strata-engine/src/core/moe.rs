@@ -8,8 +8,8 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 use strata_cuda::runtime::{
-    event_query, event_record, event_synchronize, memcpy_h2d_async_raw, memcpy_h2d_sync_raw,
-    memset_async_raw, set_device, stream_synchronize, stream_wait_event, CudaStreamRaw,
+    memcpy_h2d_async_raw, memcpy_h2d_sync_raw, memset_async_raw, set_device, stream_synchronize,
+    CudaEvent, CudaStreamRaw,
 };
 use strata_cuda::stage_copy_streaming;
 
@@ -393,7 +393,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
 ) -> Result<bool> {
     let e_row = core.n_embd;
     let t0 = Instant::now();
-    unsafe { event_synchronize(core.ev)? };
+    core.current_ev().synchronize()?;
     core.stats.route_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
     let limit = core.clamp_exp[il];
@@ -624,9 +624,9 @@ fn upload_slots_async_with<FWait, FCopy, FRec, FDrain>(
     mut drain_fn: FDrain,
 ) -> Result<()>
 where
-    FWait: FnMut(*mut c_void) -> Result<()>,
+    FWait: FnMut(&CudaEvent) -> Result<()>,
     FCopy: FnMut(u64, *const u8, usize, *mut c_void) -> Result<()>,
-    FRec: FnMut(*mut c_void, *mut c_void) -> Result<()>,
+    FRec: FnMut(&CudaEvent, *mut c_void) -> Result<()>,
     FDrain: FnMut(*mut c_void) -> Result<()>,
 {
     let n_all = core.layers.len();
@@ -646,7 +646,7 @@ where
     }
     let buf = core.slots_buf;
     if core.slots_ready[buf] {
-        wait_fn(core.ev_slots[buf])?;
+        wait_fn(&core.ev_slots[buf])?;
     }
     let pin_base = core.h_slots_pin[buf];
     let layer_bytes = ne * size_of::<u64>();
@@ -665,7 +665,7 @@ where
                 core.st,
             )?;
         }
-        rec_fn(core.ev_slots[buf], core.st)?;
+        rec_fn(&core.ev_slots[buf], core.st)?;
         Ok(())
     })();
 
@@ -773,19 +773,20 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         let use_async_pin = !core.h_slots_pin[0].is_null()
             && !core.h_slots_pin[1].is_null()
             && core.h_slots_cap >= total
-            && !core.ev_slots[0].is_null()
-            && !core.ev_slots[1].is_null()
+            && !core.ev_slots[0].is_empty()
+            && !core.ev_slots[1].is_empty()
             && !core.st.is_null();
         if use_async_pin {
             upload_slots_async_with(
                 core,
                 first_init,
                 ne,
-                |ev| unsafe { event_synchronize(ev).map_err(Into::into) },
+                |ev| ev.synchronize().map_err(Into::into),
                 |dst, src, bytes, st| unsafe {
                     memcpy_h2d_async_raw(dst, src, bytes, st).map_err(Into::into)
                 },
-                |ev, st| unsafe { event_record(ev, st).map_err(Into::into) },
+                // SAFETY: `st` is a live CUDA stream and `ev` is an initialized `CudaEvent`.
+                |ev, st| unsafe { ev.record_raw(st).map_err(Into::into) },
                 |st| unsafe { stream_synchronize(st).map_err(Into::into) },
             )?;
         } else {
@@ -984,7 +985,7 @@ unsafe fn stage_experts(
     chunk_bytes: usize,
     stage_turn: &mut usize,
     h_stage: [*mut u8; 2],
-    ev_stage: [*mut c_void; 2],
+    ev_stage: [&CudaEvent; 2],
     stream_stage: bool,
     pool: Option<&rayon::ThreadPool>,
     exp_gate: *const u8,
@@ -1006,7 +1007,7 @@ unsafe fn stage_experts(
         *stage_turn ^= 1;
         let h = h_stage[*stage_turn];
         let left = ev_stage[*stage_turn];
-        strata_cuda::runtime::event_synchronize(left)?;
+        left.synchronize()?;
 
         #[derive(Clone, Copy)]
         struct Job {
@@ -1054,7 +1055,7 @@ unsafe fn stage_experts(
             c * d_bytes,
             stream,
         )?;
-        event_record(left, stream)?;
+        left.record_raw(stream)?;
         j0 += c;
     }
     memset_async_raw(
@@ -1150,7 +1151,8 @@ pub fn moe_rows(
             )?;
         }
     }
-    unsafe { event_record(core.ev, core.st)? };
+    // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+    unsafe { core.current_ev().record_raw(core.st)? };
 
     model.moe_shared(core, il, n)?;
 
@@ -1171,15 +1173,18 @@ pub fn moe_rows(
 
     if early {
         let t = Instant::now();
+        // SAFETY: `core.up` is a live CUDA stream and `core.ev_free` is initialized in `alloc()`.
         unsafe {
-            stream_wait_event(core.up, core.ev_free)?;
+            core.ev_free.wait_on_raw(core.up)?;
+        }
+        unsafe {
             let l = &core.layers[il];
             stage_experts(
                 core.stage,
                 core.chunk_bytes,
                 &mut core.stage_turn,
                 core.h_stage,
-                core.ev_stage,
+                [&core.ev_stage[0], &core.ev_stage[1]],
                 stream_stage,
                 core.route_pool.as_ref(),
                 l.exp_gate,
@@ -1192,11 +1197,11 @@ pub fn moe_rows(
                 core.up,
             )?;
             core.staged_il = -1;
-            event_record(core.ev_ahead, core.up)?;
+            core.ev_ahead.record_raw(core.up)?;
         }
         if !core.freeze_experts {
             core.ahead_ms = t.elapsed().as_secs_f64() * 1000.0;
-            core.route_ms = if unsafe { event_query(core.ev)? } {
+            core.route_ms = if core.current_ev().query()? {
                 0.0
             } else {
                 core.ahead_ms
@@ -1205,7 +1210,7 @@ pub fn moe_rows(
     }
 
     let t0 = Instant::now();
-    unsafe { event_synchronize(core.ev)? };
+    core.current_ev().synchronize()?;
     if ahead && !early && !core.freeze_experts {
         core.route_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
@@ -1597,33 +1602,33 @@ pub fn moe_rows(
     }
 
     #[derive(Clone, Copy)]
-    struct CardPtrs {
+    struct CardPtrs<'a> {
         st: strata_cuda::CudaStreamRaw,
         up: strata_cuda::CudaStreamRaw,
-        ev_ahead: strata_cuda::CudaEventRaw,
-        ev_free: strata_cuda::CudaEventRaw,
+        ev_ahead: &'a CudaEvent,
+        ev_free: &'a CudaEvent,
         h_stage: [*mut u8; 2],
-        ev_stage: [strata_cuda::CudaEventRaw; 2],
+        ev_stage: [&'a CudaEvent; 2],
         mmq_ptr: *mut MmqCtx,
         stage_turn_ptr: *mut usize,
         l_exp_gate: *const u8,
         l_exp_up: *const u8,
         l_exp_down: *const u8,
     }
-    unsafe impl Send for CardPtrs {}
-    unsafe impl Sync for CardPtrs {}
+    unsafe impl Send for CardPtrs<'_> {}
+    unsafe impl Sync for CardPtrs<'_> {}
 
-    impl CardPtrs {
+    impl<'a> CardPtrs<'a> {
         #[inline]
         fn unpack(
             self,
         ) -> (
             strata_cuda::CudaStreamRaw,
             strata_cuda::CudaStreamRaw,
-            strata_cuda::CudaEventRaw,
-            strata_cuda::CudaEventRaw,
+            &'a CudaEvent,
+            &'a CudaEvent,
             [*mut u8; 2],
-            [strata_cuda::CudaEventRaw; 2],
+            [&'a CudaEvent; 2],
             *mut MmqCtx,
             *mut usize,
             *const u8,
@@ -1649,10 +1654,10 @@ pub fn moe_rows(
     let c_ptrs = CardPtrs {
         st: core.st,
         up: core.up,
-        ev_ahead: core.ev_ahead,
-        ev_free: core.ev_free,
+        ev_ahead: &core.ev_ahead,
+        ev_free: &core.ev_free,
         h_stage: core.h_stage,
-        ev_stage: core.ev_stage,
+        ev_stage: [&core.ev_stage[0], &core.ev_stage[1]],
         mmq_ptr: core
             .mmq
             .as_mut()
@@ -1893,7 +1898,8 @@ pub fn moe_rows(
             if r as isize == kept {
                 // Already in buffer.
             } else if r == 0 && early {
-                unsafe { stream_wait_event(st, ev_ahead)? };
+                // SAFETY: `st` is a live CUDA stream and `ev_ahead` was recorded on `up`.
+                unsafe { ev_ahead.wait_on_raw(st)? };
             } else if rows > 0 {
                 let pool = if n_cpu > 0 || answer {
                     stage_pool_ref
@@ -1901,8 +1907,9 @@ pub fn moe_rows(
                     worker_pool_ref
                 };
                 if n_round == 1 && stage_overlap {
+                    // SAFETY: `up` and `st` are live CUDA streams and `ev_free`/`ev_ahead` are initialized.
                     unsafe {
-                        stream_wait_event(up, ev_free)?;
+                        ev_free.wait_on_raw(up)?;
                         stage_experts(
                             stage,
                             chunk_bytes,
@@ -1920,8 +1927,8 @@ pub fn moe_rows(
                             &group_slice[g0..g0 + m],
                             up,
                         )?;
-                        event_record(ev_ahead, up)?;
-                        stream_wait_event(st, ev_ahead)?;
+                        ev_ahead.record_raw(up)?;
+                        ev_ahead.wait_on_raw(st)?;
                     }
                 } else {
                     unsafe {
@@ -2093,7 +2100,8 @@ pub fn moe_rows(
                 }
             }
         }
-        unsafe { event_record(ev_free, st)? };
+        // SAFETY: `st` is a live CUDA stream and `ev_free` is initialized.
+        unsafe { ev_free.record_raw(st)? };
         if n_cpu > 0 {
             unsafe { stream_synchronize(st)? };
             Ok((holds_out, Some(Instant::now())))

@@ -3,8 +3,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 use strata_cuda::runtime::{
-    event_record, memcpy_d2d_async_raw, memcpy_d2h_async_raw, set_device, stream_synchronize,
-    OnCard,
+    memcpy_d2d_async_raw, memcpy_d2h_async_raw, set_device, stream_synchronize, OnCard,
 };
 use strata_cuda::CudaGraphExec;
 use strata_host::PolyEngine;
@@ -135,7 +134,8 @@ pub(crate) fn layer(
     if core.batched(il, n) {
         super::moe::moe_rows(core, Some(model), il, n)?;
     } else {
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         model.moe_shared(core, il, n)?;
         if super::moe::moe(core, Some(model), il, n, None)? {
             core.moe_add(n)?;
@@ -382,7 +382,8 @@ pub(crate) fn run(
         if !core.layers[il].moe || core.batched(il, m) {
             return Ok(());
         }
-        unsafe { event_record(core.ev, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
         if replay {
             let key = moe_graph_key(rec, core.in_card_moe);
             launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
@@ -436,7 +437,7 @@ pub(crate) fn run(
             };
             let snap_off = (bits & low_mask).count_ones() as usize * core.rec_n;
             core.snap_at = core.snap + (snap_off * std::mem::size_of::<f32>()) as u64;
-            core.ev = core.ev_row[k];
+            core.ev = k;
             m
         };
 
@@ -480,7 +481,7 @@ pub(crate) fn run(
             if at != 0 {
                 model.shift_rows(core, -at);
             }
-            core.ev = core.ev_row[0];
+            core.ev = 0;
             core.snap_bits = bits;
             core.snap_at = core.snap;
             model.set_loop_pass(0);
@@ -1185,7 +1186,8 @@ pub fn step(
             core.in_card_moe = false;
             super::moe::moe_rows(core, Some(model), il, n)?;
         } else {
-            unsafe { event_record(core.ev, core.st)? };
+            // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+        unsafe { core.current_ev().record_raw(core.st)? };
             let l = &core.layers[il];
             let will_card = unsafe {
                 card && l.full_cached

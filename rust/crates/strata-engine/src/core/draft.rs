@@ -1,10 +1,7 @@
 use std::ffi::c_void;
 
 use anyhow::{bail, Result};
-use strata_cuda::runtime::{
-    event_create_disable_timing, event_record, event_synchronize, memcpy_h2d_async_raw,
-    stream_synchronize, OnCard,
-};
+use strata_cuda::runtime::{memcpy_h2d_async_raw, stream_synchronize, CudaEvent, OnCard};
 use strata_host::PolyEngine;
 
 use super::{EngineCore, K_STAGE_ROWS, Want};
@@ -66,10 +63,10 @@ pub fn draft_input(
     n: usize,
 ) -> Result<u64> {
     let e = core.n_embd;
-    if core.ev_hr.is_null() {
-        core.ev_hr = event_create_disable_timing()?;
+    if core.ev_hr.is_empty() {
+        core.ev_hr = CudaEvent::new_disable_timing()?;
     } else {
-        unsafe { event_synchronize(core.ev_hr)? };
+        core.ev_hr.synchronize()?;
     }
 
     for (t, &tok) in tokens.iter().take(n).enumerate() {
@@ -103,7 +100,8 @@ pub fn draft_input(
             )?;
         }
     }
-    unsafe { event_record(core.ev_hr, core.st)? };
+    // SAFETY: `core.st` is a live CUDA stream and `core.ev_hr` was initialized above.
+    unsafe { core.ev_hr.record_raw(core.st)? };
 
     check_rc(
         unsafe {
@@ -269,7 +267,8 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
         },
         "strata_copy2(draft moe_router)",
     )?;
-    unsafe { event_record(core.ev, core.st)? };
+    // SAFETY: `core.st` is a live CUDA stream and `core.current_ev()` is initialized in `load()`.
+    unsafe { core.current_ev().record_raw(core.st)? };
 
     model.moe_shared(core, n_layer, 1)?;
     core.tok = std::ptr::null();
@@ -344,13 +343,14 @@ pub fn draft(
     }
     let trace_gpu = core.phase43_trace;
     if trace_gpu {
-        if core.ev_draft_t0.is_null() {
-            core.ev_draft_t0 = strata_cuda::runtime::event_create_timed()?;
+        if core.ev_draft_t0.is_empty() {
+            core.ev_draft_t0 = CudaEvent::new_timed()?;
         }
-        if core.ev_draft_t1.is_null() {
-            core.ev_draft_t1 = strata_cuda::runtime::event_create_timed()?;
+        if core.ev_draft_t1.is_empty() {
+            core.ev_draft_t1 = CudaEvent::new_timed()?;
         }
-        unsafe { event_record(core.ev_draft_t0, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t0` is initialized above.
+        unsafe { core.ev_draft_t0.record_raw(core.st)? };
     }
     if !model.draft_step_pick(core, token, i)? {
         model.draft_step(core, token, i)?;
@@ -368,12 +368,12 @@ pub fn draft(
         )?;
     }
     if trace_gpu {
-        unsafe { event_record(core.ev_draft_t1, core.st)? };
+        // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t1` is initialized above.
+        unsafe { core.ev_draft_t1.record_raw(core.st)? };
     }
     unsafe { stream_synchronize(core.st)? };
     if trace_gpu {
-        core.last_draft_gpu_ms =
-            unsafe { strata_cuda::runtime::event_elapsed_time(core.ev_draft_t0, core.ev_draft_t1)? };
+        core.last_draft_gpu_ms = core.ev_draft_t0.elapsed_time(&core.ev_draft_t1)?;
     }
     if i == 0 {
         core.ahead_pos = core.pos;
