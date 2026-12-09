@@ -487,6 +487,17 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                 core.p2_partial_tok_rows += 1;
                 core.p2_partial_tok_miss_hist[row_miss.min(9)] += 1;
             }
+            if super::route_trace::enabled() {
+                super::route_trace::log_moe_token(
+                    core,
+                    model,
+                    il,
+                    at + t,
+                    &ids[..core.n_used],
+                    &w[..core.n_used],
+                    token,
+                );
+            }
         }
 
         if core.opt.tail_skip > 0 {
@@ -1281,6 +1292,10 @@ pub fn moe_rows(
         } else {
             run_route();
         }
+    }
+
+    if super::route_trace::enabled() {
+        super::route_trace::log_moe_prefill(core, il, n, &core.ids[..rr], h_w);
     }
 
     core.count.clear();

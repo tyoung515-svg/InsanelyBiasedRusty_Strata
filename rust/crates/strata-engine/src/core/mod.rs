@@ -8,6 +8,7 @@ pub mod draft;
 pub mod graph;
 pub mod moe;
 pub mod read;
+pub mod route_trace;
 pub mod state;
 pub mod step;
 pub mod vmm;

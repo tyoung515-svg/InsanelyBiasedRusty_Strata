@@ -380,5 +380,14 @@ pub fn draft(
         core.ahead_tok = token;
     }
     let guess = unsafe { *core.h_guess };
+    if super::route_trace::enabled() {
+        super::route_trace::log_draft_step(
+            core,
+            model,
+            i,
+            core.pos + (i as i64) + 1,
+            guess.token,
+        );
+    }
     Ok((guess.token, guess.prob))
 }

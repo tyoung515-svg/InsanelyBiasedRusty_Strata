@@ -437,6 +437,9 @@ pub(crate) fn run(
             let snap_off = (bits & low_mask).count_ones() as usize * core.rec_n;
             core.snap_at = core.snap + (snap_off * std::mem::size_of::<f32>()) as u64;
             core.ev = core.ev_row[k];
+            if super::route_trace::enabled() {
+                super::route_trace::set_row_base(first[k]);
+            }
             m
         };
 
@@ -484,6 +487,9 @@ pub(crate) fn run(
             core.snap_bits = bits;
             core.snap_at = core.snap;
             model.set_loop_pass(0);
+            if super::route_trace::enabled() {
+                super::route_trace::set_row_base(0);
+            }
         };
 
         let mut late_k: isize = -1;
@@ -694,6 +700,14 @@ pub fn eval(
     if n < K_STAGE_ROWS {
         vmm::end_read_with(core, model)?;
     }
+    if super::route_trace::enabled() {
+        let phase = if n >= K_STAGE_ROWS {
+            super::route_trace::PHASE_PREFILL
+        } else {
+            super::route_trace::PHASE_DECODE
+        };
+        super::route_trace::set_step(phase, 0);
+    }
     run(core, model, tokens)?;
     if n >= K_STAGE_ROWS && core.n_swap > 0 && !core.freeze_experts && !core.all_cached() {
         super::cache::follow(core, 1)?;
@@ -812,6 +826,9 @@ pub fn eval(
     }
     core.pos += n as i64;
     core.stats.tokens += n as i64;
+    if super::route_trace::enabled() {
+        super::route_trace::flush();
+    }
     Ok(())
 }
 
@@ -871,6 +888,9 @@ pub fn window(
     core.windowed = true;
     core.snap_bits = core.snap_tokens(t);
     core.snap_at = core.snap;
+    if super::route_trace::enabled() {
+        super::route_trace::set_step(super::route_trace::PHASE_WINDOW, 0);
+    }
     let run_res = run(core, model, tokens);
     core.windowed = false;
     core.snap_bits = 0;
@@ -957,6 +977,9 @@ pub fn window(
     }
     core.recorded = core.recorded || recorded;
     core.win = t;
+    if super::route_trace::enabled() {
+        super::route_trace::flush();
+    }
     Ok(())
 }
 

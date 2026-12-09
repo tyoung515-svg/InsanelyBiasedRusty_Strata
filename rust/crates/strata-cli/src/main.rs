@@ -7,6 +7,7 @@ use strata_cli::check::run_check;
 use strata_cli::dflash::run_convert_dflash;
 use strata_cli::inspect::run_inspect;
 use strata_cli::profile::{run_profile_inspect, run_profile_merge};
+use strata_cli::route_replay::run_route_replay;
 
 #[derive(Parser)]
 #[command(name = "strata-cli", version, about = "Native Rust CLI tools for UnbiasedStrata")]
@@ -103,6 +104,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Replay a STRATA_POLY_ROUTE_TRACE binary trace against cache and prefetch policies (pure Rust, GPU-free).
+    RouteReplay {
+        /// Path to the binary route trace produced by STRATA_POLY_ROUTE_TRACE.
+        path: PathBuf,
+        /// Override total expert cache slot count (defaults to trace header total_slots).
+        #[arg(long)]
+        slots: Option<usize>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -123,6 +136,7 @@ async fn main() -> Result<()> {
             out,
             weights,
         } => run_profile_merge(&inputs, &out, weights.as_deref()),
+        Commands::RouteReplay { path, slots, json } => run_route_replay(&path, slots, json),
         Commands::BenchHttp {
             url,
             model,
