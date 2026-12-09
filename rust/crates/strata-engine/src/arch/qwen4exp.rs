@@ -2405,12 +2405,10 @@ impl Qwen4Exp {
         if !full_cached || card == 0 {
             return Ok(false);
         }
-        debug_assert!(
-            core.h_slots.len() >= (il + 1) * core.n_expert
-                && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                    == core.layers[il].slot[..core.n_expert],
-            "draft_moe_card(il={il}): d_slots row was not uploaded after last slot change"
-        );
+        let table = core
+            .slots
+            .verify_layer_committed(il, full_cached, &core.layers[il].slot)?
+            as *const *const c_void;
         let gu_ok = unsafe { strata_native_mmvq_ids_supported(gu_type as i32) > 0 };
         let d_ok = unsafe { strata_native_mmvq_ids_supported(d_type as i32) > 0 };
         if !gu_ok || !d_ok || !self.route_card(core, il, n, core.d_ids, core.d_wts)? {
@@ -2419,8 +2417,6 @@ impl Qwen4Exp {
         }
         core.layers[il].card = 1;
         let rr = (n * core.n_used) as i32;
-        let table = (core.d_slots + (il * core.n_expert * std::mem::size_of::<u64>()) as u64)
-            as *const *const c_void;
         let gate_up = StrataMmvqIds {
             table,
             ids: core.d_ids as *const i32,
@@ -3400,7 +3396,7 @@ impl ArchModel for Qwen4Exp {
                     .is_some_and(|g| core.graph_valid(g))
                 {
                     let h_in = if i == 0 { core.hn } else { own };
-                    let g = core.record_site(0, |core| {
+                    let mut g = core.record_site(0, |core| {
                         check_rc(
                             unsafe {
                                 strata_rms_norm(
@@ -3553,6 +3549,9 @@ impl ArchModel for Qwen4Exp {
 
                         self.run_draft_head_and_pick(core)
                     })?;
+                    if use_card && core.layers[n_layer].full_cached && core.layers[n_layer].card == 1 {
+                        g.set_slot_deps(vec![(n_layer, core.slots.uploaded_gen(n_layer))]);
+                    }
                     self.draft_graphs.insert(gkey, g);
                 }
                 Ok(())

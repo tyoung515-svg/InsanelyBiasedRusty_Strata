@@ -24,8 +24,8 @@ use crate::kernels::{
 };
 
 use super::{
-    Dev, EngineCore, RunSpan, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS, K_SUM_ROWS,
-    K_TAIL_BYTES,
+    Dev, EngineCore, InFlight, RunSpan, SlotPinBuf, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS,
+    K_SUM_ROWS, K_TAIL_BYTES,
 };
 
 #[inline]
@@ -962,17 +962,16 @@ where
     Ok(any_host)
 }
 
-fn upload_slots_async_with<FWait, FCopy, FRec, FDrain>(
+fn upload_slots_async_with<FReclaim, FCopy, FRec, FDrain>(
     core: &mut EngineCore,
-    first_init: bool,
     ne: usize,
-    mut wait_fn: FWait,
-    mut copy_fn: FCopy,
-    mut rec_fn: FRec,
-    mut drain_fn: FDrain,
+    reclaim_fn: FReclaim,
+    copy_fn: FCopy,
+    rec_fn: FRec,
+    drain_fn: FDrain,
 ) -> Result<()>
 where
-    FWait: FnMut(&CudaEvent) -> Result<()>,
+    FReclaim: FnMut(InFlight<SlotPinBuf>) -> Result<(SlotPinBuf, CudaEvent)>,
     FCopy: FnMut(u64, *const u8, usize, *mut c_void) -> Result<()>,
     FRec: FnMut(&CudaEvent, *mut c_void) -> Result<()>,
     FDrain: FnMut(*mut c_void) -> Result<()>,
@@ -984,117 +983,58 @@ where
         if !l.moe || !l.full_cached || l.slot.is_empty() {
             continue;
         }
-        let base = il * ne;
-        if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+        if core.slots.layer_needs_upload(il, l.full_cached, &l.slot, ne) {
             dirty.push(il);
         }
     }
     if dirty.is_empty() {
         return Ok(());
     }
-    let buf = core.slots_buf;
-    if core.slots_ready[buf] {
-        wait_fn(&core.ev_slots[buf])?;
-    }
-    let pin_base = core.h_slots_pin[buf];
-    let layer_bytes = ne * size_of::<u64>();
-    let submit_res: Result<()> = (|| {
-        for &il in &dirty {
-            let l = &core.layers[il];
-            let base = il * ne;
-            let byte_off = (base * size_of::<u64>()) as u64;
-            unsafe {
-                std::ptr::copy_nonoverlapping(l.slot.as_ptr(), pin_base.add(base), ne);
-            }
-            copy_fn(
-                core.d_slots + byte_off,
-                unsafe { pin_base.add(base).cast::<u8>() },
-                layer_bytes,
-                core.st,
-            )?;
-        }
-        rec_fn(&core.ev_slots[buf], core.st)?;
-        Ok(())
-    })();
-
-    match submit_res {
-        Ok(()) => {
-            for &il in &dirty {
-                let base = il * ne;
-                core.h_slots[base..base + ne].copy_from_slice(&core.layers[il].slot[..ne]);
-            }
-            core.slots_ready[buf] = true;
-            core.slots_buf ^= 1;
-            Ok(())
-        }
-        Err(err) => {
-            core.h_slots.clear();
-            if let Err(drain_err) = drain_fn(core.st) {
-                let msg = format!(
-                    "slot table upload failed ({err}) and stream drain failed ({drain_err})"
-                );
+    match core.slots.upload_dirty_async_with(
+        &dirty,
+        &core.layers,
+        ne,
+        core.st,
+        reclaim_fn,
+        copy_fn,
+        rec_fn,
+        drain_fn,
+    ) {
+        Ok(()) => Ok(()),
+        Err((err, should_poison)) => {
+            if should_poison {
+                let msg = err.to_string();
                 core.poison(msg.clone());
                 return Err(anyhow::anyhow!("engine poisoned: {msg}"));
             }
-            core.slots_ready[buf] = false;
             Err(err)
         }
     }
 }
 
-fn upload_slots_sync_with<FSync>(core: &mut EngineCore, ne: usize, mut sync_fn: FSync) -> Result<()>
+fn upload_slots_sync_with<FSync>(core: &mut EngineCore, ne: usize, sync_fn: FSync) -> Result<()>
 where
     FSync: FnMut(u64, *const u8, usize) -> Result<()>,
 {
-    let n_all = core.layers.len();
-    let total = n_all * ne;
-    let mut staged = if core.h_slots.len() == total {
-        core.h_slots.clone()
-    } else {
-        vec![0u64; total]
-    };
-    for il in 0..n_all {
-        let l = &core.layers[il];
-        if l.moe && l.full_cached && !l.slot.is_empty() {
-            staged[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
-        }
-    }
-    match sync_fn(
-        core.d_slots,
-        staged.as_ptr().cast::<u8>(),
-        staged.len() * size_of::<u64>(),
-    ) {
-        Ok(()) => {
-            core.h_slots = staged;
-            Ok(())
-        }
-        Err(err) => {
-            core.h_slots.clear();
-            Err(err)
-        }
-    }
+    core.slots.upload_sync_with(&core.layers, ne, sync_fn)
 }
 
 pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
     core.check_poisoned()?;
-    if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
+    if core.slots.d_slots() == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
         return Ok(false);
     }
     debug_assert!(!core.recording);
     let n_all = core.layers.len();
     let ne = core.n_expert;
     let total = n_all * ne;
-    let first_init = core.h_slots.len() != total;
-    if first_init {
-        core.h_slots.clear();
-        core.h_slots.resize(total, 0);
-    }
     let mut any_full = false;
     let mut any_dirty = false;
     for il in 0..n_all {
         let l = &mut core.layers[il];
         if !l.moe || l.slot.is_empty() {
             l.full_cached = false;
+            core.slots.invalidate_layer(il);
             continue;
         }
         let mut full = true;
@@ -1107,29 +1047,23 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         l.full_cached = full;
         if full {
             any_full = true;
-            // Only `full_cached` layers ever read `d_slots` (`moe_card_with` / `draft_moe_card`).
-            let base = il * ne;
-            if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
+            if core.slots.layer_needs_upload(il, true, &l.slot, ne) {
                 any_dirty = true;
             }
+        } else {
+            core.slots.invalidate_layer(il);
         }
     }
     if !any_full {
         return Ok(false);
     }
     if any_dirty {
-        let use_async_pin = !core.h_slots_pin[0].is_null()
-            && !core.h_slots_pin[1].is_null()
-            && core.h_slots_cap >= total
-            && !core.ev_slots[0].is_empty()
-            && !core.ev_slots[1].is_empty()
-            && !core.st.is_null();
+        let use_async_pin = core.slots.has_async_pins(total) && !core.st.is_null();
         if use_async_pin {
             upload_slots_async_with(
                 core,
-                first_init,
                 ne,
-                |ev| ev.synchronize().map_err(Into::into),
+                |inf| inf.reclaim_with_event(),
                 |dst, src, bytes, st| unsafe {
                     memcpy_h2d_async_raw(dst, src, bytes, st).map_err(Into::into)
                 },
@@ -1159,12 +1093,10 @@ pub fn moe_card_with(
     if !full_cached || card == 0 {
         return Ok(false);
     }
-    debug_assert!(
-        core.h_slots.len() >= (il + 1) * core.n_expert
-            && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                == core.layers[il].slot[..core.n_expert],
-        "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
-    );
+    let table = core
+        .slots
+        .verify_layer_committed(il, full_cached, &core.layers[il].slot)?
+        as *const *const c_void;
     let gu_ok = check_bool(
         unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
         "strata_native_mmvq_ids_supported",
@@ -1179,8 +1111,6 @@ pub fn moe_card_with(
     }
     core.layers[il].card = 1;
     let rr = (n * core.n_used) as i32;
-    let table =
-        (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
     let gate_up = StrataMmvqIds {
         table,
         ids: core.d_ids as *const i32,
@@ -2636,7 +2566,7 @@ mod tests {
         );
     }
 
-    fn make_slot_test_core(tag: &str) -> (EngineCore, Vec<u64>, Vec<u64>) {
+    fn make_slot_test_core(tag: &str) -> EngineCore {
         use crate::core::{EngineOptions, Layer};
         use strata_ple::Shards;
 
@@ -2661,7 +2591,6 @@ mod tests {
             crate::kernels::verify_kernels_runtime().unwrap(),
         );
         core.n_expert = 2;
-        core.d_slots = 0x1000;
         core.layers = vec![
             Layer {
                 moe: true,
@@ -2676,26 +2605,20 @@ mod tests {
                 ..Layer::default()
             },
         ];
-        let mut pin0 = vec![0u64; 4];
-        let mut pin1 = vec![0u64; 4];
-        core.h_slots_pin = [pin0.as_mut_ptr(), pin1.as_mut_ptr()];
-        core.h_slots_cap = 4;
-        core.h_slots = vec![0u64; 4];
-        core.slots_buf = 0;
-        core.slots_ready = [false, false];
-        (core, pin0, pin1)
+        core.slots
+            .init_synthetic(2, 2, 0x1000, vec![0u64; 4], vec![0u64; 4]);
+        core
     }
 
     #[test]
     fn slot_upload_async_second_row_failure_drains_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("row2");
+        let mut core = make_slot_test_core("row2");
         let mut copies = 0usize;
         let mut drained = false;
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| {
                 copies += 1;
                 if copies == 2 {
@@ -2713,19 +2636,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("2nd row copy failure"));
         assert!(drained, "submitting stream must be drained on partial failure");
-        assert!(core.h_slots.is_empty(), "shadow must be invalidated on failure");
-        assert!(!core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 0);
+        assert!(core.slots.h_slots().is_empty(), "shadow must be invalidated on failure");
+        assert_eq!(core.slots.uploaded_gen(0), 0);
+        assert_eq!(core.slots.uploaded_gen(1), 0);
+        assert!(!core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 0);
         assert!(core.poisoned.is_none());
 
-        // Retry after failure must upload both rows and publish shadow.
-        core.h_slots.resize(4, 0);
+        // Retry after failure must upload both rows, publish shadow, and bump per-layer uploaded_gen.
         let mut retry_copies = 0usize;
         upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| {
                 retry_copies += 1;
                 Ok(())
@@ -2735,20 +2658,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retry_copies, 2);
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
-        assert!(core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 1);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.uploaded_gen(1) > 0);
+        assert!(core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 1);
+        assert!(core.slots.verify_layer_committed(0, true, &core.layers[0].slot).is_ok());
     }
 
     #[test]
     fn slot_upload_async_event_record_failure_drains_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("evrec");
+        let mut core = make_slot_test_core("evrec");
         let mut drained = false;
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| Ok(()),
             |_, _| anyhow::bail!("simulated event_record failure"),
             |_| {
@@ -2759,34 +2684,33 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("event_record failure"));
         assert!(drained);
-        assert!(core.h_slots.is_empty());
-        assert!(!core.slots_ready[0]);
+        assert!(core.slots.h_slots().is_empty());
+        assert_eq!(core.slots.uploaded_gen(0), 0);
+        assert!(!core.slots.is_slot_in_flight(0));
         assert!(core.poisoned.is_none());
 
-        core.h_slots.resize(4, 0);
         upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| Ok(()),
             |_, _| Ok(()),
             |_| Ok(()),
         )
         .unwrap();
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
-        assert!(core.slots_ready[0]);
-        assert_eq!(core.slots_buf, 1);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.is_slot_in_flight(0));
+        assert_eq!(core.slots.cur_buf(), 1);
     }
 
     #[test]
     fn slot_upload_async_drain_failure_poisons_engine() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("drainfail");
+        let mut core = make_slot_test_core("drainfail");
         let err = upload_slots_async_with(
             &mut core,
-            true,
             2,
-            |_| Ok(()),
+            |inf| inf.reclaim_with_event(),
             |_, _, _, _| anyhow::bail!("copy boom"),
             |_, _| Ok(()),
             |_| anyhow::bail!("drain boom"),
@@ -2800,20 +2724,49 @@ mod tests {
 
     #[test]
     fn slot_upload_sync_failure_invalidates_shadow_and_retries() {
-        let (mut core, _pin0, _pin1) = make_slot_test_core("sync");
+        let mut core = make_slot_test_core("sync");
         let err = upload_slots_sync_with(&mut core, 2, |_, _, _| {
             anyhow::bail!("simulated sync h2d failure")
         })
         .unwrap_err();
         assert!(err.to_string().contains("sync h2d failure"));
-        assert!(core.h_slots.is_empty());
+        assert!(core.slots.h_slots().is_empty());
+        assert_eq!(core.slots.uploaded_gen(0), 0);
 
         upload_slots_sync_with(&mut core, 2, |_, _, bytes| {
             assert_eq!(bytes, 4 * size_of::<u64>());
             Ok(())
         })
         .unwrap();
-        assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
+        assert_eq!(core.slots.h_slots(), &[0x1100, 0x1200, 0x2100, 0x2200]);
+        assert!(core.slots.uploaded_gen(0) > 0);
+        assert!(core.slots.uploaded_gen(1) > 0);
+    }
+
+    #[test]
+    fn inflight_reclaim_returns_owned_buffer_and_uploaded_gen_guards_replay() {
+        let buf = SlotPinBuf::Host(vec![0xAA, 0xBB]);
+        let inf = InFlight::new(buf, CudaEvent::empty());
+        // Calling reclaim on empty CudaEvent fails cleanly without panicking;
+        // check InFlight::new + SlotTable uploaded_gen graph invalidation.
+        assert!(inf.reclaim().is_err());
+
+        let mut core = make_slot_test_core("gen_replay");
+        upload_slots_sync_with(&mut core, 2, |_, _, _| Ok(())).unwrap();
+        let gen0 = core.slots.uploaded_gen(0);
+        assert!(gen0 > 0);
+        assert!(core.slots.deps_valid(&[(0, gen0)], &core.layers));
+
+        // Mutating layer 0's slot invalidates deps_valid even before re-upload.
+        core.layers[0].slot[0] = 0x9999;
+        assert!(!core.slots.deps_valid(&[(0, gen0)], &core.layers));
+
+        // Re-uploading bumps layer 0's uploaded_gen, rejecting stale `gen0` graph deps.
+        upload_slots_sync_with(&mut core, 2, |_, _, _| Ok(())).unwrap();
+        let gen1 = core.slots.uploaded_gen(0);
+        assert!(gen1 > gen0);
+        assert!(!core.slots.deps_valid(&[(0, gen0)], &core.layers));
+        assert!(core.slots.deps_valid(&[(0, gen1)], &core.layers));
     }
 
     #[test]

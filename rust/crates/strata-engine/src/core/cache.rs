@@ -242,6 +242,7 @@ pub fn fill_expert_cache(core: &mut EngineCore) -> Result<()> {
         a.il.cmp(&b.il).then_with(|| a.e.cmp(&b.e))
     });
 
+    core.slots.invalidate_all();
     for c in taken {
         let s = core.exp + core.exp_at as u64;
         core.exp_at += c.bytes;
@@ -489,6 +490,7 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
             let e = s.e.load(Ordering::Relaxed);
             let slot = s.slot.load(Ordering::Relaxed);
             core.layers[il].slot[e] = slot;
+            core.slots.invalidate_layer(il);
             core.coming[il * ne + e] = 0;
             s.at.store(SWAP_FREE, Ordering::Release);
             core.stats.swapped_experts += 1;
@@ -642,6 +644,7 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         };
         let given = core.layers[pout.il as usize].slot[pout.e];
         core.layers[pout.il as usize].slot[pout.e] = 0;
+        core.slots.invalidate_layer(pout.il as usize);
         core.staged_il = -1;
         core.coming[pin.il as usize * ne + pin.e] = 1;
 
@@ -766,9 +769,12 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             }
             core.layers[x.il].slot[x.e] = to;
             core.layers[dst_cand.il].slot[dst_cand.e] = 0;
+            core.slots.invalidate_layer(x.il);
+            core.slots.invalidate_layer(dst_cand.il);
             *k += 1;
         } else {
             core.layers[x.il].slot[x.e] = 0;
+            core.slots.invalidate_layer(x.il);
         }
         core.cached -= 1;
     }
@@ -974,6 +980,7 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
                     memcpy_h2d_async_raw(s, h.add(off[k]), eb, core.st)?;
                 }
                 l.slot[c.e] = s;
+                core.slots.invalidate_layer(c.il);
                 core.cached += 1;
             }
             // SAFETY: `core.st` is a live CUDA stream and `ev_stage` is initialized in `alloc()`.
@@ -1006,6 +1013,7 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
                 core.h2d(s + (2 * gu_bytes) as u64, exp_down.add(c.e * d_bytes), d_bytes)?;
             }
             core.layers[c.il].slot[c.e] = s;
+            core.slots.invalidate_layer(c.il);
             core.cached += 1;
         }
         // Phase 4.1.1 Fix #1: synchronize st_ on synchronous fallback h2d() loop too.
@@ -1043,6 +1051,7 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
     for l in &mut core.layers {
         l.slot.fill(0);
     }
+    core.slots.invalidate_all();
     core.staged_il = -1;
     core.cached = 0;
     core.exp_at = 0;

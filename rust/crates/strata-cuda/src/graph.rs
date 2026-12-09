@@ -102,6 +102,7 @@ pub struct CudaGraphExec {
     device: i32,
     vmm_gen: u64,
     vmm_stamp: VmmStamp,
+    slot_deps: Vec<(usize, u64)>,
 }
 
 unsafe impl Send for CudaGraphExec {}
@@ -126,6 +127,14 @@ impl CudaGraphExec {
 
     pub fn set_vmm_stamp(&mut self, stamp: VmmStamp) {
         self.vmm_stamp = stamp;
+    }
+
+    pub fn slot_deps(&self) -> &[(usize, u64)] {
+        &self.slot_deps
+    }
+
+    pub fn set_slot_deps(&mut self, deps: Vec<(usize, u64)>) {
+        self.slot_deps = deps;
     }
 
     pub fn as_raw(&self) -> *mut c_void {
@@ -218,5 +227,6 @@ where
         device,
         vmm_gen: 0,
         vmm_stamp: VmmStamp::default(),
+        slot_deps: Vec::new(),
     })
 }

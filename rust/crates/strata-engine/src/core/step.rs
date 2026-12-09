@@ -36,8 +36,7 @@ fn launch_replayed_vec(
     key: usize,
     mut work: impl FnMut(&mut EngineCore, &mut dyn ArchModel) -> Result<()>,
 ) -> Result<()> {
-    let vmm_state = core.vmm_state;
-    let missing = {
+    {
         let l = &mut core.layers[il];
         let v = match kind {
             GraphVecKind::Heads => &mut l.heads,
@@ -48,7 +47,16 @@ fn launch_replayed_vec(
         if v.len() <= key {
             v.resize_with(key + 1, || None);
         }
-        !v[key].as_ref().is_some_and(|g| g.vmm_stamp().matches(&vmm_state))
+    }
+    let missing = {
+        let l = &core.layers[il];
+        let v = match kind {
+            GraphVecKind::Heads => &l.heads,
+            GraphVecKind::Shared => &l.shared,
+            GraphVecKind::Tail => &l.tail,
+            GraphVecKind::CardMoe => &l.card_moe,
+        };
+        v[key].as_ref().map_or(true, |g| !core.graph_valid(g) || core.is_poisoned())
     };
     if missing {
         let site = match kind {
@@ -57,7 +65,10 @@ fn launch_replayed_vec(
             GraphVecKind::Tail => 3,
             GraphVecKind::CardMoe => 4,
         };
-        let g = super::graph::record_site(core, site, |c| work(c, model))?;
+        let mut g = super::graph::record_site(core, site, |c| work(c, model))?;
+        if matches!(kind, GraphVecKind::CardMoe) {
+            g.set_slot_deps(vec![(il, core.slots.uploaded_gen(il))]);
+        }
         let l = &mut core.layers[il];
         let v = match kind {
             GraphVecKind::Heads => &mut l.heads,
@@ -586,7 +597,7 @@ pub(crate) fn run(
                     key.push(model.head_key(core, sched[k].il, n) as i32);
                 }
                 if !core.passes.get(&key).is_some_and(|g| core.graph_valid(g)) {
-                    let g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
+                    let mut g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
                         for k in si..sj {
                             let st = sched[k];
                             if st.pass_start {
@@ -607,6 +618,14 @@ pub(crate) fn run(
                         }
                         Ok(())
                     })?;
+                    let slot_deps: Vec<(usize, u64)> = (si..sj)
+                        .filter(|&k| {
+                            let l = &core.layers[sched[k].il];
+                            l.moe && l.full_cached && l.card == 1
+                        })
+                        .map(|k| (sched[k].il, core.slots.uploaded_gen(sched[k].il)))
+                        .collect();
+                    g.set_slot_deps(slot_deps);
                     core.passes.insert(key.clone(), g);
                 }
                 if let Some(g) = core.passes.get(&key) {

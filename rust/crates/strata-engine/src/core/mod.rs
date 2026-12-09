@@ -8,9 +8,11 @@ pub mod draft;
 pub mod graph;
 pub mod moe;
 pub mod read;
+pub mod slots;
 pub mod state;
 pub mod step;
 pub mod vmm;
+pub use slots::{InFlight, SlotPinBuf, SlotTable};
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
@@ -908,13 +910,7 @@ pub struct EngineCore {
     pub d_ids: u64,
     pub d_wts: u64,
     pub h_ids: *mut i32,
-    pub d_slots: u64,
-    pub h_slots: Vec<u64>,
-    pub h_slots_pin: [*mut u64; 2],
-    pub h_slots_cap: usize,
-    pub ev_slots: [CudaEvent; 2],
-    pub slots_buf: usize,
-    pub slots_ready: [bool; 2],
+    pub slots: SlotTable,
     pub ev_draft_t0: CudaEvent,
     pub ev_draft_t1: CudaEvent,
     pub last_draft_gpu_ms: f32,
@@ -1197,13 +1193,7 @@ impl EngineCore {
             d_ids: 0,
             d_wts: 0,
             h_ids: std::ptr::null_mut(),
-            d_slots: 0,
-            h_slots: Vec::new(),
-            h_slots_pin: [std::ptr::null_mut(); 2],
-            h_slots_cap: 0,
-            ev_slots: [CudaEvent::empty(), CudaEvent::empty()],
-            slots_buf: 0,
-            slots_ready: [false; 2],
+            slots: SlotTable::new(),
             ev_draft_t0: CudaEvent::empty(),
             ev_draft_t1: CudaEvent::empty(),
             last_draft_gpu_ms: 0.0,
@@ -2014,20 +2004,7 @@ impl EngineCore {
             self.h_ids = self
                 .hmalloc(rr * std::mem::size_of::<i32>(), "pinned memory")?
                 .cast();
-            let slots_total = self.layers.len() * self.n_expert;
-            let slots_bytes = slots_total * std::mem::size_of::<u64>();
-            self.d_slots = self.dmalloc(slots_bytes, "scratch")?;
-            if slots_total > 0 {
-                self.h_slots_pin[0] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
-                self.h_slots_pin[1] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
-                self.h_slots_cap = slots_total;
-                self.ev_slots = [
-                    CudaEvent::new_disable_timing()?,
-                    CudaEvent::new_disable_timing()?,
-                ];
-                self.slots_buf = 0;
-                self.slots_ready = [false; 2];
-            }
+            self.slots.init_cuda(self.layers.len(), self.n_expert)?;
             self.tab_dev = self.dmalloc(tab, "scratch")?;
             self.h_tab = self.hmalloc(tab, "pinned memory")?.cast();
             // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
@@ -2704,7 +2681,9 @@ impl EngineCore {
 
     #[inline]
     pub fn graph_valid(&self, g: &CudaGraphExec) -> bool {
-        !self.is_poisoned() && g.vmm_stamp().matches(&self.vmm_state)
+        !self.is_poisoned()
+            && g.vmm_stamp().matches(&self.vmm_state)
+            && self.slots.deps_valid(g.slot_deps(), &self.layers)
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
@@ -2946,7 +2925,7 @@ impl Drop for EngineCore {
         self.ev_out = [CudaEvent::empty(), CudaEvent::empty()];
         self.ev_hr = CudaEvent::empty();
         self.follow_fence = CudaEvent::empty();
-        self.ev_slots = [CudaEvent::empty(), CudaEvent::empty()];
+        self.slots.clear();
         self.ev_draft_t0 = CudaEvent::empty();
         self.ev_draft_t1 = CudaEvent::empty();
         self.swap_slots = Arc::new(Vec::new());
