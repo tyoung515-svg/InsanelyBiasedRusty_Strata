@@ -157,57 +157,29 @@ pub fn runtime_version() -> Result<i32> {
     Ok(ver)
 }
 
-/// Returns the Windows `HMODULE` of the dynamically imported `cudart64_*.dll` for the current
-/// executable (0 if statically linked or not found), or `1` on non-Windows targets.
+/// Returns the Windows `HMODULE` of the loaded `cudart64_<major>.dll` (after ensuring `cudart` is
+/// initialized via `cudaRuntimeGetVersion`), or `1` on non-Windows targets.
 pub fn cudart_module_handle() -> u64 {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW};
-        unsafe {
-            let self_mod = GetModuleHandleW(std::ptr::null());
-            if self_mod.is_null() {
-                return 0;
-            }
-            let base = self_mod as *const u8;
-            // IMAGE_DOS_HEADER: e_magic == "MZ" (0x5A4D), e_lfanew at offset 0x3C
-            if *(base as *const u16) != 0x5A4D {
-                return 0;
-            }
-            let lfanew = *(base.add(0x3C) as *const i32);
-            if lfanew <= 0 {
-                return 0;
-            }
-            let nt = base.add(lfanew as usize);
-            // IMAGE_NT_HEADERS64: Signature == "PE\0\0" (0x00004550), OptionalHeader.Magic == 0x20B
-            if *(nt as *const u32) != 0x0000_4550 {
-                return 0;
-            }
-            if *(nt.add(24) as *const u16) != 0x020B {
-                return 0;
-            }
-            // DataDirectory[1] (IMAGE_DIRECTORY_ENTRY_IMPORT) at nt + 24 + 112 + 8 = nt + 144
-            let import_rva = *(nt.add(144) as *const u32);
-            let import_size = *(nt.add(148) as *const u32);
-            if import_rva == 0 || import_size == 0 {
-                return 0;
-            }
-            let mut desc = base.add(import_rva as usize);
-            loop {
-                // IMAGE_IMPORT_DESCRIPTOR is 20 bytes; Name RVA is at offset 12
-                let name_rva = *(desc.add(12) as *const u32);
-                if name_rva == 0 {
-                    break;
-                }
-                let name_ptr = base.add(name_rva as usize) as *const c_char;
-                let name_bytes = CStr::from_ptr(name_ptr).to_bytes();
-                if name_bytes.len() >= 9 && name_bytes[..9].eq_ignore_ascii_case(b"cudart64_") {
-                    let h = GetModuleHandleA(name_ptr.cast());
+        use std::ffi::CString;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        let Ok(ver) = runtime_version() else {
+            return 0;
+        };
+        let major = ver / 1000;
+        if major <= 0 {
+            return 0;
+        }
+        for name in [format!("cudart64_{major}.dll"), format!("cudart64_{major}0.dll")] {
+            if let Ok(cstr) = CString::new(name) {
+                let h = unsafe { GetModuleHandleA(cstr.as_ptr().cast()) };
+                if !h.is_null() {
                     return h as usize as u64;
                 }
-                desc = desc.add(20);
             }
-            0
         }
+        0
     }
     #[cfg(not(windows))]
     {

@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -58,37 +59,17 @@ static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, 
 static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t size");
 
 #ifdef _WIN32
-static bool starts_with_ci(const char* s, const char* prefix) noexcept {
-    if (!s || !prefix) return false;
-    while (*prefix) {
-        char a = *s++;
-        char b = *prefix++;
-        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-        if (a != b) return false;
+static uint64_t find_loaded_cudart_hmodule(int cudart_ver) noexcept {
+    const int major = cudart_ver / 1000;
+    if (major <= 0) return 0;
+    char name[64];
+    std::snprintf(name, sizeof(name), "cudart64_%d.dll", major);
+    HMODULE h = GetModuleHandleA(name);
+    if (!h) {
+        std::snprintf(name, sizeof(name), "cudart64_%d0.dll", major);
+        h = GetModuleHandleA(name);
     }
-    return true;
-}
-
-static uint64_t find_imported_cudart_hmodule(HMODULE self) noexcept {
-    if (!self) return 0;
-    const auto* base = reinterpret_cast<const uint8_t*>(self);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (dir.VirtualAddress == 0 || dir.Size == 0) return 0;
-    const auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
-    while (imp->Name != 0) {
-        const char* name = reinterpret_cast<const char*>(base + imp->Name);
-        if (starts_with_ci(name, "cudart64_")) {
-            HMODULE h = GetModuleHandleA(name);
-            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
-        }
-        ++imp;
-    }
-    return 0;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
 }
 #endif
 
@@ -152,12 +133,7 @@ int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out) {
         }
         out->cudart_version = ver;
 #ifdef _WIN32
-        HMODULE self = nullptr;
-        GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(&strata_kernels_runtime_info),
-            &self);
-        out->cudart_module_handle = find_imported_cudart_hmodule(self);
+        out->cudart_module_handle = find_loaded_cudart_hmodule(ver);
         out->dual_dll_detected = (GetModuleHandleA("strata_poly_core.dll") != nullptr) ? 1 : 0;
 #else
         out->cudart_module_handle = 1;

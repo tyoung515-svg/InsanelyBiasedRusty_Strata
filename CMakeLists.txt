@@ -2179,8 +2179,11 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   if(WIN32 AND STRATA_PORTABLE AND STRATA_ENABLE_CUDA AND DEFINED CUDAToolkit_BIN_DIR)
     file(GLOB _strata_portable_cuda_dlls
       "${CUDAToolkit_BIN_DIR}/cudart64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/x64/cudart64_*.dll"
       "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
-      "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll")
+      "${CUDAToolkit_BIN_DIR}/x64/cublas64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll"
+      "${CUDAToolkit_BIN_DIR}/x64/cublasLt64_*.dll")
     foreach(_cuda_dll IN LISTS _strata_portable_cuda_dlls)
       add_custom_command(TARGET strata_kernels_abi POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_cuda_dll}" "$<TARGET_FILE_DIR:strata_kernels_abi>"
