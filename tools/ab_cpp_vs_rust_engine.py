@@ -323,6 +323,33 @@ def main() -> int:
                 ],
                 True,
             ),
+            (
+                "cpu_short_mtp_w8",
+                [
+                    "--model", args.model, "--kv", "q8_0", "--max-context", "1024",
+                    "--tokens", short_tokens, "--max-new", str(args.max_new_parity),
+                    "--lookup", "0", "--no-gpu-experts",
+                ],
+                False,
+            ),
+            (
+                "gpu_1k_mtp_w8",
+                [
+                    "--model", args.model, "--kv", "q8_0", "--max-context", "2048",
+                    "--tokens", f"@{prompts['1k']}", "--max-new", str(args.max_new_parity),
+                    "--lookup", "0",
+                ],
+                True,
+            ),
+            (
+                "gpu_4k_mtp_w8",
+                [
+                    "--model", args.model, "--kv", "q8_0", "--max-context", "6144",
+                    "--tokens", f"@{prompts['4k']}", "--max-new", str(args.max_new_parity),
+                    "--lookup", "0",
+                ],
+                True,
+            ),
         ]
 
         for name, cmd_args, check_residency in parity_cases:
@@ -335,6 +362,8 @@ def main() -> int:
             residency_ok = (
                 not check_residency or c_rec["cached_experts"] == r_rec["cached_experts"]
             )
+            is_w8 = name.endswith("_w8")
+            drafted_ok = (not is_w8) or ((c_rec["acc_tot"] or 0) > 0 and (r_rec["acc_tot"] or 0) > 0)
             entry = {
                 "name": name,
                 "n_tokens": len(c_toks),
@@ -344,16 +373,30 @@ def main() -> int:
                 "rust_cached_experts": r_rec["cached_experts"],
                 "cpp_vram_free_mib": c_rec["vram_free_mib"],
                 "rust_vram_free_mib": r_rec["vram_free_mib"],
+                "cpp_acc_ok": c_rec["acc_ok"],
+                "cpp_acc_tot": c_rec["acc_tot"],
+                "rust_acc_ok": r_rec["acc_ok"],
+                "rust_acc_tot": r_rec["acc_tot"],
                 "residency_ok": residency_ok,
+                "drafted_ok": drafted_ok,
             }
             results["parity"].append(entry)
-            status = "PASS" if (exact and residency_ok) else "FAIL"
+            status = "PASS" if (exact and residency_ok and drafted_ok) else "FAIL"
+            guess_str = (
+                f" guessed={r_rec['acc_ok']}/{r_rec['acc_tot']} vs {c_rec['acc_ok']}/{c_rec['acc_tot']}"
+                if is_w8
+                else ""
+            )
             print(
                 f"  {status}  {name:20s} tokens={matched}/{len(c_toks)} "
                 f"cached={r_rec['cached_experts']}/{c_rec['cached_experts']} "
-                f"vram_free={r_rec['vram_free_mib']}/{c_rec['vram_free_mib']} MiB",
+                f"vram_free={r_rec['vram_free_mib']}/{c_rec['vram_free_mib']} MiB{guess_str}",
                 flush=True,
             )
+            if not drafted_ok:
+                raise AssertionError(
+                    f"Expected speculative drafts in {name}, got rust={r_rec['acc_tot']} cpp={c_rec['acc_tot']}"
+                )
             if not exact:
                 first_diff = next(
                     (i for i, (a, b) in enumerate(zip(c_toks, r_toks)) if a != b),

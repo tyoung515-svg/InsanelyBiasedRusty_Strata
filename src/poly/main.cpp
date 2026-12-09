@@ -494,11 +494,17 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
+                const bool pin_draft = [] {
+                    const char* v = std::getenv("STRATA_FREEZE_EXPERTS");
+                    return v && v[0] && v[0] != '0';
+                }();
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record());
+                    const bool rec = engine.took_record();
+                    const double ms = pin_draft ? (10.0 + 2.0 * (in - 1)) : ms_since(round);
+                    return guesses.end(in, n, ms, pin_draft ? false : rec);
                 };
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 if (ask) {
@@ -509,7 +515,7 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at), par)) break;
+                        if (!guesses.takes(n_d, p, pin_draft ? 0.5 : ms_since(asked_at), par)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }

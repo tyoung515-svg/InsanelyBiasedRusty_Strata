@@ -727,6 +727,12 @@ pub fn moe_card_with(
     if !full_cached || card == 0 {
         return Ok(false);
     }
+    debug_assert!(
+        core.h_slots.len() >= (il + 1) * core.n_expert
+            && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
+                == core.layers[il].slot[..core.n_expert],
+        "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
+    );
     let gu_ok = check_bool(
         unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
         "strata_native_mmvq_ids_supported",

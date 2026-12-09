@@ -535,6 +535,9 @@ impl Session {
             finish: "length",
         };
         let trace = phase43_trace_enabled();
+        let pin_draft = std::env::var("STRATA_FREEZE_EXPERTS")
+            .map(|v| !v.is_empty() && !v.starts_with('0'))
+            .unwrap_or(false);
         let snap_req0 = if trace {
             Phase43Snap::from_core(self.kept.engine().core())
         } else {
@@ -764,9 +767,12 @@ impl Session {
                                 .push(self.kept.engine().core().last_draft_gpu_ms as f64);
                         }
                         d[n_d] = tok_d;
-                        let wants_more =
-                            self.guesses
-                                .takes(n_d, p as f64, step_ms, par);
+                        let wants_more = self.guesses.takes(
+                            n_d,
+                            p as f64,
+                            if pin_draft { 0.5 } else { step_ms },
+                            par,
+                        );
                         if !wants_more {
                             stopped_by_takes = true;
                             break;
@@ -818,7 +824,12 @@ impl Session {
                         )
                     };
                     let rec = self.kept.engine_mut().took_record();
-                    let seen_ms = self.guesses.end(1, 1, ms_since(round_t), rec);
+                    let seen_ms = self.guesses.end(
+                        1,
+                        1,
+                        if pin_draft { 10.0 } else { ms_since(round_t) },
+                        if pin_draft { false } else { rec },
+                    );
                     self.policy.observe(false, 1, 0, 0, seen_ms);
                     continue;
                 }
@@ -906,9 +917,16 @@ impl Session {
                 r.guessed += (pick_use.t - 1) as i64;
                 r.guessed_right += right as i64 + if more { 0 } else { 1 };
                 let rec = self.kept.engine_mut().took_record();
-                let seen_ms = self
-                    .guesses
-                    .end(pick_use.t, right + 1, ms_since(round_t), rec);
+                let seen_ms = self.guesses.end(
+                    pick_use.t,
+                    right + 1,
+                    if pin_draft {
+                        10.0 + 2.0 * ((pick_use.t - 1) as f64)
+                    } else {
+                        ms_since(round_t)
+                    },
+                    if pin_draft { false } else { rec },
+                );
                 self.policy
                     .observe(pick_use.lookup, pick_use.t, right, match_len, seen_ms);
                 if !more {
