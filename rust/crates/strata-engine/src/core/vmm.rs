@@ -318,7 +318,7 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
     {
         return Ok(());
     }
-    core.sync_compute_and_prefetch_streams()?;
+    core.sync_all_streams()?;
     let before = core.prompt_map.mapped;
     vmm_unmap(&mut core.prompt_map, 0)?;
     if core.prompt_map.mapped < before {
