@@ -24,7 +24,6 @@ use crate::kernels::{
 };
 
 const K_CONV: usize = 4;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_SCORE_FLOATS: usize = 16usize << 20;
 const K_Q8_WORK_ROWS: usize = 2048;
 
@@ -1636,47 +1635,22 @@ impl ArchModel for Qwen35 {
         .map_err(Into::into)
     }
 
+    fn route_model(&self, _core: &EngineCore, _il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        Some(crate::core::moe::RouteModel::Qwen35)
+    }
+
     fn route(
         &self,
         core: &EngineCore,
-        _il: usize,
+        il: usize,
         logits: &[f32],
-        _token: i32,
+        token: i32,
         ids: &mut [i32],
         w: &mut [f32],
         probs: &mut [f32],
     ) {
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let mut mx = logits[0];
-        for &v in &logits[1..n_expert] {
-            if v > mx {
-                mx = v;
-            }
-        }
-        let mut all = 0.0f64;
-        for e in 0..n_expert {
-            let p = (logits[e] - mx).exp();
-            probs[e] = p;
-            all += p as f64;
-        }
-        let inv = (1.0f64 / all) as f32;
-        let mut sum = 0.0f32;
-        for k in 0..n_used {
-            let mut best = 0usize;
-            for e in 1..n_expert {
-                if probs[e] > probs[best] {
-                    best = e;
-                }
-            }
-            ids[k] = best as i32;
-            w[k] = probs[best] * inv;
-            sum += w[k];
-            probs[best] = -1.0;
-        }
-        let denom = sum.max(K_MIN_WEIGHT_SUM);
-        for k in 0..n_used {
-            w[k] /= denom;
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, probs);
         }
     }
 

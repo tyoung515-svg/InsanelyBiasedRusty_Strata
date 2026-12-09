@@ -38,6 +38,337 @@ const K_TYPE_BF16: u32 = 30;
 const K_TILE: [i32; 2] = [32, 128];
 const K_CLASSES: usize = 3;
 const K_MAX_STAGED_CLASSES: usize = 5;
+const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
+
+/// Pure-slice/scalar per-layer MoE routing parameters whose `Send + Sync` follow from fields.
+#[derive(Clone, Copy)]
+pub enum RouteModel<'a> {
+    Bailing {
+        gating_func: i32,
+        n_expert_groups: i32,
+        n_group_used: i32,
+        w_norm: bool,
+        w_scale: f32,
+        probs_b: &'a [f32],
+    },
+    DeepSeek {
+        n_vocab: usize,
+        w_norm: bool,
+        w_scale: f32,
+        probs_b: &'a [f32],
+        by_token: &'a [i32],
+    },
+    Gemma {
+        n_embd: usize,
+        escale: &'a [f32],
+    },
+    Qwen35,
+    Qwen4Exp,
+}
+
+impl<'a> RouteModel<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_row(
+        &self,
+        n_expert: usize,
+        n_used: usize,
+        logits: &[f32],
+        token: i32,
+        ids: &mut [i32],
+        w: &mut [f32],
+        tmp: &mut [f32],
+    ) {
+        match *self {
+            Self::Bailing {
+                gating_func,
+                n_expert_groups,
+                n_group_used,
+                w_norm,
+                w_scale,
+                probs_b,
+            } => {
+                let (probs, pick) = tmp.split_at_mut(n_expert);
+                let probs = &mut probs[..n_expert];
+                let pick = &mut pick[..n_expert];
+
+                if gating_func == 2 {
+                    for e in 0..n_expert {
+                        probs[e] = 1.0 / (1.0 + (-logits[e]).exp());
+                        pick[e] = probs[e] + probs_b.get(e).copied().unwrap_or(0.0);
+                    }
+                } else {
+                    let mut mx = logits[0];
+                    for &v in &logits[1..n_expert] {
+                        mx = mx.max(v);
+                    }
+                    let mut s = 0.0f32;
+                    for e in 0..n_expert {
+                        let ex = (logits[e] - mx).exp();
+                        probs[e] = ex;
+                        s += ex;
+                    }
+                    for e in 0..n_expert {
+                        probs[e] /= s;
+                        pick[e] = probs[e] + probs_b.get(e).copied().unwrap_or(0.0);
+                    }
+                }
+
+                if n_expert_groups > 1 && n_group_used < n_expert_groups {
+                    let n_groups = n_expert_groups as usize;
+                    let n_group_used = n_group_used as usize;
+                    let per_grp = n_expert / n_groups;
+                    let mut gscore = [0.0f32; 64];
+                    for g in 0..n_groups {
+                        let base = g * per_grp;
+                        let mut m1 = f32::NEG_INFINITY;
+                        let mut m2 = f32::NEG_INFINITY;
+                        for i in 0..per_grp {
+                            let v = pick[base + i];
+                            if v > m1 {
+                                m2 = m1;
+                                m1 = v;
+                            } else if v > m2 {
+                                m2 = v;
+                            }
+                        }
+                        gscore[g] = if per_grp > 1 { m1 + m2 } else { m1 };
+                    }
+                    let mut keep_mask = 0u64;
+                    for _ in 0..n_group_used {
+                        let mut best = 0usize;
+                        for g in 1..n_groups {
+                            if gscore[g] > gscore[best] {
+                                best = g;
+                            }
+                        }
+                        gscore[best] = f32::NEG_INFINITY;
+                        keep_mask |= 1u64 << best;
+                    }
+                    for e in 0..n_expert {
+                        if ((keep_mask >> (e / per_grp)) & 1) == 0 {
+                            pick[e] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if pick[e] > pick[best] {
+                            best = e;
+                        }
+                    }
+                    pick[best] = f32::NEG_INFINITY;
+                    ids[k] = best as i32;
+                    w[k] = probs[best];
+                    sum += w[k];
+                }
+                let denom = if w_norm {
+                    sum.max(K_MIN_WEIGHT_SUM)
+                } else {
+                    1.0
+                };
+                for k in 0..n_used {
+                    w[k] /= denom;
+                    if w_scale != 0.0 {
+                        w[k] *= w_scale;
+                    }
+                }
+            }
+            Self::DeepSeek {
+                n_vocab,
+                w_norm,
+                w_scale,
+                probs_b,
+                by_token,
+            } => {
+                let (probs, pick) = tmp.split_at_mut(n_expert);
+                for e in 0..n_expert {
+                    let x = logits[e];
+                    let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+                    probs[e] = sp.sqrt();
+                }
+                let mut sum = 0.0f32;
+                if !by_token.is_empty() && token >= 0 && (token as usize) < n_vocab {
+                    let base = (token as usize) * n_used;
+                    for k in 0..n_used {
+                        let eid = by_token[base + k];
+                        ids[k] = eid;
+                        w[k] = probs[eid as usize];
+                        sum += w[k];
+                    }
+                } else {
+                    for e in 0..n_expert {
+                        pick[e] = probs[e] + probs_b[e];
+                    }
+                    for k in 0..n_used {
+                        let mut best = 0usize;
+                        for e in 1..n_expert {
+                            if pick[e] > pick[best] {
+                                best = e;
+                            }
+                        }
+                        pick[best] = f32::NEG_INFINITY;
+                        ids[k] = best as i32;
+                        w[k] = probs[best];
+                        sum += w[k];
+                    }
+                }
+                let denom = if w_norm {
+                    sum.max(K_MIN_WEIGHT_SUM)
+                } else {
+                    1.0
+                };
+                for k in 0..n_used {
+                    w[k] /= denom;
+                    if w_scale != 0.0 {
+                        w[k] *= w_scale;
+                    }
+                }
+            }
+            Self::Gemma { n_embd, escale } => {
+                let s = 1.0f32 / (n_embd as f32).sqrt();
+                let mut mx = logits[0] * s;
+                for &v in &logits[1..n_expert] {
+                    mx = mx.max(v * s);
+                }
+                let mut all = 0.0f64;
+                for e in 0..n_expert {
+                    let p = (logits[e] * s - mx).exp();
+                    tmp[e] = p;
+                    all += p as f64;
+                }
+                let inv = (1.0f64 / all) as f32;
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if tmp[e] > tmp[best] {
+                            best = e;
+                        }
+                    }
+                    ids[k] = best as i32;
+                    w[k] = tmp[best] * inv;
+                    sum += w[k];
+                    tmp[best] = -1.0;
+                }
+                let denom = sum.max(K_MIN_WEIGHT_SUM);
+                for k in 0..n_used {
+                    let es = escale.get(ids[k] as usize).copied().unwrap_or(1.0);
+                    w[k] = w[k] / denom * es;
+                }
+            }
+            Self::Qwen35 => {
+                let mut mx = logits[0];
+                for &v in &logits[1..n_expert] {
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut all = 0.0f64;
+                for e in 0..n_expert {
+                    let p = (logits[e] - mx).exp();
+                    tmp[e] = p;
+                    all += p as f64;
+                }
+                let inv = (1.0f64 / all) as f32;
+                let mut sum = 0.0f32;
+                for k in 0..n_used {
+                    let mut best = 0usize;
+                    for e in 1..n_expert {
+                        if tmp[e] > tmp[best] {
+                            best = e;
+                        }
+                    }
+                    ids[k] = best as i32;
+                    w[k] = tmp[best] * inv;
+                    sum += w[k];
+                    tmp[best] = -1.0;
+                }
+                let denom = sum.max(K_MIN_WEIGHT_SUM);
+                for k in 0..n_used {
+                    w[k] /= denom;
+                }
+            }
+            Self::Qwen4Exp => {
+                let mut mx = logits[0];
+                for &v in &logits[1..n_expert] {
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for i in 0..n_expert {
+                    let e = (logits[i] - mx).exp();
+                    tmp[i] = e;
+                    sum += e;
+                }
+                let inv = 1.0f32 / sum;
+                for v in &mut tmp[..n_expert] {
+                    *v *= inv;
+                }
+                let (probs, ord_f) = tmp.split_at_mut(n_expert);
+                // SAFETY: `ord_f` has `n_expert` `f32` elements (4-byte aligned, 4 bytes each), reinterpreted as `i32` scratch.
+                let ord: &mut [i32] = unsafe {
+                    std::slice::from_raw_parts_mut(ord_f.as_mut_ptr().cast::<i32>(), n_expert)
+                };
+                for i in 0..n_expert {
+                    ord[i] = i as i32;
+                }
+                let cmp = |&a: &i32, &b: &i32| -> std::cmp::Ordering {
+                    let pa = probs[a as usize];
+                    let pb = probs[b as usize];
+                    if pa != pb {
+                        if pa > pb {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    } else {
+                        a.cmp(&b)
+                    }
+                };
+                if n_used > 0 && n_used <= n_expert {
+                    ord.select_nth_unstable_by(n_used - 1, cmp);
+                    ord[..n_used].sort_unstable_by(cmp);
+                }
+                let mut wsum = 0.0f32;
+                for k in 0..n_used {
+                    let id = ord[k];
+                    ids[k] = id;
+                    let p = probs[id as usize];
+                    w[k] = p;
+                    wsum += p;
+                }
+                let norm = 1.0f32 / wsum.max(K_MIN_WEIGHT_SUM);
+                for v in &mut w[..n_used] {
+                    *v *= norm;
+                }
+            }
+        }
+    }
+}
+
+/// Read-only view of plain slices needed by parallel MoE routing (`Send + Sync` follow from fields).
+#[derive(Clone, Copy)]
+pub struct RouteView<'a> {
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub h_rl: &'a [f32],
+    pub tok: Option<&'a [i32]>,
+    pub model: RouteModel<'a>,
+}
+
+impl<'a> RouteView<'a> {
+    #[inline]
+    pub fn route_row(&self, t: usize, out_ids: &mut [i32], out_w: &mut [f32], tmp: &mut [f32]) {
+        let logits = &self.h_rl[t * self.n_expert..(t + 1) * self.n_expert];
+        let token = self.tok.map_or(-1, |ts| ts[t]);
+        self.model
+            .eval_row(self.n_expert, self.n_used, logits, token, out_ids, out_w, tmp);
+    }
+}
 
 fn staged_tile_bounds() -> &'static [i32] {
     static BOUNDS: OnceLock<Vec<i32>> = OnceLock::new();
@@ -1229,62 +1560,87 @@ pub fn moe_rows(
         let h_ids_slice = unsafe { std::slice::from_raw_parts(core.h_ids, rr) };
         core.ids[..rr].copy_from_slice(h_ids_slice);
     } else {
-        let n_threads = core
-            .route_pool
-            .as_ref()
-            .map_or(1, |p| p.current_num_threads().max(1));
-        let parts = n_threads.min((n + K_STAGE_ROWS - 1) / K_STAGE_ROWS).max(1);
-        let h_rl_addr = core.h_rl as usize;
-        let tok_addr = core.tok as usize;
-        let ids_addr = core.ids.as_mut_ptr() as usize;
-        let w_addr = h_w as usize;
-        let tmp_addr = core.route_tmp.as_mut_ptr() as usize;
         let n_expert = core.n_expert;
         let n_used = core.n_used;
-        #[derive(Clone, Copy)]
-        struct SyncRoute<'a>(&'a EngineCore, &'a dyn ArchModel);
-        unsafe impl Send for SyncRoute<'_> {}
-        unsafe impl Sync for SyncRoute<'_> {}
-        impl<'a> SyncRoute<'a> {
-            #[inline]
-            fn get(self) -> (&'a EngineCore, &'a dyn ArchModel) {
-                (self.0, self.1)
-            }
-        }
-        let sync_ctx = SyncRoute(&*core, &*model);
-        let run_route = || {
-            (0..parts).into_par_iter().for_each(|p| unsafe {
-                let (core_ref, model_ref) = sync_ctx.get();
-                let tmp = std::slice::from_raw_parts_mut(
-                    (tmp_addr as *mut f32).add(p * 2 * n_expert),
-                    2 * n_expert,
-                );
+        // SAFETY: `core.h_rl` is pinned host memory of at least `n * n_expert` floats and `ev` was synchronized above.
+        let h_rl_slice = unsafe { std::slice::from_raw_parts(core.h_rl, n * n_expert) };
+        // SAFETY: When non-null, `core.tok` points to `n` valid `i32` token IDs for this batch.
+        let tok_slice = if core.tok.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(core.tok, n) })
+        };
+        if let Some(rm) = model.route_model(core, il) {
+            let n_threads = core
+                .route_pool
+                .as_ref()
+                .map_or(1, |p| p.current_num_threads().max(1));
+            let parts = n_threads.min((n + K_STAGE_ROWS - 1) / K_STAGE_ROWS).max(1);
+            let view = RouteView {
+                n_expert,
+                n_used,
+                h_rl: h_rl_slice,
+                tok: tok_slice,
+                model: rm,
+            };
+            // SAFETY: `h_w` points into pinned `core.h_tab` with capacity for at least `rr` floats, disjoint from `core.ids`/`core.route_tmp`.
+            let h_w_slice = unsafe { std::slice::from_raw_parts_mut(h_w, rr) };
+            let mut ids_rest = &mut core.ids[..rr];
+            let mut w_rest = h_w_slice;
+            let mut tmp_rest = &mut core.route_tmp[..parts * 2 * n_expert];
+            let mut work_slices = Vec::with_capacity(parts);
+            for p in 0..parts {
                 let start = n * p / parts;
                 let end = n * (p + 1) / parts;
-                for t in start..end {
-                    let logits =
-                        std::slice::from_raw_parts((h_rl_addr as *const f32).add(t * n_expert), n_expert);
-                    let token = if tok_addr == 0 {
-                        -1
-                    } else {
-                        *(tok_addr as *const i32).add(t)
-                    };
-                    let out_ids = std::slice::from_raw_parts_mut(
-                        (ids_addr as *mut i32).add(t * n_used),
-                        n_used,
-                    );
-                    let out_w = std::slice::from_raw_parts_mut(
-                        (w_addr as *mut f32).add(t * n_used),
-                        n_used,
-                    );
-                    model_ref.route(core_ref, il, logits, token, out_ids, out_w, tmp);
-                }
-            });
-        };
-        if let Some(ref pool) = core.route_pool {
-            pool.install(run_route);
+                let count = end - start;
+                let (ids_p, ir) = ids_rest.split_at_mut(count * n_used);
+                let (w_p, wr) = w_rest.split_at_mut(count * n_used);
+                let (tmp_p, tr) = tmp_rest.split_at_mut(2 * n_expert);
+                ids_rest = ir;
+                w_rest = wr;
+                tmp_rest = tr;
+                work_slices.push((start, ids_p, w_p, tmp_p));
+            }
+            let run_route = || {
+                work_slices
+                    .into_par_iter()
+                    .for_each(|(start, out_ids, out_w, tmp)| {
+                        let count = out_ids.len() / n_used;
+                        for dt in 0..count {
+                            view.route_row(
+                                start + dt,
+                                &mut out_ids[dt * n_used..(dt + 1) * n_used],
+                                &mut out_w[dt * n_used..(dt + 1) * n_used],
+                                tmp,
+                            );
+                        }
+                    });
+            };
+            if let Some(ref pool) = core.route_pool {
+                pool.install(run_route);
+            } else {
+                run_route();
+            }
         } else {
-            run_route();
+            // SAFETY: `h_w` points into pinned `core.h_tab` with capacity for at least `rr` floats.
+            let h_w_slice = unsafe { std::slice::from_raw_parts_mut(h_w, rr) };
+            let mut ids = std::mem::take(&mut core.ids);
+            let mut route_tmp = std::mem::take(&mut core.route_tmp);
+            for t in 0..n {
+                let logits = &h_rl_slice[t * n_expert..(t + 1) * n_expert];
+                let token = tok_slice.map_or(-1, |ts| ts[t]);
+                model.route(
+                    core,
+                    il,
+                    logits,
+                    token,
+                    &mut ids[t * n_used..(t + 1) * n_used],
+                    &mut h_w_slice[t * n_used..(t + 1) * n_used],
+                    &mut route_tmp[..2 * n_expert],
+                );
+            }
+            core.ids = ids;
+            core.route_tmp = route_tmp;
         }
     }
 
@@ -2436,5 +2792,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(core.h_slots, vec![0x1100, 0x1200, 0x2100, 0x2200]);
+    }
+
+    #[test]
+    fn route_view_is_send_and_sync_and_routes_rows() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RouteView<'_>>();
+        assert_send_sync::<RouteModel<'_>>();
+
+        let logits = [0.2f32, 1.5, -0.4, 0.8, 0.1, 2.0, -1.0, 0.3];
+        let view = RouteView {
+            n_expert: 4,
+            n_used: 2,
+            h_rl: &logits,
+            tok: None,
+            model: RouteModel::Qwen4Exp,
+        };
+        let mut ids = [0i32; 4];
+        let mut w = [0.0f32; 4];
+        let mut tmp = [0.0f32; 8];
+        for t in 0..2 {
+            view.route_row(t, &mut ids[t * 2..(t + 1) * 2], &mut w[t * 2..(t + 1) * 2], &mut tmp);
+        }
+        assert_eq!(&ids[0..2], &[1, 3]);
+        assert_eq!(&ids[2..4], &[1, 3]);
+        assert!((w[0] + w[1] - 1.0).abs() < 1e-6);
+        assert!((w[2] + w[3] - 1.0).abs() < 1e-6);
     }
 }

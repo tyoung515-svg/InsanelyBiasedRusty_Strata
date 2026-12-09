@@ -31,7 +31,6 @@ const K_HC: usize = 4;
 const K_CONV: usize = 4;
 const K_ATTN_ROWS: usize = 32;
 const K_SCORE_BYTES: usize = 128usize << 20;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 
 extern "C" {
     fn cudaMemcpy2D(
@@ -1871,50 +1870,30 @@ impl ArchModel for Glm5Next {
         Ok(())
     }
 
+    fn route_model(&self, _core: &EngineCore, il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        let probs_b = self.blocks.get(il).map(|b| b.probs_b.as_slice()).unwrap_or(&[]);
+        Some(crate::core::moe::RouteModel::Bailing {
+            gating_func: 2,
+            n_expert_groups: 1,
+            n_group_used: 1,
+            w_norm: self.w_norm,
+            w_scale: self.w_scale,
+            probs_b,
+        })
+    }
+
     fn route(
         &self,
         core: &EngineCore,
         il: usize,
         logits: &[f32],
-        _token: i32,
+        token: i32,
         ids: &mut [i32],
         w: &mut [f32],
         tmp: &mut [f32],
     ) {
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let bias = self.blocks.get(il).map(|b| b.probs_b.as_slice()).unwrap_or(&[]);
-        let (probs, pick) = tmp.split_at_mut(n_expert);
-        let probs = &mut probs[..n_expert];
-        let pick = &mut pick[..n_expert];
-
-        for e in 0..n_expert {
-            probs[e] = 1.0 / (1.0 + (-logits[e]).exp());
-            pick[e] = probs[e] + bias.get(e).copied().unwrap_or(0.0);
-        }
-        let mut sum = 0.0f32;
-        for k in 0..n_used {
-            let mut best = 0usize;
-            for e in 1..n_expert {
-                if pick[e] > pick[best] {
-                    best = e;
-                }
-            }
-            pick[best] = f32::NEG_INFINITY;
-            ids[k] = best as i32;
-            w[k] = probs[best];
-            sum += w[k];
-        }
-        let denom = if self.w_norm {
-            sum.max(K_MIN_WEIGHT_SUM)
-        } else {
-            1.0
-        };
-        for k in 0..n_used {
-            w[k] /= denom;
-            if self.w_scale != 0.0 {
-                w[k] *= self.w_scale;
-            }
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, tmp);
         }
     }
 

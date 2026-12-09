@@ -8,7 +8,6 @@
 //! For `"qwen4exp_loop"`, core layers `[core_start, core_end)` run `n_passes_run` times with
 //! isolated per-pass GDN/QSA state and FP32 cross-pass depth-attention + rank-r forget/gain gates.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -54,7 +53,6 @@ use strata_ple::{Want, K_TYPE_BF16, K_TYPE_F32};
 
 const K_HC: usize = 4;
 const K_CONV: usize = 4;
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_LOOP_NORM_EPS: f32 = 1e-6;
 const K_ATTN_SCORE_FLOATS: usize = 16usize << 20;
 const K_IDX_SCORE_BYTES: usize = 16usize << 20;
@@ -4756,71 +4754,22 @@ impl ArchModel for Qwen4Exp {
         Ok(())
     }
 
+    fn route_model(&self, _core: &EngineCore, _il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
+        Some(crate::core::moe::RouteModel::Qwen4Exp)
+    }
+
     fn route(
         &self,
         core: &EngineCore,
-        _il: usize,
+        il: usize,
         logits: &[f32],
-        _token: i32,
+        token: i32,
         ids: &mut [i32],
         w: &mut [f32],
         tmp: &mut [f32],
     ) {
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let mut mx = logits[0];
-        for &v in &logits[1..n_expert] {
-            if v > mx {
-                mx = v;
-            }
-        }
-        let mut sum = 0.0f32;
-        for i in 0..n_expert {
-            let e = (logits[i] - mx).exp();
-            tmp[i] = e;
-            sum += e;
-        }
-        let inv = 1.0f32 / sum;
-        for v in &mut tmp[..n_expert] {
-            *v *= inv;
-        }
-
-        // `tmp` has `2 * n_expert` floats; second half holds `n_expert` `i32` indices.
-        let (probs, ord_f) = tmp.split_at_mut(n_expert);
-        let ord: &mut [i32] =
-            unsafe { std::slice::from_raw_parts_mut(ord_f.as_mut_ptr().cast::<i32>(), n_expert) };
-        for i in 0..n_expert {
-            ord[i] = i as i32;
-        }
-        let cmp = |&a: &i32, &b: &i32| -> Ordering {
-            let pa = probs[a as usize];
-            let pb = probs[b as usize];
-            if pa != pb {
-                if pa > pb {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            } else {
-                a.cmp(&b)
-            }
-        };
-        if n_used > 0 && n_used <= n_expert {
-            ord.select_nth_unstable_by(n_used - 1, cmp);
-            ord[..n_used].sort_unstable_by(cmp);
-        }
-
-        let mut wsum = 0.0f32;
-        for k in 0..n_used {
-            let id = ord[k];
-            ids[k] = id;
-            let p = probs[id as usize];
-            w[k] = p;
-            wsum += p;
-        }
-        let norm = 1.0f32 / wsum.max(K_MIN_WEIGHT_SUM);
-        for v in &mut w[..n_used] {
-            *v *= norm;
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, tmp);
         }
     }
 
