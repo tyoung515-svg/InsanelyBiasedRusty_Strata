@@ -76,4 +76,5 @@ dist-hip/
 # Rust workspace & local git worktrees
 /rust/target/
 /wt-*/
+/runs/
 
