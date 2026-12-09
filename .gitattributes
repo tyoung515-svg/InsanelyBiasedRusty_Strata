@@ -69,5 +69,21 @@ src/poly/runtime.hpp linguist-vendored
 src/poly/poly_c_api.cpp linguist-vendored
 src/poly/poly_c_api.h linguist-vendored
 src/poly/*_test.cpp linguist-vendored
+src/poly/*_test.cu linguist-vendored
 src/poly/expert_parity.cpp linguist-vendored
 src/poly/draft_race_test.cpp linguist-vendored
+
+# Inherited non-poly kernel parity tests, unused CUDA kernels, superseded C++ modules (ported to
+# strata-ple / strata-cuda / strata-gguf), C++ headers, and legacy offline tools.
+src/kernels/** linguist-vendored
+src/kernels/cuda/native_mmvq.cu -linguist-vendored
+src/kernels/cuda/iq_kernels.cu -linguist-vendored
+src/kernels/cuda/s26_tsum.cuh -linguist-vendored
+src/kernels/cuda/slots.cuh -linguist-vendored
+src/kernels/cuda/q8_1_il.cuh -linguist-vendored
+src/ngram/** linguist-vendored
+src/platform/** linguist-vendored
+src/artifact/** linguist-vendored
+include/strata/** linguist-vendored
+tools/** linguist-vendored
+tools/ab_cpp_vs_rust_engine.py -linguist-vendored
