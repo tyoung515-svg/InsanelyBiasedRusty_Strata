@@ -6,13 +6,16 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <immintrin.h>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 #ifdef STRATA_KERNELS_BUILDING_DLL
 #include "strata/kernels/native_mmvq.hpp"
@@ -33,6 +36,18 @@ std::atomic<int> g_spins_before_sleep{[] {
     const char* v = std::getenv("STRATA_WORKER_SPINS");
     return v && std::atoi(v) >= 0 ? std::atoi(v) : 20000;
 }()};
+
+bool env_flag(const char* name, bool def = false) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    return std::atoi(v) != 0;
+}
+
+const bool g_fused_tiles = env_flag("STRATA_CPU_FUSED_TILES", false);
+const bool g_spin_yield = env_flag("STRATA_CPU_SPIN_YIELD", g_fused_tiles);
+
+constexpr int kShortSpins = 512;
+constexpr int kRunShortSpins = 256;
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
@@ -99,6 +114,8 @@ bool Workers::drain(Batch& b) {
 // their time slices, every batch.
 void Workers::loop() {
     int idle = 0;
+    int yield_ticks = 0;
+    std::chrono::steady_clock::time_point yield_start{};
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
     while (!quit_.load(std::memory_order_relaxed)) {
         const uint32_t now = posted_.load(std::memory_order_acquire);
@@ -113,19 +130,40 @@ void Workers::loop() {
             }
             if (ran) {
                 idle = 0;
+                yield_ticks = 0;
                 continue;
             }
             seen = now;
         }
-        if (++idle < g_spins_before_sleep.load(std::memory_order_relaxed)) {
-            _mm_pause();
-            continue;
+        const int max_spins = g_spins_before_sleep.load(std::memory_order_relaxed);
+        if (g_spin_yield) {
+            if (idle < std::min(max_spins, kShortSpins)) {
+                ++idle;
+                _mm_pause();
+                continue;
+            }
+            if (max_spins > kShortSpins) {
+                if (yield_ticks == 0) yield_start = std::chrono::steady_clock::now();
+                std::this_thread::yield();
+                ++yield_ticks;
+                if ((yield_ticks & 63) != 0) continue;
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - yield_start)
+                                    .count();
+                if (us < 1000) continue;
+            }
+        } else {
+            if (++idle < max_spins) {
+                _mm_pause();
+                continue;
+            }
         }
         // run() counts posted_ up before it reads sleepers_, and wait() returns at once when posted_ has moved
         sleepers_.fetch_add(1);
         if (!quit_.load()) posted_.wait(seen);
         sleepers_.fetch_sub(1);
         idle = 0;
+        yield_ticks = 0;
     }
 }
 
@@ -147,8 +185,19 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
     if (sleepers_.load() > 0) posted_.notify_all();
     drain(b);
     cur_.store(nullptr);   // every task is taken: a worker that comes now has nothing to find
-    while (b.left.load(std::memory_order_acquire) != 0) _mm_pause();
-    while (users_.load() != 0) _mm_pause();
+    if (g_spin_yield) {
+        for (int s = 0; b.left.load(std::memory_order_acquire) != 0; ++s) {
+            if (s < kRunShortSpins) _mm_pause();
+            else std::this_thread::yield();
+        }
+        for (int s = 0; users_.load(std::memory_order_acquire) != 0; ++s) {
+            if (s < kRunShortSpins) _mm_pause();
+            else std::this_thread::yield();
+        }
+    } else {
+        while (b.left.load(std::memory_order_acquire) != 0) _mm_pause();
+        while (users_.load() != 0) _mm_pause();
+    }
 }
 
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
@@ -191,7 +240,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // waiting, here and before the down products
     uint8_t* actp = act.data();
     const auto act_from = traits(tg->vec_dot_type)->from_float;
-    workers.run(rows, [&](int t) { act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd); });
+    if (g_fused_tiles && rows <= 8) {
+        for (int t = 0; t < rows; ++t) act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
+    } else {
+        workers.run(rows, [&](int t) { act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd); });
+    }
 
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
     by.resize((size_t) n);
@@ -204,39 +257,84 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     run.push_back(n);
 
     float* hp = h.data();
+    uint8_t* hqp = hq.data();
+    const auto hq_from = traits(td->vec_dot_type)->from_float;
     const int* byp = by.data();
     const int* runp = run.data();
     const int gu_tasks = (n_ff + kRowsPerTask - 1) / kRowsPerTask;
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
+
+    const int qk_d = (int) ggml_blck_size(td->vec_dot_type);
+    const size_t d_blk_bytes = ggml_type_size(td->vec_dot_type);
+    const bool fuse_direct = g_fused_tiles && qk_d > 0 && (kRowsPerTask % qk_d == 0);
+    const bool fuse_blk_atomic = g_fused_tiles && !fuse_direct && qk_d > kRowsPerTask && (qk_d % kRowsPerTask == 0);
+    const bool fuse_q8 = fuse_direct || fuse_blk_atomic;
+    const int n_d_blks = fuse_blk_atomic ? (n_ff / qk_d) : 0;
+    const int tiles_per_blk = fuse_blk_atomic ? (qk_d / kRowsPerTask) : 0;
+    static thread_local std::unique_ptr<std::atomic<int>[]> blk_done;
+    static thread_local size_t blk_done_cap = 0;
+    std::atomic<int>* blk_done_p = nullptr;
+    if (fuse_blk_atomic) {
+        const size_t need = (size_t) n_run * (size_t) n_d_blks;
+        if (blk_done_cap < need) {
+            blk_done = std::make_unique<std::atomic<int>[]>(need);
+            blk_done_cap = need;
+        }
+        blk_done_p = blk_done.get();
+        for (size_t k = 0; k < need; ++k) blk_done_p[k].store(0, std::memory_order_relaxed);
+    }
+
     workers.run(first + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
-        const int i0 = runp[t / gu_tasks], i1 = runp[t / gu_tasks + 1];
+        const int u = t / gu_tasks;
+        const int rt = t % gu_tasks;
+        const int i0 = runp[u], i1 = runp[u + 1];
         const CpuExpert& e = experts[byp[i0]];
-        const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
+        const int r0 = rt * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
         for (int r = r0; r < r1; ++r) {
             const uint8_t* gate = e.gate + (size_t) r * gu_row;
             const uint8_t* up = e.up + (size_t) r * gu_row;
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
                 const uint8_t* a = actp + (size_t) experts[j].row * a_bytes;
-                float g = 0.f, u = 0.f;
+                float g = 0.f, uval = 0.f;
                 tg->vec_dot(n_embd, &g, 0, gate, 0, a, 0, 1);
-                tg->vec_dot(n_embd, &u, 0, up, 0, a, 0, 1);
+                tg->vec_dot(n_embd, &uval, 0, up, 0, a, 0, 1);
                 if (gelu) {
                     hp[(size_t) j * n_ff + r] =
-                        0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * u;
+                        0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uval;
                     continue;
                 }
                 g = std::min(g, limit);
-                u = std::clamp(u, -limit, limit);
-                hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                uval = std::clamp(uval, -limit, limit);
+                hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uval;
+            }
+        }
+        if (fuse_direct) {
+            const size_t h_off = (size_t) r0;
+            const size_t hq_off = (size_t) (r0 / qk_d) * d_blk_bytes;
+            const int cnt = r1 - r0;
+            for (int i = i0; i < i1; ++i) {
+                const int j = byp[i];
+                hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, cnt);
+            }
+        } else if (fuse_blk_atomic) {
+            const int blk = r0 / qk_d;
+            if (blk_done_p[(size_t) u * (size_t) n_d_blks + (size_t) blk].fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                tiles_per_blk) {
+                const size_t h_off = (size_t) blk * (size_t) qk_d;
+                const size_t hq_off = (size_t) blk * d_blk_bytes;
+                for (int i = i0; i < i1; ++i) {
+                    const int j = byp[i];
+                    hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, qk_d);
+                }
             }
         }
     });
-    uint8_t* hqp = hq.data();
-    const auto hq_from = traits(td->vec_dot_type)->from_float;
-    workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
+    if (!fuse_q8) {
+        workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
+    }
 
     const int d_tasks = (n_embd + kRowsPerDownTask - 1) / kRowsPerDownTask;
     workers.run(d_tasks, [&](int t) {
