@@ -3444,7 +3444,7 @@ impl ArchModel for Qwen4Exp {
                     .is_some_and(|g| g.vmm_gen() == cur_gen)
                 {
                     let h_in = if i == 0 { core.hn } else { own };
-                    let g = core.record(|core| {
+                    let g = core.record_site(0, |core| {
                         check_rc(
                             unsafe {
                                 strata_rms_norm(

@@ -47,7 +47,13 @@ fn launch_replayed_vec(
         !v[key].as_ref().is_some_and(|g| g.vmm_gen() == cur_gen)
     };
     if missing {
-        let g = super::graph::record(core, |c| work(c, model))?;
+        let site = match kind {
+            GraphVecKind::Heads => 1,
+            GraphVecKind::Shared => 2,
+            GraphVecKind::Tail => 3,
+            GraphVecKind::CardMoe => 4,
+        };
+        let g = super::graph::record_site(core, site, |c| work(c, model))?;
         let l = &mut core.layers[il];
         let v = match kind {
             GraphVecKind::Heads => &mut l.heads,
@@ -573,7 +579,7 @@ pub(crate) fn run(
                 }
                 let cur_gen = core.vmm_gen;
                 if !core.passes.get(&key).is_some_and(|g| g.vmm_gen() == cur_gen) {
-                    let g: CudaGraphExec = super::graph::record(core, |c| {
+                    let g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
                         for k in si..sj {
                             let st = sched[k];
                             if st.pass_start {
@@ -761,7 +767,7 @@ pub fn eval(
                 !core.tail.as_ref().is_some_and(|g| g.vmm_gen() == cur_gen)
             };
             if need {
-                let g = super::graph::record(core, |c| tail_work(c, model))?;
+                let g = super::graph::record_site(core, 6, |c| tail_work(c, model))?;
                 if picks {
                     core.tail_picks = Some(g);
                 } else {
@@ -1144,7 +1150,7 @@ pub fn step(
                     .get(&key)
                     .is_some_and(|g| g.vmm_gen() == cur_gen)
                 {
-                    let g = super::graph::record(core, |c| model.layer_head(c, il, n))?;
+                    let g = super::graph::record_site(core, 7, |c| model.layer_head(c, il, n))?;
                     core.layers[il].rows_heads.insert(key.clone(), g);
                 }
                 if let Some(g) = core.layers[il].rows_heads.get(&key) {

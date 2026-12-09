@@ -772,7 +772,7 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     let before = core.arena.mapped;
     vmm::vmm_unmap(&mut core.arena, cut)?;
     if core.arena.mapped < before {
-        core.bump_vmm_gen();
+        core.bump_vmm_gen_site(4);
     }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
@@ -1041,7 +1041,7 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
         let before = core.arena.mapped;
         vmm::vmm_unmap(&mut core.arena, 0)?;
         if core.arena.mapped < before {
-            core.bump_vmm_gen();
+            core.bump_vmm_gen_site(5);
         }
         core.exp = 0;
     } else if core.exp != 0 {

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::Result;
 use strata_cuda::CudaGraphExec;
 
@@ -9,8 +11,19 @@ use super::EngineCore;
 /// `core.recording` back to `false` on error or panic.
 pub fn record(
     core: &mut EngineCore,
+    work: impl FnMut(&mut EngineCore) -> Result<()>,
+) -> Result<CudaGraphExec> {
+    record_site(core, 0, work)
+}
+
+/// Record CUDA work and attribute the graph capture to `site`:
+/// `0=draft, 1=heads, 2=shared, 3=tail, 4=card_moe, 5=passes, 6=eval_tail, 7=rows_heads`.
+pub fn record_site(
+    core: &mut EngineCore,
+    site: usize,
     mut work: impl FnMut(&mut EngineCore) -> Result<()>,
 ) -> Result<CudaGraphExec> {
+    let t0 = Instant::now();
     core.recording = true;
     let stream = core.st;
     let mut work_err: Option<anyhow::Error> = None;
@@ -31,6 +44,11 @@ pub fn record(
         Ok(Ok(mut exec)) => {
             exec.set_vmm_gen(core.vmm_gen);
             core.recorded = true;
+            core.graph_records_total += 1;
+            core.graph_record_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+            if site < core.graph_records_by_site.len() {
+                core.graph_records_by_site[site] += 1;
+            }
             Ok(exec)
         }
         Ok(Err(err)) => Err(work_err.unwrap_or_else(|| err.into())),

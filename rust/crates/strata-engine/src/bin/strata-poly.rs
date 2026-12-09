@@ -385,6 +385,52 @@ struct Session {
     piece_calls: i64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Phase43Snap {
+    records: u64,
+    record_ms: f64,
+    sites: [u64; 8],
+    vmm_bumps: [u64; 6],
+    vmm_gen: u64,
+}
+
+impl Phase43Snap {
+    fn from_core(c: &strata_engine::core::EngineCore) -> Self {
+        Self {
+            records: c.graph_records_total,
+            record_ms: c.graph_record_ms_total,
+            sites: c.graph_records_by_site,
+            vmm_bumps: c.vmm_gen_bumps_by_site,
+            vmm_gen: c.vmm_gen,
+        }
+    }
+}
+
+fn phase43_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("STRATA_POLY_PHASE43_TRACE")
+            .map(|v| !v.is_empty() && !v.starts_with('0'))
+            .unwrap_or(false)
+    })
+}
+
+fn fmt_sites(a: [u64; 8], b: [u64; 8]) -> String {
+    let d: [u64; 8] = std::array::from_fn(|i| b[i].saturating_sub(a[i]));
+    format!(
+        "[draft={},heads={},shared={},tail={},card_moe={},passes={},eval_tail={},rows_heads={}]",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    )
+}
+
+fn fmt_bumps(a: [u64; 6], b: [u64; 6]) -> String {
+    let d: [u64; 6] = std::array::from_fn(|i| b[i].saturating_sub(a[i]));
+    format!(
+        "[trim_kv={},narrow_stage={},use_scratch={},lend_prompt={},shrink_cache={},resize_cache={}]",
+        d[0], d[1], d[2], d[3], d[4], d[5]
+    )
+}
+
 impl Session {
     fn new(engine: PolyEngineImpl, eos: Vec<i32>, flags: CacheFlags, lookup: i32) -> Self {
         let most = if lookup > 0 || engine.drafts() {
@@ -470,6 +516,19 @@ impl Session {
             decode_ms: 0.0,
             finish: "length",
         };
+        let trace = phase43_trace_enabled();
+        let snap_req0 = if trace {
+            Phase43Snap::from_core(self.kept.engine().core())
+        } else {
+            Phase43Snap::default()
+        };
+        let mut mtp_rounds: u64 = 0;
+        let mut mtp_hist_nd = [0u64; 5]; // 0, 1, 2, 3, 4+
+        let mut mtp_stop_takes: u64 = 0;
+        let mut mtp_stop_wants: u64 = 0;
+        let mut mtp_stop_cap: u64 = 0;
+        let mut mtp_step_ms: [Vec<f64>; 4] = Default::default();
+
         let n = ids.len() as i64;
         let t0 = Instant::now();
         let mut shown = t0;
@@ -576,6 +635,11 @@ impl Session {
         }
         self.kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
+        let snap_prompt_end = if trace {
+            Phase43Snap::from_core(self.kept.engine().core())
+        } else {
+            Phase43Snap::default()
+        };
         if r.finish == "cancel" {
             return Ok(r);
         }
@@ -670,18 +734,35 @@ impl Session {
                         .min(K_BLOCK_WINDOW.max(self.kept.engine().draft_window()))
                         .saturating_sub(1);
                     let mut from = t;
+                    let mut stopped_by_takes = false;
                     while n_d < d_cap && self.guesses.wants(n_d, par) {
                         let asked_at = Instant::now();
                         let (tok_d, p) = self.kept.engine_mut().draft(from, n_d)?;
+                        let step_ms = ms_since(asked_at);
+                        if trace {
+                            mtp_step_ms[n_d.min(3)].push(step_ms);
+                        }
                         d[n_d] = tok_d;
                         let wants_more =
                             self.guesses
-                                .takes(n_d, p as f64, ms_since(asked_at), par);
+                                .takes(n_d, p as f64, step_ms, par);
                         if !wants_more {
+                            stopped_by_takes = true;
                             break;
                         }
                         from = tok_d;
                         n_d += 1;
+                    }
+                    if trace {
+                        mtp_rounds += 1;
+                        mtp_hist_nd[n_d.min(4)] += 1;
+                        if stopped_by_takes {
+                            mtp_stop_takes += 1;
+                        } else if n_d >= d_cap {
+                            mtp_stop_cap += 1;
+                        } else {
+                            mtp_stop_wants += 1;
+                        }
                     }
                     pick_use = self.policy.choose(1 + n_d, k, match_len);
                 }
@@ -815,6 +896,61 @@ impl Session {
             }
         }
         r.decode_ms = ms_since(t_dec);
+        if trace {
+            let snap_dec_end = Phase43Snap::from_core(self.kept.engine().core());
+            let p_rec = snap_prompt_end.records.saturating_sub(snap_req0.records);
+            let p_ms = snap_prompt_end.record_ms - snap_req0.record_ms;
+            let d_rec = snap_dec_end.records.saturating_sub(snap_prompt_end.records);
+            let d_ms = snap_dec_end.record_ms - snap_prompt_end.record_ms;
+            let p_gen = snap_prompt_end.vmm_gen.saturating_sub(snap_req0.vmm_gen);
+            let d_gen = snap_dec_end.vmm_gen.saturating_sub(snap_prompt_end.vmm_gen);
+            eprintln!(
+                "strata-poly: phase43_trace graphs prompt_records={} prompt_record_ms={:.2} decode_records={} decode_record_ms={:.2} prompt_vmm_gen_delta={} decode_vmm_gen_delta={} prompt_ms={:.2} decode_ms={:.2}",
+                p_rec, p_ms, d_rec, d_ms, p_gen, d_gen, r.prompt_ms, r.decode_ms
+            );
+            eprintln!(
+                "strata-poly: phase43_trace graph_sites prompt={} decode={}",
+                fmt_sites(snap_req0.sites, snap_prompt_end.sites),
+                fmt_sites(snap_prompt_end.sites, snap_dec_end.sites),
+            );
+            eprintln!(
+                "strata-poly: phase43_trace vmm_bumps prompt={} decode={}",
+                fmt_bumps(snap_req0.vmm_bumps, snap_prompt_end.vmm_bumps),
+                fmt_bumps(snap_prompt_end.vmm_bumps, snap_dec_end.vmm_bumps),
+            );
+            let mut step_parts = Vec::new();
+            for (idx, v) in mtp_step_ms.iter_mut().enumerate() {
+                if v.is_empty() {
+                    step_parts.push(format!("i{}=0/0.00/0.00", idx));
+                } else {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let mean = v.iter().sum::<f64>() / (v.len() as f64);
+                    let med = v[v.len() / 2];
+                    step_parts.push(format!(
+                        "i{}={}/{:.3}/{:.3}(min={:.3},max={:.3})",
+                        idx,
+                        v.len(),
+                        mean,
+                        med,
+                        v[0],
+                        v[v.len() - 1]
+                    ));
+                }
+            }
+            eprintln!(
+                "strata-poly: phase43_trace mtp_draft rounds={} hist_nd=[0:{},1:{},2:{},3:{},4+:{}] stop=[takes={},wants={},cap={}] step_ms=[{}]",
+                mtp_rounds,
+                mtp_hist_nd[0],
+                mtp_hist_nd[1],
+                mtp_hist_nd[2],
+                mtp_hist_nd[3],
+                mtp_hist_nd[4],
+                mtp_stop_takes,
+                mtp_stop_wants,
+                mtp_stop_cap,
+                step_parts.join(",")
+            );
+        }
         Ok(r)
     }
 }

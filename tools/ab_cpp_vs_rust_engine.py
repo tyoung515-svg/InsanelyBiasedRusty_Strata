@@ -172,12 +172,54 @@ def pct_delta(rust_val: float | None, cpp_val: float | None) -> float | None:
     return round(100.0 * (rust_val - cpp_val) / cpp_val, 2)
 
 
+def query_gpu_telemetry() -> dict | None:
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,clocks.current.graphics,clocks.current.memory,temperature.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        first = proc.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) < 5:
+            return {"raw": first}
+        return {
+            "name": parts[0],
+            "graphics_mhz": int(float(parts[1])),
+            "memory_mhz": int(float(parts[2])),
+            "temp_c": int(float(parts[3])),
+            "power_w": round(float(parts[4]), 1),
+        }
+    except Exception:
+        return None
+
+
+def fmt_gpu_telemetry(g: dict | None) -> str:
+    if not g:
+        return "unavailable"
+    if "raw" in g:
+        return g["raw"]
+    return (
+        f"{g['name']} | gfx={g['graphics_mhz']} MHz mem={g['memory_mhz']} MHz "
+        f"temp={g['temp_c']} C power={g['power_w']} W"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="C++ vs Rust strata-poly A/B verification gate")
     ap.add_argument("--cpp-bin", default=str(REPO / "build" / "bin" / "strata-poly.exe"))
     ap.add_argument("--rust-bin", default=str(REPO / "rust" / "target" / "release" / "strata-poly.exe"))
     ap.add_argument("--model", default=B.BASE_GGUF)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--warmup", type=int, default=1, help="Untimed warmup passes per engine before Gate 4 (0 disables)")
+    ap.add_argument("--depths", default="1k,4k,16k", help="Comma-separated depths for Gate 4 (subset of 1k,4k,16k)")
     ap.add_argument("--max-new-parity", type=int, default=128)
     ap.add_argument("--max-new-perf", type=int, default=256)
     ap.add_argument("--vram-tol-mib", type=int, default=64)
@@ -194,9 +236,13 @@ def main() -> int:
         "rust_bin": args.rust_bin,
         "model": args.model,
         "reps": args.reps,
+        "warmup": args.warmup,
+        "depths": [d.strip() for d in args.depths.split(",") if d.strip()],
         "identity": {},
         "parity": [],
         "startup_memory": {},
+        "gpu_start": None,
+        "gpu_end": None,
         "perf": {},
     }
 
@@ -351,12 +397,33 @@ def main() -> int:
 
     # 4. Interleaved Performance A/B
     if not args.skip_perf:
-        print(f"\n=== Gate 4: Interleaved Performance A/B ({args.reps} reps, --follow --lookup 0) ===", flush=True)
-        plan = [
+        print(f"\n=== Gate 4: Interleaved Performance A/B ({args.reps} reps, warmup={args.warmup}, --follow --lookup 0) ===", flush=True)
+        full_plan = [
             ("1k", 2048),
             ("4k", 6144),
             ("16k", 18432),
         ]
+        wanted_depths = set(results["depths"])
+        plan = [(lbl, mc) for lbl, mc in full_plan if lbl in wanted_depths]
+        if not plan:
+            raise ValueError(f"No valid depths in --depths={args.depths!r} (expected subset of 1k,4k,16k)")
+
+        if args.warmup > 0:
+            w_label, w_mc = plan[0]
+            w_pf = prompts[w_label]
+            w_args = [
+                "--model", args.model, "--kv", "q8_0", "--max-context", str(w_mc),
+                "--tokens", f"@{w_pf}", "--max-new", str(args.max_new_perf),
+                "--lookup", "0", "--no-draft",
+            ]
+            for wi in range(args.warmup):
+                run_engine(args.cpp_bin, "cpp", w_args)
+                run_engine(args.rust_bin, "rust", w_args)
+                print(f"  [warmup {wi+1}/{args.warmup} on {w_label} no_draft] done", flush=True)
+
+        results["gpu_start"] = query_gpu_telemetry()
+        print(f"  GPU start: {fmt_gpu_telemetry(results['gpu_start'])}", flush=True)
+
         for label, mc in plan:
             pf = prompts[label]
             ff = os.path.join(td, f"follow_{label}.txt")
@@ -412,11 +479,15 @@ def main() -> int:
                     acc_str = f" | acc {rs['acc_pct']['median']:.1f}% vs {cs['acc_pct']['median']:.1f}%"
                 print(
                     f"  ==> {label:3s} {mode:8s} MEDIAN: "
-                    f"dec Rust {rs['dec_tps']['median']:.2f} vs C++ {cs['dec_tps']['median']:.2f} ({dec_d:+.2f}%) | "
+                    f"dec Rust {rs['dec_tps']['median']:.2f} [{rs['dec_tps']['min']:.2f}-{rs['dec_tps']['max']:.2f}] "
+                    f"vs C++ {cs['dec_tps']['median']:.2f} [{cs['dec_tps']['min']:.2f}-{cs['dec_tps']['max']:.2f}] ({dec_d:+.2f}%) | "
                     f"pp {rs['pp_tps']['median']:.1f} vs {cs['pp_tps']['median']:.1f} ({pp_d:+.2f}%) | "
                     f"ttft {rs['ttft_ms']['median']:.0f}ms vs {cs['ttft_ms']['median']:.0f}ms{acc_str}",
                     flush=True,
                 )
+
+        results["gpu_end"] = query_gpu_telemetry()
+        print(f"  GPU end  : {fmt_gpu_telemetry(results['gpu_end'])}", flush=True)
 
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)

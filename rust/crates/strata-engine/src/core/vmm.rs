@@ -150,7 +150,7 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         freed += had.saturating_sub(k.vmm.mapped);
     }
     if freed > 0 {
-        core.bump_vmm_gen();
+        core.bump_vmm_gen_site(0);
     }
     core.kv_rows = rows;
     Ok(freed)
@@ -211,7 +211,7 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
             core.stage_narrow + 256 + K_TAIL_BYTES,
         )?;
         if core.stage_map.mapped < before {
-            core.bump_vmm_gen();
+            core.bump_vmm_gen_site(1);
         }
         core.stage_bytes = core.stage_narrow;
         core.staged_il = -1;
@@ -243,7 +243,7 @@ pub fn use_scratch(core: &mut EngineCore, model: &mut dyn ArchModel, batch: bool
     model.assign_scratch(core);
     core.prompt_scratch = batch;
     if changed {
-        core.bump_vmm_gen();
+        core.bump_vmm_gen_site(2);
     }
 }
 
@@ -322,7 +322,7 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
     let before = core.prompt_map.mapped;
     vmm_unmap(&mut core.prompt_map, 0)?;
     if core.prompt_map.mapped < before {
-        core.bump_vmm_gen();
+        core.bump_vmm_gen_site(3);
     }
     core.prompt_lent = true;
     core.budget += up_to(core.prompt_bytes, core.grain);

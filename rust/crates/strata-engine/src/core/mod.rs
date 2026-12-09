@@ -664,6 +664,10 @@ pub struct EngineCore {
     pub recording: bool,
     pub recorded: bool,
     pub vmm_gen: u64,
+    pub graph_records_total: u64,
+    pub graph_record_ms_total: f64,
+    pub graph_records_by_site: [u64; 8],
+    pub vmm_gen_bumps_by_site: [u64; 6],
     pub rows_of: Option<Vec<Row>>,
 
     // Device scratch pointers (byte addresses)
@@ -938,6 +942,10 @@ impl EngineCore {
             recording: false,
             recorded: false,
             vmm_gen: 1,
+            graph_records_total: 0,
+            graph_record_ms_total: 0.0,
+            graph_records_by_site: [0; 8],
+            vmm_gen_bumps_by_site: [0; 6],
             rows_of: None,
             r: 0,
             cur: 0,
@@ -2410,6 +2418,14 @@ impl EngineCore {
         graph::record(self, work)
     }
 
+    pub fn record_site(
+        &mut self,
+        site: usize,
+        work: impl FnMut(&mut EngineCore) -> Result<()>,
+    ) -> Result<CudaGraphExec> {
+        graph::record_site(self, site, work)
+    }
+
     pub fn sync_all_streams(&self) -> Result<()> {
         let _card = OnCard::new(self.device, self.split)?;
         unsafe {
@@ -2424,6 +2440,13 @@ impl EngineCore {
 
     pub fn bump_vmm_gen(&mut self) {
         self.vmm_gen = self.vmm_gen.wrapping_add(1);
+    }
+
+    pub fn bump_vmm_gen_site(&mut self, site: usize) {
+        self.vmm_gen = self.vmm_gen.wrapping_add(1);
+        if site < self.vmm_gen_bumps_by_site.len() {
+            self.vmm_gen_bumps_by_site[site] += 1;
+        }
     }
 
     pub fn launch_graph(&self, g: &CudaGraphExec) -> Result<()> {
