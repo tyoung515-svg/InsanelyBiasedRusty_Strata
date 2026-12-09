@@ -25,8 +25,10 @@ pub const VMM_DEP_ARENA: u8 = 1 << 1;
 pub const VMM_DEP_STAGE: u8 = 1 << 2;
 pub const VMM_DEP_PROMPT: u8 = 1 << 3;
 pub const VMM_DEP_SCRATCH: u8 = 1 << 4;
+pub const VMM_DEP_ALL: u8 =
+    VMM_DEP_KV | VMM_DEP_ARENA | VMM_DEP_STAGE | VMM_DEP_PROMPT | VMM_DEP_SCRATCH;
 
-/// Per-region VMM generation counters plus active scratch pointer identity.
+/// Per-region VMM generation counters plus active scratch pointer identity and global epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmmState {
     pub kv_gen: u64,
@@ -34,6 +36,7 @@ pub struct VmmState {
     pub stage_gen: u64,
     pub prompt_gen: u64,
     pub scratch_ptr: u64,
+    pub epoch: u64,
 }
 
 impl Default for VmmState {
@@ -44,6 +47,7 @@ impl Default for VmmState {
             stage_gen: 1,
             prompt_gen: 1,
             scratch_ptr: 0,
+            epoch: 1,
         }
     }
 }
@@ -57,6 +61,7 @@ pub struct VmmStamp {
     pub stage_gen: u64,
     pub prompt_gen: u64,
     pub scratch_ptr: u64,
+    pub epoch: u64,
 }
 
 impl VmmStamp {
@@ -69,12 +74,13 @@ impl VmmStamp {
             stage_gen: state.stage_gen,
             prompt_gen: state.prompt_gen,
             scratch_ptr: state.scratch_ptr,
+            epoch: state.epoch,
         }
     }
 
     #[inline]
     pub fn matches(&self, cur: &VmmState) -> bool {
-        if self.deps == 0 {
+        if self.deps == 0 || self.epoch != cur.epoch {
             return false;
         }
         if (self.deps & VMM_DEP_KV) != 0 && self.kv_gen != cur.kv_gen {

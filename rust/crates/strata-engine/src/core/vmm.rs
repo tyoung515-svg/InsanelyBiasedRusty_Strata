@@ -325,9 +325,12 @@ pub fn lend_prompt_with(core: &mut EngineCore, model: &mut dyn ArchModel) -> Res
 
 fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -> Result<()> {
     if core.two_scratch && core.prompt_scratch {
-        if let Some(m) = model {
-            use_scratch(core, m, false);
-        }
+        let Some(m) = model else {
+            anyhow::bail!(
+                "lend_prompt requires an ArchModel while batch scratch is mapped on prompt storage"
+            );
+        };
+        use_scratch(core, m, false);
     }
     if core.prompt_lent
         || !core.prompt_lends
@@ -441,5 +444,37 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("engine poisoned"));
+    }
+
+    #[test]
+    fn lend_prompt_without_model_rejects_active_prompt_scratch() {
+        let p = std::env::temp_dir().join(format!(
+            "strata_vmm_lend_guard_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
+        core.two_scratch = true;
+        core.prompt_scratch = true;
+        core.prompt_lends = true;
+        core.exp = 1;
+
+        let err = lend_prompt(&mut core).unwrap_err();
+        assert!(err.to_string().contains("requires an ArchModel"));
+        assert!(!core.prompt_lent);
     }
 }

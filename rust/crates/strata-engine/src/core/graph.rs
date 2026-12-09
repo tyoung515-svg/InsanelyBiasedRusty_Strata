@@ -2,10 +2,28 @@ use std::time::Instant;
 
 use anyhow::Result;
 use strata_cuda::{
-    CudaGraphExec, VmmStamp, VMM_DEP_ARENA, VMM_DEP_KV, VMM_DEP_PROMPT, VMM_DEP_SCRATCH,
+    CudaGraphExec, VmmStamp, VMM_DEP_ALL, VMM_DEP_ARENA, VMM_DEP_KV, VMM_DEP_SCRATCH,
 };
+#[cfg(test)]
+use strata_cuda::VMM_DEP_PROMPT;
 
 use super::EngineCore;
+
+/// Named graph capture sites matching `EngineCore::graph_records_by_site` (`0..8`)
+/// plus `Generic = 8` for unattributed captures requiring all VMM dependencies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum CaptureSite {
+    Draft = 0,
+    Heads = 1,
+    Shared = 2,
+    Tail = 3,
+    CardMoe = 4,
+    Passes = 5,
+    EvalTail = 6,
+    RowsHeads = 7,
+    Generic = 8,
+}
 
 /// Region dependency mask for each graph capture site:
 /// - `0=draft`: KV + arena (draft_moe_card) + scratch
@@ -13,6 +31,7 @@ use super::EngineCore;
 /// - `2=shared`, `3=tail`, `6=eval_tail`: scratch only
 /// - `4=card_moe`: arena + scratch
 /// - `5=passes`: KV + arena + scratch
+/// - `Generic` / unknown: `VMM_DEP_ALL` (all regions + stage + prompt + scratch)
 #[inline]
 pub fn site_vmm_deps(site: usize) -> u8 {
     match site {
@@ -21,11 +40,12 @@ pub fn site_vmm_deps(site: usize) -> u8 {
         2 | 3 | 6 => VMM_DEP_SCRATCH,
         4 => VMM_DEP_ARENA | VMM_DEP_SCRATCH,
         5 => VMM_DEP_KV | VMM_DEP_ARENA | VMM_DEP_SCRATCH,
-        _ => VMM_DEP_KV | VMM_DEP_ARENA | VMM_DEP_PROMPT | VMM_DEP_SCRATCH,
+        _ => VMM_DEP_ALL,
     }
 }
 
-/// Record CUDA work on `core.st` into an instantiated executable graph.
+/// Record CUDA work on `core.st` into an instantiated executable graph with conservative
+/// dependencies (`VMM_DEP_ALL`, `CaptureSite::Generic`).
 ///
 /// Mirrors `Engine::record` in `src/poly/engine.cpp`. Always resets
 /// `core.recording` back to `false` on error or panic.
@@ -33,7 +53,7 @@ pub fn record(
     core: &mut EngineCore,
     work: impl FnMut(&mut EngineCore) -> Result<()>,
 ) -> Result<CudaGraphExec> {
-    record_site(core, 0, work)
+    record_site(core, CaptureSite::Generic as usize, work)
 }
 
 /// Record CUDA work and attribute the graph capture to `site`:
@@ -239,5 +259,26 @@ mod tests {
         core.bump_vmm_gen_site(0);
         assert_eq!(core.vmm_state.kv_gen, kv0 + 2);
         assert_eq!(core.vmm_gen_bumps_by_site[0], 1);
+    }
+
+    #[test]
+    fn conservative_deps_and_epoch_invalidation() {
+        let mut core = dummy_core();
+        assert_eq!(site_vmm_deps(CaptureSite::Generic as usize), VMM_DEP_ALL);
+        assert_eq!(site_vmm_deps(999), VMM_DEP_ALL);
+        assert_ne!(VMM_DEP_ALL & strata_cuda::VMM_DEP_STAGE, 0);
+
+        let scratch_stamp = VmmStamp::capture(VMM_DEP_SCRATCH, &core.vmm_state);
+        assert!(scratch_stamp.matches(&core.vmm_state));
+
+        // General bump_vmm_gen() advances `epoch`, so even scratch-only stamps invalidate.
+        core.bump_vmm_gen();
+        assert!(!scratch_stamp.matches(&core.vmm_state));
+
+        // Unknown site fallback advances `epoch` too.
+        let scratch_stamp2 = VmmStamp::capture(VMM_DEP_SCRATCH, &core.vmm_state);
+        assert!(scratch_stamp2.matches(&core.vmm_state));
+        core.bump_vmm_gen_site(99);
+        assert!(!scratch_stamp2.matches(&core.vmm_state));
     }
 }

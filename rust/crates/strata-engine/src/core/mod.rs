@@ -2586,6 +2586,7 @@ impl EngineCore {
 
     pub fn bump_vmm_gen(&mut self) {
         self.vmm_gen = self.vmm_gen.wrapping_add(1);
+        self.vmm_state.epoch = self.vmm_state.epoch.wrapping_add(1);
         self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
         self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
         self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
@@ -2604,6 +2605,7 @@ impl EngineCore {
             3 => self.vmm_state.prompt_gen = self.vmm_state.prompt_gen.wrapping_add(1),
             4 | 5 => self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1),
             _ => {
+                self.vmm_state.epoch = self.vmm_state.epoch.wrapping_add(1);
                 self.vmm_state.kv_gen = self.vmm_state.kv_gen.wrapping_add(1);
                 self.vmm_state.arena_gen = self.vmm_state.arena_gen.wrapping_add(1);
                 self.vmm_state.stage_gen = self.vmm_state.stage_gen.wrapping_add(1);
