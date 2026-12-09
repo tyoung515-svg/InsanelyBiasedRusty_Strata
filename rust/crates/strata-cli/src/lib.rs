@@ -6,6 +6,7 @@ pub mod check;
 pub mod dflash;
 pub mod inspect;
 pub mod profile;
+pub mod route_replay;
 
 #[cfg(test)]
 mod tests {
