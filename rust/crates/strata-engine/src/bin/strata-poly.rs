@@ -33,6 +33,16 @@ fn system_seed() -> u64 {
     nanos ^ 0x9E37_79B9_7F4A_7C15
 }
 
+fn is_fatal_cuda_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("illegal memory access")
+        || lower.contains("illegal address")
+        || lower.contains("misaligned address")
+        || lower.contains("illegal instruction")
+        || lower.contains("unspecified launch failure")
+        || lower.contains("cuda_error_illegal_address")
+}
+
 fn is_fatal_cuda_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(ce) = cause.downcast_ref::<strata_cuda::CudaError>() {
@@ -40,14 +50,7 @@ fn is_fatal_cuda_error(err: &anyhow::Error) -> bool {
                 return true;
             }
         }
-        let msg = cause.to_string().to_ascii_lowercase();
-        if msg.contains("illegal memory access")
-            || msg.contains("illegal address")
-            || msg.contains("misaligned address")
-            || msg.contains("illegal instruction")
-            || msg.contains("unspecified launch failure")
-            || msg.contains("cuda_error_illegal_address")
-        {
+        if is_fatal_cuda_msg(&cause.to_string()) {
             return true;
         }
     }
@@ -1109,7 +1112,7 @@ fn serve(ss: &mut Session) -> i32 {
                 Err(e) => {
                     println!("ERR VRAM: {e}");
                     let _ = io::stdout().flush();
-                    if is_fatal_cuda_error(&e) {
+                    if is_fatal_cuda_msg(&e.to_string()) {
                         eprintln!("strata-poly: fatal CUDA error ({e}); exiting for supervisor restart");
                         return 1;
                     }
