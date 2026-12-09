@@ -1,10 +1,14 @@
 //! Minimal Rust FFI for CUDA Runtime, CUDA Driver VMM, CUDA Graphs, cuBLAS,
 //! and Windows/host platform primitives (`cpu_topology`, `direct_file`, `memory`, `stage_copy`).
 
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod blas;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod graph;
 pub mod platform;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod runtime;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod vmm;
 
 pub use blas::CublasHandle;

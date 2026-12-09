@@ -111,7 +111,9 @@ pub struct CudaGraphExec {
     slot_deps: Vec<(usize, u64)>,
 }
 
+// SAFETY: `cudaGraphExec_t` is an opaque CUDA runtime handle safe to transfer across threads.
 unsafe impl Send for CudaGraphExec {}
+// SAFETY: `cudaGraphLaunch` executes on a caller-provided stream without unsynchronized Rust aliasing.
 unsafe impl Sync for CudaGraphExec {}
 
 impl CudaGraphExec {
@@ -148,6 +150,7 @@ impl CudaGraphExec {
     }
 
     pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        // SAFETY: `stream` is a live `CudaStream` belonging to this executable's device context.
         unsafe { self.launch_raw(stream.as_raw()) }
     }
 
@@ -162,6 +165,7 @@ impl Drop for CudaGraphExec {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once on drop.
             unsafe {
                 let _ = cudaGraphExecDestroy(self.raw);
             }
@@ -179,8 +183,11 @@ impl Drop for CaptureGuard {
     fn drop(&mut self) {
         if self.active {
             let mut g: *mut c_void = std::ptr::null_mut();
-            unsafe {
-                if cudaStreamEndCapture(self.stream, &mut g) == CUDA_SUCCESS && !g.is_null() {
+            // SAFETY: `self.stream` is actively capturing; `g` receives any partial graph to clean up.
+            let rc = unsafe { cudaStreamEndCapture(self.stream, &mut g) };
+            if rc == CUDA_SUCCESS && !g.is_null() {
+                // SAFETY: `g` was just returned by `cudaStreamEndCapture` and is uniquely owned here.
+                unsafe {
                     let _ = cudaGraphDestroy(g);
                 }
             }
@@ -196,6 +203,7 @@ pub fn capture_and_instantiate<F>(stream: &CudaStream, f: F) -> Result<CudaGraph
 where
     F: FnOnce() -> Result<()>,
 {
+    // SAFETY: `stream` is a live `CudaStream` whose raw handle stays valid for the duration of capture.
     unsafe { capture_and_instantiate_raw(stream.as_raw(), f) }
 }
 

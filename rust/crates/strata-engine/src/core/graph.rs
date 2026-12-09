@@ -77,16 +77,19 @@ pub fn record_with_deps(
     core.recording = true;
     let stream = core.st;
     let mut work_err: Option<anyhow::Error> = None;
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        strata_cuda::capture_and_instantiate_raw(stream, || {
-            if let Err(e) = work(core) {
-                work_err = Some(e);
-                return Err(strata_cuda::CudaError::Message(
-                    "graph capture aborted".to_string(),
-                ));
-            }
-            Ok(())
-        })
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `stream` is `core.st`, a valid non-null CUDA stream owned by `core`.
+        unsafe {
+            strata_cuda::capture_and_instantiate_raw(stream, || {
+                if let Err(e) = work(core) {
+                    work_err = Some(e);
+                    return Err(strata_cuda::CudaError::Message(
+                        "graph capture aborted".to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        }
     }));
     core.recording = false;
 
@@ -206,11 +209,13 @@ mod tests {
 
         // Record a graph touching the VMM prompt region and a non-dependent scratch graph.
         let g_prompt = record_with_deps(&mut core, 3, VMM_DEP_PROMPT | VMM_DEP_SCRATCH, |c| {
+            // SAFETY: `region_base` is mapped with `grain >= 4096` bytes during capture.
             unsafe { memset_async_raw(region_base, 0x5A, 4096, c.st)? };
             Ok(())
         })
         .unwrap();
         let g_scratch = record_with_deps(&mut core, 2, VMM_DEP_SCRATCH, |c| {
+            // SAFETY: `fixed_buf` is a live 4096-byte device allocation.
             unsafe { memset_async_raw(fixed_buf, 0x3C, 4096, c.st)? };
             Ok(())
         })
@@ -218,6 +223,7 @@ mod tests {
 
         core.launch_graph(&g_prompt).unwrap();
         core.launch_graph(&g_scratch).unwrap();
+        // SAFETY: `core.st` is a live CUDA stream owned by `core`.
         unsafe { stream_synchronize(core.st).unwrap() };
 
         // Unmap the VMM region and bump prompt_gen (site 3).
@@ -228,18 +234,21 @@ mod tests {
         let err = core.launch_graph(&g_prompt).unwrap_err();
         assert!(err.to_string().contains("stale CUDA graph"));
         core.launch_graph(&g_scratch).unwrap();
+        // SAFETY: `core.st` is a live CUDA stream owned by `core`.
         unsafe { stream_synchronize(core.st).unwrap() };
 
         // Remap the VMM region to the same virtual base, re-record, and replay cleanly.
         super::super::vmm::vmm_map(&mut region, grain, grain, "test prompt").unwrap();
         assert_eq!(region.base, region_base);
         let g_prompt2 = record_with_deps(&mut core, 3, VMM_DEP_PROMPT | VMM_DEP_SCRATCH, |c| {
+            // SAFETY: `region_base` was remapped with `grain >= 4096` bytes above.
             unsafe { memset_async_raw(region_base, 0xA5, 4096, c.st)? };
             Ok(())
         })
         .unwrap();
         core.launch_graph(&g_prompt2).unwrap();
         core.launch_graph(&g_scratch).unwrap();
+        // SAFETY: `core.st` is a live CUDA stream owned by `core`.
         unsafe { stream_synchronize(core.st).unwrap() };
 
         drop(region);

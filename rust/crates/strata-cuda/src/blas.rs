@@ -29,11 +29,14 @@ pub struct CublasHandle {
     device: i32,
 }
 
+// SAFETY: `cublasHandle_t` synchronization is serialized by caller/`OnCard` context on CUDA runtime thread-safe handles.
 unsafe impl Send for CublasHandle {}
+// SAFETY: `CublasHandle` methods only call thread-safe CUDA/cuBLAS stream APIs on its handle.
 unsafe impl Sync for CublasHandle {}
 
 impl CublasHandle {
     pub fn new(stream: &CudaStream) -> Result<Self> {
+        // SAFETY: `stream` is a live `CudaStream` whose raw handle remains valid during handle creation.
         unsafe { Self::from_raw_stream(stream.as_raw()) }
     }
 
@@ -58,6 +61,7 @@ impl CublasHandle {
     }
 
     pub fn set_stream(&self, stream: &CudaStream) -> Result<()> {
+        // SAFETY: `stream` is a live `CudaStream` whose raw handle is valid for this call.
         unsafe { self.set_stream_raw(stream.as_raw()) }
     }
 
@@ -76,6 +80,7 @@ impl Drop for CublasHandle {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is non-null, owned solely by `self`, and destroyed once here.
             unsafe {
                 let _ = cublasDestroy_v2(self.raw);
             }

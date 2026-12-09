@@ -71,8 +71,11 @@ pub fn draft_input(
 
     let emb_t0 = core.draft_trace_active.then(std::time::Instant::now);
     for (t, &tok) in tokens.iter().take(n).enumerate() {
+        // SAFETY: `core.h_r` has capacity for `n * e` floats (`t < n`).
+        let dst = unsafe { core.h_r.add(t * e) };
+        // SAFETY: `dst` points to `e` writable floats in `core.h_r`.
         unsafe {
-            core.input(tok, row + t as i64, core.h_r.add(t * e))?;
+            core.input(tok, row + t as i64, dst)?;
         }
     }
     if let Some(t) = emb_t0 {
@@ -82,6 +85,7 @@ pub fn draft_input(
     core.trace_draft_h2d_start()?;
     if n < K_STAGE_ROWS {
         check_rc(
+            // SAFETY: `core.h_r` holds `n * e` floats, `core.cur` has matching device scratch capacity, and `core.st` is live.
             unsafe {
                 strata_copy2(
                     core.h_r.cast::<c_void>(),
@@ -96,6 +100,7 @@ pub fn draft_input(
             "strata_copy2(draft_input)",
         )?;
     } else {
+        // SAFETY: `core.cur` and `core.h_r` each hold at least `n * e` floats for async H2D on `core.st`.
         unsafe {
             memcpy_h2d_async_raw(
                 core.cur,
@@ -111,6 +116,7 @@ pub fn draft_input(
     core.trace_draft_kern_start()?;
 
     check_rc(
+        // SAFETY: `core.cur`, `d_enorm`, and `core.r` hold valid device buffers for `n` rows of size `e`.
         unsafe {
             strata_rms_norm(
                 core.cur as *const f32,
@@ -126,6 +132,7 @@ pub fn draft_input(
         "strata_rms_norm(d_enorm)",
     )?;
     check_rc(
+        // SAFETY: `h`, `d_hnorm`, and `core.r + e*4` hold valid device buffers for `n` rows of size `e`.
         unsafe {
             strata_rms_norm(
                 h as *const f32,
@@ -147,6 +154,7 @@ pub fn draft_input(
 
     let attn_norm = core.layers[core.n_layer].attn_norm;
     check_rc(
+        // SAFETY: `x`, `attn_norm`, and `core.xn` hold valid device buffers for `n` rows of size `e`.
         unsafe {
             strata_rms_norm(
                 x as *const f32,
@@ -162,6 +170,7 @@ pub fn draft_input(
         "strata_rms_norm(draft attn_norm)",
     )?;
     check_rc(
+        // SAFETY: `core.xn` and `core.xq` hold valid device buffers for `e * n` elements.
         unsafe {
             strata_native_quantize_q8_1(
                 core.xn as *const f32,
@@ -193,6 +202,7 @@ pub fn default_draft_rows<M: ArchModel + ?Sized>(
     }
     let hn_last = core.hn + (n * e * std::mem::size_of::<f32>()) as u64;
     check_rc(
+        // SAFETY: `hn_last` and `core.hn` are disjoint `e`-float slices inside `core.hn` on `core.st`.
         unsafe {
             strata_copy2(
                 hn_last as *const c_void,
@@ -227,11 +237,13 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
     model.block_attend(core, pos, 1)?;
 
     check_rc(
+        // SAFETY: `core.ao` and `x` are valid device vectors of `e` floats.
         unsafe { strata_axpy(core.ao as *const f32, 1.0, x as *mut f32, e as i32, 1, core.st.cast()) },
         "strata_axpy(draft ao)",
     )?;
     let ffn_norm = core.layers[n_layer].ffn_norm;
     check_rc(
+        // SAFETY: `x`, `ffn_norm`, and `core.xn` hold valid `e`-float buffers.
         unsafe {
             strata_rms_norm(
                 x as *const f32,
@@ -247,6 +259,7 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
         "strata_rms_norm(draft ffn_norm)",
     )?;
     check_rc(
+        // SAFETY: `core.xn` and `core.xq` hold valid `e`-element buffers.
         unsafe {
             strata_native_quantize_q8_1(
                 core.xn as *const f32,
@@ -261,6 +274,7 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
 
     model.router_scores(core, n_layer, 1)?;
     check_rc(
+        // SAFETY: `core.rl`/`core.h_rl` (`n_expert` floats) and `core.xn`/`core.h_x` (`e` floats) have matching sizes.
         unsafe {
             strata_copy2(
                 core.rl as *const c_void,
@@ -284,11 +298,13 @@ pub fn default_draft_step<M: ArchModel + ?Sized>(
     }
 
     check_rc(
+        // SAFETY: `core.fo` and `x` are valid `e`-float device vectors.
         unsafe { strata_axpy(core.fo as *const f32, 1.0, x as *mut f32, e as i32, 1, core.st.cast()) },
         "strata_axpy(draft fo)",
     )?;
     let d_head = core.d_head;
     check_rc(
+        // SAFETY: `x`, `d_head`, and `own` are valid `e`-float device buffers.
         unsafe {
             strata_rms_norm(
                 x as *const f32,
@@ -362,6 +378,7 @@ pub fn draft(
     }
 
     if i == 0 {
+        // SAFETY: `core.st` is a live CUDA stream owned by `core`.
         unsafe { stream_synchronize(core.st)? };
     }
     core.trace_draft_begin()?;
@@ -370,6 +387,7 @@ pub fn draft(
             model.draft_step(core, token, i)?;
             let dv = core.draft_rows() as i32;
             check_rc(
+                // SAFETY: `core.logits_dev` has `dv` logits and `core.h_guess` is host-mapped output storage.
                 unsafe {
                     strata_likeliest(
                         core.logits_dev as *const f32,
@@ -391,6 +409,7 @@ pub fn draft(
         // SAFETY: `core.st` is a live CUDA stream and `core.ev_draft_t1` was initialized in `trace_draft_begin`.
         unsafe { core.ev_draft_t1.record_raw(core.st)? };
     }
+    // SAFETY: `core.st` is a live CUDA stream; synchronizing completes `core.h_guess` before reading it.
     unsafe { stream_synchronize(core.st)? };
     if trace_was_active {
         let stream_elapsed_ms = core.ev_draft_t0.elapsed_time(&core.ev_draft_t1)?;
@@ -418,6 +437,7 @@ pub fn draft(
         core.ahead_pos = core.pos;
         core.ahead_tok = token;
     }
+    // SAFETY: `core.st` was synchronized above so `core.h_guess` is fully written and non-aliasing.
     let guess = unsafe { *core.h_guess };
     Ok((guess.token, guess.prob))
 }

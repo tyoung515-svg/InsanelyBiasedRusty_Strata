@@ -179,14 +179,7 @@ pub fn widen_stage(core: &mut EngineCore) -> Result<()> {
     {
         return Ok(());
     }
-    unsafe {
-        if !core.up.is_null() {
-            stream_synchronize(core.up)?;
-        }
-        if !core.st.is_null() {
-            stream_synchronize(core.st)?;
-        }
-    }
+    core.sync_compute_and_prefetch_streams()?;
     let want = up_to(core.stage_wide + 256 + K_TAIL_BYTES, core.grain)
         .saturating_sub(core.stage_map.mapped);
     let (free_b, _) = mem_get_info()?;
@@ -283,14 +276,7 @@ fn take_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         }
         return Ok(());
     }
-    unsafe {
-        if !core.up.is_null() {
-            stream_synchronize(core.up)?;
-        }
-        if !core.st.is_null() {
-            stream_synchronize(core.st)?;
-        }
-    }
+    core.sync_compute_and_prefetch_streams()?;
     let want = up_to(core.prompt_bytes, core.grain);
     let (free_b, _) = mem_get_info()?;
     let quarter = ((core.reserve_mib.max(0) as usize) << 20) / 4;
@@ -368,9 +354,10 @@ pub fn end_read_with(core: &mut EngineCore, model: &mut dyn ArchModel) -> Result
     if let Some(ref mut next) = core.next {
         let (nc, nm) = (next.core_mut() as *mut EngineCore, next.model_mut() as *mut dyn ArchModel);
         // SAFETY: `next.core` and `next.model` are disjoint fields inside `PolyEngineImpl`.
-        unsafe {
-            end_read_with(&mut *nc, &mut *nm)?;
-        }
+        let next_core = unsafe { &mut *nc };
+        // SAFETY: `next.model` is disjoint from `next.core` inside `PolyEngineImpl`.
+        let next_model = unsafe { &mut *nm };
+        end_read_with(next_core, next_model)?;
     }
     Ok(())
 }

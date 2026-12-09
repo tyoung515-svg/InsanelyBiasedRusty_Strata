@@ -4,14 +4,20 @@
 pub(crate) static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub mod cache;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod draft;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod graph;
 pub mod moe;
 pub mod read;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod slots;
 pub mod state;
 pub mod step;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod vmm;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+pub mod vmm_sim;
 pub use slots::{InFlight, SlotPinBuf, SlotTable};
 
 use std::collections::BTreeMap;
