@@ -4,6 +4,9 @@
 
 #include "draft_head_q4.hpp"
 #include "qwen4_fused.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "qwen4_gr_fused.hpp"
+#endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
@@ -504,10 +507,20 @@ void Qwen4Exp::alloc_caches() {
     }
 
     if (!q8_cnt_) {
-        const size_t n_cnt = static_cast<size_t>(std::max(hc_lr_, n_embd_) / 32);
+        const size_t n_cnt = std::max<size_t>(
+            {16, static_cast<size_t>((hc_lr_ + 31) / 32 + 1), static_cast<size_t>((n_embd_ + 31) / 32)});
         q8_cnt_ = static_cast<unsigned*>(dmalloc(n_cnt * sizeof(unsigned), "Q4 q8_cnt"));
         zero_vram(q8_cnt_, n_cnt * sizeof(unsigned));
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!gr_fused_part_ && q4_gr_fused_enabled()) {
+        const auto sc = q4_gr_fused_scratch_size(n_embd_, hc_, hc_lr_, 8);
+        if (sc.part_floats > 0 && sc.ssg_floats > 0) {
+            gr_fused_part_ = static_cast<float*>(dmalloc(sc.part_floats * sizeof(float), "GR fused part"));
+            gr_fused_ssg_ = static_cast<float*>(dmalloc(sc.ssg_floats * sizeof(float), "GR fused ssg"));
+        }
+    }
+#endif
 
     if (draft_ && output_.p && !draft_head_init_) {
         setup_draft_head_q4();
@@ -967,9 +980,48 @@ void Qwen4Exp::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
     }
 }
 
+bool Qwen4Exp::try_gr_fused(const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
+                            const Dev& w_inj, float* r_io, const float* block_out, const float* prev_inj,
+                            float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (n < 1 || n > 2 || !gr_fused_part_ || !gr_fused_ssg_) return false;
+    if (!w_norm.p || !w_up.p) return false;
+    const bool has_merged = (w_down_inj.p != nullptr);
+    const Dev& wd = has_merged ? w_down_inj : w_down;
+    if (!wd.p) return false;
+    const bool has_inj = has_merged || (w_inj.p != nullptr);
+    return q4_gr_fused_read(static_cast<int>(wd.type), wd.p,
+                            (!has_merged && w_inj.p) ? static_cast<int>(w_inj.type) : 0,
+                            (!has_merged && w_inj.p) ? w_inj.p : nullptr,
+                            has_inj,
+                            static_cast<int>(w_up.type), w_up.p,
+                            r_io, block_out, prev_inj, fp(w_norm),
+                            out_mixed, out_xq, out_inj,
+                            gr_fused_part_, gr_fused_ssg_, q8_cnt_,
+                            n_embd_, hc_, hc_lr_, n, rms_eps_, st_);
+#else
+    (void) w_norm; (void) w_down_inj; (void) w_down; (void) w_up; (void) w_inj;
+    (void) r_io; (void) block_out; (void) prev_inj;
+    (void) out_mixed; (void) out_xq; (void) out_inj; (void) n;
+    return false;
+#endif
+}
+
 void Qwen4Exp::hc_mix(const float* r, const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
                       const Dev& w_inj, float* mixed_out, float* inj_out, int n,
                       void* mixed_xq, float* r_write, const float* prev_bo, const float* prev_inj) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (n >= 1 && n <= 2 && q4_gr_fused_enabled() && (!r_write || r_write == r)) {
+        const bool apply = (r_write != nullptr && prev_bo != nullptr && prev_inj != nullptr);
+        if (try_gr_fused(w_norm, w_down_inj, w_down, w_up, w_inj,
+                         apply ? r_write : const_cast<float*>(r),
+                         apply ? prev_bo : nullptr,
+                         apply ? prev_inj : nullptr,
+                         mixed_out, mixed_xq, inj_out, n)) {
+            return;
+        }
+    }
+#endif
     const bool small = (n >= 1 && n <= 8);
     const Dev& down = w_down_inj.p ? w_down_inj : w_down;
     const bool has_inj = (w_down_inj.p != nullptr);

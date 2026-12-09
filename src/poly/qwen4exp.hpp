@@ -127,6 +127,9 @@ private:
                 const Dev& w_inj, float* mixed_out, float* inj_out, int n,
                 void* mixed_xq = nullptr, float* r_write = nullptr, const float* prev_bo = nullptr,
                 const float* prev_inj = nullptr);
+    bool try_gr_fused(const Dev& w_norm, const Dev& w_down_inj, const Dev& w_down, const Dev& w_up,
+                      const Dev& w_inj, float* r_io, const float* block_out, const float* prev_inj,
+                      float* out_mixed, void* out_xq, float* out_inj, int n);
     bool defer_moe_combine(const Layer& L, int n) const;
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
@@ -199,6 +202,7 @@ private:
     float *inj_attn_ = nullptr, *inj_ffn_ = nullptr;
     void *hc_xq_ = nullptr, *hc_lo_xq_ = nullptr, *attn_q8_ = nullptr, *sh_q8_ = nullptr;
     unsigned* q8_cnt_ = nullptr;
+    float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
 
     // Opt-in planar Q4_0 draft LM head & curated draft vocabulary
     bool draft_head_init_ = false;

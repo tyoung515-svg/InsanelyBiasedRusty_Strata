@@ -39,6 +39,7 @@ use crate::kernels::{
     strata_q4_draft_head_act_bytes, strata_q4_draft_head_bytes, strata_q4_draft_head_gemv,
     strata_q4_draft_head_pack, strata_q4_draft_head_type_align,
     strata_q4_draft_head_type_supported, strata_q4_gdn_decode_fused, strata_q4_gr_down_silu_quant,
+    strata_q4_gr_fused_enabled, strata_q4_gr_fused_read, strata_q4_gr_fused_scratch_size,
     strata_q4_gr_gate_mean_quant, strata_q4_gr_norm_quant, strata_q4_gr_silu_quant,
     strata_q4_gr_split_silu_quant, strata_q4_gr_up_gate_mean_quant, strata_q4_gr_write,
     strata_q4_gr_write_norm_quant, strata_q4_likeliest_remap, strata_q4_moe_combine_gr_write,
@@ -420,6 +421,8 @@ pub struct Qwen4Exp {
     attn_q8: u64,
     sh_q8: u64,
     q8_cnt: u64,
+    gr_fused_part: u64,
+    gr_fused_ssg: u64,
 
     // Opt-in planar Q4_0 draft LM head & curated draft vocabulary
     draft_head_init: bool,
@@ -602,6 +605,8 @@ impl Qwen4Exp {
             attn_q8: 0,
             sh_q8: 0,
             q8_cnt: 0,
+            gr_fused_part: 0,
+            gr_fused_ssg: 0,
             draft_head_init: false,
             draft_head_q4: 0,
             draft_head_act: 0,
@@ -980,6 +985,77 @@ impl Qwen4Exp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn try_gr_fused(
+        &self,
+        core: &EngineCore,
+        w_norm: &Dev,
+        w_down_inj: &Dev,
+        w_down: &Dev,
+        w_up: &Dev,
+        w_inj: &Dev,
+        r_io: u64,
+        block_out: u64,
+        prev_inj: u64,
+        out_mixed: u64,
+        out_xq: u64,
+        out_inj: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if !(1..=2).contains(&n) || self.gr_fused_part == 0 || self.gr_fused_ssg == 0 {
+            return Ok(false);
+        }
+        if w_norm.p == 0 || w_up.p == 0 {
+            return Ok(false);
+        }
+        let has_merged = w_down_inj.p != 0;
+        let wd = if has_merged { w_down_inj } else { w_down };
+        if wd.p == 0 {
+            return Ok(false);
+        }
+        let has_inj = has_merged || w_inj.p != 0;
+        let w_inj_type = if !has_merged && w_inj.p != 0 {
+            w_inj.dtype as i32
+        } else {
+            0
+        };
+        let w_inj_ptr = if !has_merged && w_inj.p != 0 {
+            w_inj.p as *const c_void
+        } else {
+            std::ptr::null()
+        };
+        Ok(check_bool(
+            unsafe {
+                strata_q4_gr_fused_read(
+                    wd.dtype as i32,
+                    wd.p as *const c_void,
+                    w_inj_type,
+                    w_inj_ptr,
+                    i32::from(has_inj),
+                    w_up.dtype as i32,
+                    w_up.p as *const c_void,
+                    r_io as *mut f32,
+                    block_out as *const f32,
+                    prev_inj as *const f32,
+                    w_norm.p as *const f32,
+                    out_mixed as *mut f32,
+                    out_xq as *mut c_void,
+                    out_inj as *mut f32,
+                    self.gr_fused_part as *mut f32,
+                    self.gr_fused_ssg as *mut f32,
+                    self.q8_cnt as *mut u32,
+                    core.n_embd as i32,
+                    self.hc as i32,
+                    self.hc_lr as i32,
+                    n as i32,
+                    core.rms_eps,
+                    core.st,
+                )
+            },
+            "strata_q4_gr_fused_read",
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix(
         &self,
         core: &mut EngineCore,
@@ -997,6 +1073,23 @@ impl Qwen4Exp {
         prev_bo: u64,
         prev_inj: u64,
     ) -> Result<()> {
+        if (1..=2).contains(&n)
+            && self.gr_fused_part != 0
+            && self.gr_fused_ssg != 0
+            && (r_write == 0 || r_write == r)
+            && unsafe { strata_q4_gr_fused_enabled() > 0 }
+        {
+            let apply = r_write != 0 && prev_bo != 0 && prev_inj != 0;
+            let r_io = if apply { r_write } else { r };
+            let bo = if apply { prev_bo } else { 0 };
+            let pinj = if apply { prev_inj } else { 0 };
+            if self.try_gr_fused(
+                core, w_norm, w_down_inj, w_down, w_up, w_inj, r_io, bo, pinj, mixed_out,
+                mixed_xq, inj_out, n,
+            )? {
+                return Ok(());
+            }
+        }
         let small = (1..=8).contains(&n);
         let down = if w_down_inj.p != 0 {
             *w_down_inj
@@ -3955,10 +4048,34 @@ impl ArchModel for Qwen4Exp {
         }
 
         if self.q8_cnt == 0 {
-            let n_cnt = self.hc_lr.max(core.n_embd) / 32;
+            let n_cnt = (self.hc_lr.div_ceil(32) + 1)
+                .max(core.n_embd / 32)
+                .max(16);
             let bytes = n_cnt * std::mem::size_of::<u32>();
             self.q8_cnt = core.dmalloc(bytes, "Q4 q8_cnt")?;
             core.zero_vram(self.q8_cnt, bytes)?;
+        }
+        if self.gr_fused_part == 0 && unsafe { strata_q4_gr_fused_enabled() > 0 } {
+            let mut part_floats: usize = 0;
+            let mut ssg_floats: usize = 0;
+            unsafe {
+                strata_q4_gr_fused_scratch_size(
+                    core.n_embd as i32,
+                    self.hc as i32,
+                    self.hc_lr as i32,
+                    8,
+                    &mut part_floats,
+                    &mut ssg_floats,
+                );
+            }
+            if part_floats > 0 && ssg_floats > 0 {
+                self.gr_fused_part = core.dmalloc(
+                    part_floats * std::mem::size_of::<f32>(),
+                    "GR fused part",
+                )?;
+                self.gr_fused_ssg =
+                    core.dmalloc(ssg_floats * std::mem::size_of::<f32>(), "GR fused ssg")?;
+            }
         }
 
         if core.draft && core.output.p != 0 && !self.draft_head_init {

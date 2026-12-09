@@ -145,6 +145,10 @@ One test-only hunk since (2026-10-19, correctness checks of DeepSeek V4 Flash an
 list is over Linux's 128 KiB single-argument limit. `tools/qwen35/q36_llama_dump.cpp` (upstream's llama.cpp-side parity
 program, not part of the build) takes the same `@FILE` for `--tokens` and `--force`. Nothing on the serve path changes.
 
+## Opt-in Ports from PolyStrata (`4918713..3649b66`, default OFF)
+
+- **`STRATA_POLY_GR_FUSED=1`** (from PolyStrata `a964020`, `becd21d`, source commit `3649b66`, MIT): `src/poly/qwen4_gr_fused.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::hc_mix` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) for `n <= 2`.
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of

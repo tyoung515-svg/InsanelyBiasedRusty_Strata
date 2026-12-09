@@ -6,6 +6,7 @@
 #include "gdn_mma.hpp"
 #include "mmq.hpp"
 #include "qwen4_fused.hpp"
+#include "qwen4_gr_fused.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include "ggml.h"
@@ -312,6 +313,16 @@ int32_t strata_q4_draft_head_pack(const void* hs, uint32_t st, int32_t ni, int64
 int32_t strata_q4_draft_head_gemv(const void* q4, const float* x, void* ab, float* y, int32_t ni, int64_t nr, int32_t nc, float scl, void* s) { return run_void([&] { strata::poly::q4_draft_head_gemv(q4, x, ab, y, ni, nr, nc, scl, s); }); }
 int32_t strata_q4_draft_head_gather_rows(const void* src, int64_t rb, const int32_t* vd, int64_t orw, void* dst, void* s) { return run_void([&] { strata::poly::q4_draft_head_gather_rows(src, rb, vd, orw, dst, s); }); }
 int32_t strata_q4_likeliest_remap(const float* l, int32_t n, const int32_t* vd, strata_likeliest_t* out, void* s) { return run_void([&] { strata::poly::q4_likeliest_remap(l, n, vd, reinterpret_cast<strata::poly::Likeliest*>(out), s); }); }
+
+int32_t strata_q4_gr_fused_enabled(void) { return run_bool([&] { return strata::poly::q4_gr_fused_enabled(); }); }
+void strata_q4_gr_fused_scratch_size(int32_t ne, int32_t hc, int32_t hclr, int32_t mr, size_t* pf, size_t* sf) {
+    const auto sc = strata::poly::q4_gr_fused_scratch_size(ne, hc, hclr, mr);
+    if (pf) *pf = sc.part_floats;
+    if (sf) *sf = sc.ssg_floats;
+}
+int32_t strata_q4_gr_fused_read(int32_t wdt, const void* wd, int32_t wit, const void* wi, int32_t hi, int32_t wut, const void* wu, float* rio, const float* bo, const float* pi, const float* wn, float* om, void* oxq, float* oi, float* pb, float* sb, uint32_t* cnt, int32_t ne, int32_t hc, int32_t hclr, int32_t rows, float eps, void* s) {
+    return run_bool([&] { return strata::poly::q4_gr_fused_read(wdt, wd, wit, wi, hi != 0, wut, wu, rio, bo, pi, wn, om, oxq, oi, pb, sb, reinterpret_cast<unsigned*>(cnt), ne, hc, hclr, rows, eps, s); });
+}
 
 // ---- 11. Native MMVQ ----
 size_t strata_native_q8_1_bytes(int32_t ni, int32_t nc) { return run_val<size_t>(0, [&] { return strata::kernels::native_q8_1_bytes(ni, nc); }); }

@@ -1625,6 +1625,41 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn strata_q4_gr_fused_enabled() -> i32;
+    pub fn strata_q4_gr_fused_scratch_size(
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        max_rows: i32,
+        part_floats: *mut usize,
+        ssg_floats: *mut usize,
+    );
+    pub fn strata_q4_gr_fused_read(
+        w_down_type: i32,
+        w_down: *const c_void,
+        w_inj_type: i32,
+        w_inj: *const c_void,
+        has_inject: i32,
+        w_up_type: i32,
+        w_up: *const c_void,
+        r_io: *mut f32,
+        block_out: *const f32,
+        prev_inject: *const f32,
+        w_norm: *const f32,
+        out_mixed: *mut f32,
+        out_xq: *mut c_void,
+        out_inj: *mut f32,
+        part_buf: *mut f32,
+        ssg_buf: *mut f32,
+        q8_cnt: *mut u32,
+        n_embd: i32,
+        hc: i32,
+        hc_lr: i32,
+        rows: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
