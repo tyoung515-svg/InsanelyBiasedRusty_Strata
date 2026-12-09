@@ -638,3 +638,369 @@ fn load_draft_vocab_file_validation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn det_f32(n: usize, seed: u32, scale: f32) -> Vec<f32> {
+    let mut x = seed.wrapping_add(0x9E37_79B9);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let u = ((x & 0xFFFF) as f32 / 32768.0) - 1.0;
+        out.push(u * scale);
+    }
+    out
+}
+
+fn det_q8_0(n_elems: usize, seed: u32, scale_f16_bits: u16) -> Vec<u8> {
+    assert_eq!(n_elems % 32, 0);
+    let n_blocks = n_elems / 32;
+    let mut x = seed.wrapping_add(0x85EB_CA6B);
+    let mut out = Vec::with_capacity(n_blocks * 34);
+    for _ in 0..n_blocks {
+        out.extend_from_slice(&scale_f16_bits.to_le_bytes());
+        for _ in 0..32 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let q = ((x & 0x3F) as i8) - 32;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+fn write_runnable_1layer_qwen4_gguf(path: &std::path::Path) {
+    use strata_gguf::GgmlType;
+
+    let arch = "qwen4exp";
+    let mut w = GgufWriter::new(arch);
+    let n_embd = 64usize;
+    let n_vocab = 64usize;
+    let n_expert = 4usize;
+    let n_used = 2usize;
+    let n_ff_exp = 32usize;
+    let n_ff_shexp = 32usize;
+    let hc = 4usize;
+    let hc_lr = 32usize;
+    let hc_dim = hc * n_embd; // 256
+    let conv_dim = 256usize;
+    let d_inner = 128usize;
+    let v_heads = 4usize;
+    let s_dim = 32usize;
+
+    w.add_u32(&format!("{arch}.block_count"), 1);
+    w.add_u32(&format!("{arch}.embedding_length"), n_embd as u32);
+    w.add_u32(&format!("{arch}.vocab_size"), n_vocab as u32);
+    w.add_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6);
+    w.add_u32(&format!("{arch}.expert_count"), n_expert as u32);
+    w.add_u32(&format!("{arch}.expert_used_count"), n_used as u32);
+    w.add_u32(&format!("{arch}.expert_feed_forward_length"), n_ff_exp as u32);
+    w.add_u32(
+        &format!("{arch}.expert_shared_feed_forward_length"),
+        n_ff_shexp as u32,
+    );
+    w.add_u32(&format!("{arch}.hyper_connection.count"), hc as u32);
+    w.add_u32(&format!("{arch}.hyper_connection.low_rank"), hc_lr as u32);
+    w.add_u32(&format!("{arch}.attention.head_count"), 4);
+    w.add_u32(&format!("{arch}.attention.head_count_kv"), 2);
+    w.add_u32(&format!("{arch}.attention.key_length"), 32);
+    w.add_u32(&format!("{arch}.attention.value_length"), 32);
+    w.add_u32(&format!("{arch}.rope.dimension_count"), 32);
+    w.add_i32_array(&format!("{arch}.rope.dimension_sections"), &[8, 4, 4, 0]);
+    w.add_f32(&format!("{arch}.rope.freq_base"), 1_000_000.0);
+    w.add_u32(&format!("{arch}.ssm.state_size"), s_dim as u32);
+    w.add_u32(&format!("{arch}.ssm.group_count"), 2);
+    w.add_u32(&format!("{arch}.ssm.time_step_rank"), v_heads as u32);
+    w.add_u32(&format!("{arch}.ssm.inner_size"), d_inner as u32);
+    w.add_u32(&format!("{arch}.ssm.conv_kernel"), 4);
+    w.add_u32(&format!("{arch}.full_attention_interval"), 4);
+    w.add_i32_array(&format!("{arch}.attention.compress_ratios"), &[0]);
+
+    // Embeddings and output head
+    w.add_tensor_f32(
+        "token_embd.weight",
+        vec![n_embd as u64, n_vocab as u64],
+        &det_f32(n_embd * n_vocab, 1, 0.5),
+    );
+    w.add_tensor_f32("output_hc_norm.weight", vec![hc_dim as u64], &vec![1.0f32; hc_dim]);
+    w.add_tensor_f32(
+        "output_hc_down.weight",
+        vec![hc_dim as u64, hc_lr as u64],
+        &det_f32(hc_dim * hc_lr, 2, 0.15),
+    );
+    w.add_tensor_f32(
+        "output_hc_up.weight",
+        vec![hc_lr as u64, hc_dim as u64],
+        &det_f32(hc_lr * hc_dim, 3, 0.15),
+    );
+    w.add_tensor_f32(
+        "output.weight",
+        vec![n_embd as u64, n_vocab as u64],
+        &det_f32(n_embd * n_vocab, 4, 0.35),
+    );
+
+    // Layer 0 HC + GDN
+    w.add_tensor_f32("blk.0.hc_attn_norm.weight", vec![hc_dim as u64], &vec![1.0f32; hc_dim]);
+    w.add_tensor_f32(
+        "blk.0.hc_attn_up.weight",
+        vec![hc_lr as u64, hc_dim as u64],
+        &det_f32(hc_lr * hc_dim, 5, 0.15),
+    );
+    w.add_tensor_f32(
+        "blk.0.hc_attn_down.weight",
+        vec![hc_dim as u64, hc_lr as u64],
+        &det_f32(hc_dim * hc_lr, 6, 0.15),
+    );
+    w.add_tensor_f32(
+        "blk.0.hc_attn_inject.weight",
+        vec![hc_dim as u64, hc as u64],
+        &det_f32(hc_dim * hc, 7, 0.2),
+    );
+    w.add_tensor_f32("blk.0.hc_ffn_norm.weight", vec![hc_dim as u64], &vec![1.0f32; hc_dim]);
+    w.add_tensor_f32(
+        "blk.0.hc_ffn_up.weight",
+        vec![hc_lr as u64, hc_dim as u64],
+        &det_f32(hc_lr * hc_dim, 8, 0.15),
+    );
+    w.add_tensor_f32(
+        "blk.0.hc_ffn_down.weight",
+        vec![hc_dim as u64, hc_lr as u64],
+        &det_f32(hc_dim * hc_lr, 9, 0.15),
+    );
+    w.add_tensor_f32(
+        "blk.0.hc_ffn_inject.weight",
+        vec![hc_dim as u64, hc as u64],
+        &det_f32(hc_dim * hc, 10, 0.25),
+    );
+
+    w.add_tensor_f32(
+        "blk.0.attn_qkv.weight",
+        vec![n_embd as u64, conv_dim as u64],
+        &det_f32(n_embd * conv_dim, 11, 0.12),
+    );
+    w.add_tensor_f32(
+        "blk.0.attn_gate.weight",
+        vec![n_embd as u64, d_inner as u64],
+        &det_f32(n_embd * d_inner, 12, 0.12),
+    );
+    w.add_tensor_f32(
+        "blk.0.ssm_conv1d.weight",
+        vec![4, conv_dim as u64],
+        &det_f32(4 * conv_dim, 13, 0.2),
+    );
+    w.add_tensor_f32("blk.0.ssm_dt.bias", vec![v_heads as u64], &[0.1, -0.2, 0.15, -0.1]);
+    w.add_tensor_f32("blk.0.ssm_a", vec![v_heads as u64], &[-0.5, -0.4, -0.6, -0.3]);
+    w.add_tensor_f32(
+        "blk.0.ssm_beta.weight",
+        vec![n_embd as u64, v_heads as u64],
+        &det_f32(n_embd * v_heads, 14, 0.15),
+    );
+    w.add_tensor_f32(
+        "blk.0.ssm_alpha.weight",
+        vec![n_embd as u64, v_heads as u64],
+        &det_f32(n_embd * v_heads, 15, 0.15),
+    );
+    w.add_tensor_f32("blk.0.ssm_norm.weight", vec![s_dim as u64], &vec![1.0f32; s_dim]);
+    w.add_tensor_f32(
+        "blk.0.ssm_out.weight",
+        vec![d_inner as u64, n_embd as u64],
+        &det_f32(d_inner * n_embd, 16, 0.15),
+    );
+
+    // Layer 0 MoE (shared + Q8_0 routed experts so card_moe / mmvq_ids is active)
+    w.add_tensor_f32(
+        "blk.0.ffn_gate_inp.weight",
+        vec![n_embd as u64, n_expert as u64],
+        &det_f32(n_embd * n_expert, 17, 0.4),
+    );
+    w.add_tensor_f32(
+        "blk.0.ffn_gate_shexp.weight",
+        vec![n_embd as u64, n_ff_shexp as u64],
+        &det_f32(n_embd * n_ff_shexp, 18, 0.35),
+    );
+    w.add_tensor_f32(
+        "blk.0.ffn_up_shexp.weight",
+        vec![n_embd as u64, n_ff_shexp as u64],
+        &det_f32(n_embd * n_ff_shexp, 19, 0.35),
+    );
+    w.add_tensor_f32(
+        "blk.0.ffn_down_shexp.weight",
+        vec![n_ff_shexp as u64, n_embd as u64],
+        &det_f32(n_ff_shexp * n_embd, 20, 0.4),
+    );
+    // Strong negative/mixed shared-expert gate so skipping vs applying sigmoid(sg) shifts logits sharply.
+    w.add_tensor_f32(
+        "blk.0.ffn_gate_inp_shexp.weight",
+        vec![n_embd as u64, 1],
+        &det_f32(n_embd, 21, 1.5),
+    );
+    // 0x2C00 = 0.0625 in IEEE 754 f16 -> non-zero Q8_0 routed experts
+    w.add_tensor_raw(
+        "blk.0.ffn_gate_exps.weight",
+        vec![n_embd as u64, n_ff_exp as u64, n_expert as u64],
+        GgmlType::Q8_0,
+        det_q8_0(n_embd * n_ff_exp * n_expert, 22, 0x2C00),
+    );
+    w.add_tensor_raw(
+        "blk.0.ffn_up_exps.weight",
+        vec![n_embd as u64, n_ff_exp as u64, n_expert as u64],
+        GgmlType::Q8_0,
+        det_q8_0(n_embd * n_ff_exp * n_expert, 23, 0x2C00),
+    );
+    w.add_tensor_raw(
+        "blk.0.ffn_down_exps.weight",
+        vec![n_ff_exp as u64, n_embd as u64, n_expert as u64],
+        GgmlType::Q8_0,
+        det_q8_0(n_ff_exp * n_embd * n_expert, 24, 0x2C00),
+    );
+
+    w.write_to_file(path).unwrap();
+}
+
+fn assert_logits_close(a: &[f32], b: &[f32], label: &str, tol: f32) {
+    assert_eq!(a.len(), b.len(), "{label}: logit length mismatch");
+    assert!(!a.is_empty(), "{label}: empty logits");
+    let mut max_diff = 0.0f32;
+    let mut worst_i = 0usize;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(x.is_finite() && y.is_finite(), "{label}[{i}]: non-finite ({x}, {y})");
+        let d = (x - y).abs();
+        if d > max_diff {
+            max_diff = d;
+            worst_i = i;
+        }
+    }
+    assert!(
+        max_diff <= tol,
+        "{label}: max logit diff {max_diff} > {tol} at idx {worst_i} (graphs={} vs no_graphs={})",
+        a[worst_i],
+        b[worst_i]
+    );
+}
+
+#[test]
+fn qwen4_graph_mode_transitions_match_no_graphs() {
+    use strata_engine::core::PolyEngineImpl;
+    use strata_host::PolyEngine;
+
+    if strata_cuda::runtime::device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+
+    let dir = temp_dir("graph_mode_transition");
+    let model_path = dir.join("qwen4_1l.gguf");
+    write_runnable_1layer_qwen4_gguf(&model_path);
+
+    let make_opts = |graphs: bool| {
+        let mut o = EngineOptions::new(model_path.to_string_lossy());
+        o.graphs = graphs;
+        o.batch = 2;
+        o.max_context = 128;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.draft = false;
+        o
+    };
+
+    // --- Direction 1: Full-cached -> Partial at same batch width (n=2 and n=1), plus run() <-> step() ---
+    let mut eng_g = PolyEngineImpl::open(make_opts(true)).unwrap();
+    let mut eng_ref = PolyEngineImpl::open(make_opts(false)).unwrap();
+
+    assert!(
+        eng_g.core().layers[0].slot.iter().all(|&s| s != 0),
+        "expected layer 0 to start full-cached"
+    );
+    assert!(eng_ref.core().layers[0].slot.iter().all(|&s| s != 0));
+
+    // Capture full-cached mode in step() at n=2 (call twice so card=1 and CardMoe graph is also captured & replayed).
+    eng_g.step(&[0, 1], &[1, 2]).unwrap();
+    eng_ref.step(&[0, 1], &[1, 2]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full->part step(n=2) #1 row0", 1e-4);
+    assert_logits_close(eng_g.logits_of(1), eng_ref.logits_of(1), "full->part step(n=2) #1 row1", 1e-4);
+
+    eng_g.step(&[0, 1], &[3, 4]).unwrap();
+    eng_ref.step(&[0, 1], &[3, 4]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full->part step(n=2) #2 row0", 1e-4);
+    assert_logits_close(eng_g.logits_of(1), eng_ref.logits_of(1), "full->part step(n=2) #2 row1", 1e-4);
+
+    // Also capture full-cached at n=1 via step(), then interleave run() (eval) which uses in_card_moe=false.
+    eng_g.step(&[0], &[5]).unwrap();
+    eng_ref.step(&[0], &[5]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full step(n=1) #1", 1e-4);
+
+    eng_g.bind(0).unwrap();
+    eng_ref.bind(0).unwrap();
+    eng_g.eval(&[6], true).unwrap();
+    eng_ref.eval(&[6], true).unwrap();
+    assert_logits_close(eng_g.logits(), eng_ref.logits(), "full eval(n=1) after step(n=1)", 1e-4);
+
+    eng_g.step(&[0], &[7]).unwrap();
+    eng_ref.step(&[0], &[7]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full step(n=1) after eval(n=1)", 1e-4);
+
+    // Shrink layer 0 to partial WITHOUT unmapping VRAM or changing scratch, at identical residency.
+    eng_g.core_mut().layers[0].slot[0] = 0;
+    eng_ref.core_mut().layers[0].slot[0] = 0;
+
+    eng_g.step(&[0, 1], &[8, 9]).unwrap();
+    eng_ref.step(&[0, 1], &[8, 9]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full->part shrunk step(n=2) row0", 1e-4);
+    assert_logits_close(eng_g.logits_of(1), eng_ref.logits_of(1), "full->part shrunk step(n=2) row1", 1e-4);
+
+    eng_g.step(&[0], &[10]).unwrap();
+    eng_ref.step(&[0], &[10]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "full->part shrunk step(n=1)", 1e-4);
+
+    // Verify both combine-mode slots (mode=0 and mode=1) were recorded for Shared and Tail.
+    assert!(eng_g.core().layers[0].shared.len() >= 4);
+    assert!(eng_g.core().layers[0].shared[0].is_some(), "mode=0 Shared(n=1) graph missing");
+    assert!(eng_g.core().layers[0].shared[1].is_some(), "mode=1 Shared(n=1) graph missing");
+    assert!(eng_g.core().layers[0].shared[2].is_some(), "mode=0 Shared(n=2) graph missing");
+    assert!(eng_g.core().layers[0].shared[3].is_some(), "mode=1 Shared(n=2) graph missing");
+    assert!(eng_g.core().layers[0].tail[0].is_some(), "mode=0 Tail(n=1) graph missing");
+    assert!(eng_g.core().layers[0].tail[1].is_some(), "mode=1 Tail(n=1) graph missing");
+    assert!(eng_g.core().layers[0].tail[2].is_some(), "mode=0 Tail(n=2) graph missing");
+    assert!(eng_g.core().layers[0].tail[3].is_some(), "mode=1 Tail(n=2) graph missing");
+
+    drop(eng_g);
+    drop(eng_ref);
+
+    // --- Direction 2: Partial -> Full-cached at same batch width (n=2) ---
+    let mut eng_g2 = PolyEngineImpl::open(make_opts(true)).unwrap();
+    let mut eng_ref2 = PolyEngineImpl::open(make_opts(false)).unwrap();
+
+    let saved_g = eng_g2.core().layers[0].slot[0];
+    let saved_ref = eng_ref2.core().layers[0].slot[0];
+    assert_ne!(saved_g, 0);
+    assert_ne!(saved_ref, 0);
+    eng_g2.core_mut().layers[0].slot[0] = 0;
+    eng_ref2.core_mut().layers[0].slot[0] = 0;
+
+    // Capture partial mode at n=2.
+    eng_g2.step(&[0, 1], &[11, 12]).unwrap();
+    eng_ref2.step(&[0, 1], &[11, 12]).unwrap();
+    assert_logits_close(eng_g2.logits_of(0), eng_ref2.logits_of(0), "part->full partial step(n=2) #1 row0", 1e-4);
+    assert_logits_close(eng_g2.logits_of(1), eng_ref2.logits_of(1), "part->full partial step(n=2) #1 row1", 1e-4);
+
+    eng_g2.step(&[0, 1], &[13, 14]).unwrap();
+    eng_ref2.step(&[0, 1], &[13, 14]).unwrap();
+    assert_logits_close(eng_g2.logits_of(0), eng_ref2.logits_of(0), "part->full partial step(n=2) #2 row0", 1e-4);
+    assert_logits_close(eng_g2.logits_of(1), eng_ref2.logits_of(1), "part->full partial step(n=2) #2 row1", 1e-4);
+
+    // Restore layer 0 to full-cached at identical residency.
+    eng_g2.core_mut().layers[0].slot[0] = saved_g;
+    eng_ref2.core_mut().layers[0].slot[0] = saved_ref;
+
+    eng_g2.step(&[0, 1], &[15, 16]).unwrap();
+    eng_ref2.step(&[0, 1], &[15, 16]).unwrap();
+    assert_logits_close(eng_g2.logits_of(0), eng_ref2.logits_of(0), "part->full restored step(n=2) #1 row0", 1e-4);
+    assert_logits_close(eng_g2.logits_of(1), eng_ref2.logits_of(1), "part->full restored step(n=2) #1 row1", 1e-4);
+
+    eng_g2.step(&[0, 1], &[17, 18]).unwrap();
+    eng_ref2.step(&[0, 1], &[17, 18]).unwrap();
+    assert_logits_close(eng_g2.logits_of(0), eng_ref2.logits_of(0), "part->full restored step(n=2) #2 row0", 1e-4);
+    assert_logits_close(eng_g2.logits_of(1), eng_ref2.logits_of(1), "part->full restored step(n=2) #2 row1", 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

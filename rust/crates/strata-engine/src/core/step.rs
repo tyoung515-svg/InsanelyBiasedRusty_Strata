@@ -24,6 +24,11 @@ enum GraphVecKind {
     CardMoe,
 }
 
+#[inline]
+fn moe_graph_key(rec: usize, in_card_moe: bool) -> usize {
+    (rec << 1) | usize::from(in_card_moe)
+}
+
 fn launch_replayed_vec(
     core: &mut EngineCore,
     model: &mut dyn ArchModel,
@@ -379,7 +384,8 @@ pub(crate) fn run(
         }
         unsafe { event_record(core.ev, core.st)? };
         if replay {
-            launch_replayed_vec(core, model, il, GraphVecKind::Shared, rec, |c, m_dyn| {
+            let key = moe_graph_key(rec, core.in_card_moe);
+            launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
                 m_dyn.moe_shared(c, il, m)
             })?;
         } else {
@@ -392,7 +398,8 @@ pub(crate) fn run(
         core.dbg("ffn", il as isize, core.fo, core.n_embd);
         let fixed = core.layers[il].fixed;
         if replay && fixed {
-            launch_replayed_vec(core, model, il, GraphVecKind::Tail, rec, |c, m_dyn| {
+            let key = moe_graph_key(rec, core.in_card_moe);
+            launch_replayed_vec(core, model, il, GraphVecKind::Tail, key, |c, m_dyn| {
                 m_dyn.layer_tail(c, il, m)
             })
         } else {
@@ -627,7 +634,8 @@ pub(crate) fn run(
             } else {
                 let did_card = if card && core.layers[st.il].full_cached {
                     if replay && core.layers[st.il].card == 1 {
-                        launch_replayed_vec(core, model, st.il, GraphVecKind::CardMoe, rec, |c, m_dyn| {
+                        let key = moe_graph_key(rec, core.in_card_moe);
+                        launch_replayed_vec(core, model, st.il, GraphVecKind::CardMoe, key, |c, m_dyn| {
                             let _ = super::moe::moe_card_with(c, m_dyn, st.il, n)?;
                             Ok(())
                         })?;
@@ -1174,6 +1182,7 @@ pub fn step(
             return Ok(());
         }
         if core.batched(il, n) {
+            core.in_card_moe = false;
             super::moe::moe_rows(core, Some(model), il, n)?;
         } else {
             unsafe { event_record(core.ev, core.st)? };
@@ -1186,14 +1195,16 @@ pub fn step(
             };
             core.in_card_moe = will_card;
             if step_replay {
-                launch_replayed_vec(core, model, il, GraphVecKind::Shared, rec, |c, m_dyn| {
+                let key = moe_graph_key(rec, core.in_card_moe);
+                launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
                     m_dyn.moe_shared(c, il, n)
                 })?;
             } else {
                 model.moe_shared(core, il, n)?;
             }
             if card && core.layers[il].full_cached && core.layers[il].card == 1 && step_replay {
-                launch_replayed_vec(core, model, il, GraphVecKind::CardMoe, rec, |c, m_dyn| {
+                let key = moe_graph_key(rec, core.in_card_moe);
+                launch_replayed_vec(core, model, il, GraphVecKind::CardMoe, key, |c, m_dyn| {
                     let _ = super::moe::moe_card_with(c, m_dyn, il, n)?;
                     Ok(())
                 })?;
@@ -1212,7 +1223,8 @@ pub fn step(
         }
         let fixed = core.layers[il].fixed;
         let tail_res = if step_replay && fixed {
-            launch_replayed_vec(core, model, il, GraphVecKind::Tail, rec, |c, m_dyn| {
+            let key = moe_graph_key(rec, core.in_card_moe);
+            launch_replayed_vec(core, model, il, GraphVecKind::Tail, key, |c, m_dyn| {
                 m_dyn.layer_tail(c, il, n)
             })
         } else {
