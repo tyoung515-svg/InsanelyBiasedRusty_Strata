@@ -396,10 +396,11 @@ const _: () = {
 // ---- Raw `extern "C"` Bindings ----
 
 extern "C" {
-    // 1. Error, Version & Runtime Identity (4)
+    // 1. Error, Version & Runtime Identity (5)
     pub fn strata_kernels_abi_version() -> i32;
     pub fn strata_kernels_last_error() -> *const c_char;
     pub fn strata_kernels_runtime_info(out: *mut StrataKernelsRuntimeInfo) -> i32;
+    pub fn strata_kernels_get_last_error() -> i32;
     pub fn strata_kernels_apply_config(cfg: *const StrataKernelsConfig) -> i32;
 
     // 2. CPU Workers & Experts (5)
@@ -1936,6 +1937,17 @@ pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
                 info.cudart_module_handle
             );
         }
+    }
+    // Behavioral proof: trigger a benign non-sticky cudaErrorInvalidDevice on the calling thread
+    // and verify strata_kernels.dll observes and clears the exact same per-thread cudart slot.
+    let _ = strata_cuda::runtime::raw_get_last_error();
+    let probe_err = strata_cuda::runtime::probe_invalid_device_error();
+    let dll_err = unsafe { strata_kernels_get_last_error() };
+    let after_err = strata_cuda::runtime::raw_get_last_error();
+    if probe_err == 0 || dll_err != probe_err || after_err != 0 {
+        anyhow::bail!(
+            "Rust and strata_kernels.dll do not share a single cudart per-thread error slot (probe={probe_err}, dll={dll_err}, after={after_err})"
+        );
     }
     Ok(info)
 }

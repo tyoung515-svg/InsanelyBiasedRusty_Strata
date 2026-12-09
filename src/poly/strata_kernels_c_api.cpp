@@ -60,6 +60,12 @@ static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t si
 
 #ifdef _WIN32
 static uint64_t find_loaded_cudart_hmodule(int cudart_ver) noexcept {
+    if (HMODULE h = GetModuleHandleA("nvcudart_hybrid64.dll")) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    }
+    if (HMODULE h = GetModuleHandleA("cudart_hybrid64.dll")) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    }
     const int major = cudart_ver / 1000;
     if (major <= 0) return 0;
     char name[64];
@@ -141,6 +147,9 @@ int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out) {
 #endif
         out->_pad = 0;
     });
+}
+int32_t strata_kernels_get_last_error(void) {
+    return static_cast<int32_t>(cudaGetLastError());
 }
 int32_t strata_kernels_apply_config(const strata_kernels_config_t* cfg) {
     return run_void([&] {

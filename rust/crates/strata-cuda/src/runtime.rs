@@ -157,8 +157,8 @@ pub fn runtime_version() -> Result<i32> {
     Ok(ver)
 }
 
-/// Returns the Windows `HMODULE` of the loaded `cudart64_<major>.dll` (after ensuring `cudart` is
-/// initialized via `cudaRuntimeGetVersion`), or `1` on non-Windows targets.
+/// Returns the Windows `HMODULE` of the loaded shared CUDA runtime DLL (`nvcudart_hybrid64.dll`
+/// on CUDA 13.2+ or `cudart64_<major>.dll` on classic toolkits), or `1` on non-Windows targets.
 pub fn cudart_module_handle() -> u64 {
     #[cfg(windows)]
     {
@@ -168,10 +168,15 @@ pub fn cudart_module_handle() -> u64 {
             return 0;
         };
         let major = ver / 1000;
-        if major <= 0 {
-            return 0;
+        let mut candidates = vec![
+            "nvcudart_hybrid64.dll".to_string(),
+            "cudart_hybrid64.dll".to_string(),
+        ];
+        if major > 0 {
+            candidates.push(format!("cudart64_{major}.dll"));
+            candidates.push(format!("cudart64_{major}0.dll"));
         }
-        for name in [format!("cudart64_{major}.dll"), format!("cudart64_{major}0.dll")] {
+        for name in candidates {
             if let Ok(cstr) = CString::new(name) {
                 let h = unsafe { GetModuleHandleA(cstr.as_ptr().cast()) };
                 if !h.is_null() {
@@ -185,6 +190,17 @@ pub fn cudart_module_handle() -> u64 {
     {
         1
     }
+}
+
+/// Calls `cudaGetLastError()` and returns the raw CUDA error code.
+pub fn raw_get_last_error() -> i32 {
+    unsafe { cudaGetLastError() }
+}
+
+/// Triggers a benign, non-sticky `cudaErrorInvalidDevice` (`101`) on the calling thread's
+/// `cudart` error slot without touching any GPU context, returning the error code.
+pub fn probe_invalid_device_error() -> i32 {
+    unsafe { cudaSetDevice(-1) }
 }
 
 pub fn get_device() -> Result<i32> {

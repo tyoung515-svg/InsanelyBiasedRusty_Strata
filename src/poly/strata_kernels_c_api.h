@@ -152,6 +152,7 @@ typedef struct strata_kernels_config {
 STRATA_KERNELS_API int32_t strata_kernels_abi_version(void);
 STRATA_KERNELS_API const char* strata_kernels_last_error(void);
 STRATA_KERNELS_API int32_t strata_kernels_runtime_info(strata_kernels_runtime_info_t* out);
+STRATA_KERNELS_API int32_t strata_kernels_get_last_error(void);
 STRATA_KERNELS_API int32_t strata_kernels_apply_config(const strata_kernels_config_t* cfg);
 
 // ---- 2. CPU Workers & Experts ----
