@@ -1869,13 +1869,15 @@ impl EngineCore {
             )?;
             self.tab_dev = self.dmalloc(tab, "scratch")?;
             self.h_tab = self.hmalloc(tab, "pinned memory")?.cast();
-            self.iota = self.dmalloc(rr * std::mem::size_of::<i32>(), "scratch")?;
-            let ramp: Vec<i32> = (0..rr as i32).collect();
+            // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
+            self.iota = self.dmalloc((rr + 128) * std::mem::size_of::<i32>(), "scratch")?;
+            let mut ramp: Vec<i32> = (0..rr as i32).collect();
+            ramp.resize(rr + 128, 0);
             unsafe {
                 memcpy_h2d_sync_raw(
                     self.iota,
                     ramp.as_ptr().cast(),
-                    rr * std::mem::size_of::<i32>(),
+                    (rr + 128) * std::mem::size_of::<i32>(),
                 )?;
             }
 
