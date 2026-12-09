@@ -71,6 +71,10 @@ const int g_ccd_local = [] {
     const char* v = std::getenv("STRATA_CPU_CCD_LOCAL");
     return v && *v ? std::atoi(v) : 0;
 }();
+const bool g_tickets = env_flag("STRATA_CPU_TICKETS", false);
+
+constexpr int kTicketGuRows = 16;
+constexpr int kTicketDownRows = 8;
 
 constexpr int kShortSpins = 512;
 constexpr int kRunShortSpins = 256;
@@ -437,7 +441,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     // The workers get these through the pointers below: a thread_local named in their code would be their own.
     static thread_local std::vector<uint8_t> act, hq;
     static thread_local std::vector<float> h;
-    static thread_local std::vector<int> by, run;
+    static thread_local std::vector<int> by, run, run_ord;
     act.resize((size_t) rows * a_bytes);
     hq.resize((size_t) n * h_bytes);
     h.resize((size_t) n * n_ff);
@@ -460,13 +464,23 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (i == 0 || experts[by[(size_t) i]].gate != experts[by[(size_t) i - 1]].gate) run.push_back(i);
     const int n_run = (int) run.size();
     run.push_back(n);
+    run_ord.resize((size_t) n_run);
+    std::iota(run_ord.begin(), run_ord.end(), 0);
+    if (g_tickets && n_run > 1) {
+        const int* rp = run.data();
+        std::stable_sort(run_ord.begin(), run_ord.end(), [rp](int a, int b) {
+            return (rp[a + 1] - rp[a]) > (rp[b + 1] - rp[b]);
+        });
+    }
 
     float* hp = h.data();
     uint8_t* hqp = hq.data();
     const auto hq_from = traits(td->vec_dot_type)->from_float;
     const int* byp = by.data();
     const int* runp = run.data();
-    const int gu_tasks = (n_ff + kRowsPerTask - 1) / kRowsPerTask;
+    const int* run_ordp = run_ord.data();
+    const int gu_tile_rows = g_tickets ? kTicketGuRows : kRowsPerTask;
+    const int gu_tasks = (n_ff + gu_tile_rows - 1) / gu_tile_rows;
     const bool caller_meanwhile =
 #ifdef _WIN32
         (g_ccd_local == 1 && ccd_layout().ok && meanwhile != nullptr);
@@ -477,11 +491,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
     const int qk_d = (int) ggml_blck_size(td->vec_dot_type);
     const size_t d_blk_bytes = ggml_type_size(td->vec_dot_type);
-    const bool fuse_direct = g_fused_tiles && qk_d > 0 && (kRowsPerTask % qk_d == 0);
-    const bool fuse_blk_atomic = g_fused_tiles && !fuse_direct && qk_d > kRowsPerTask && (qk_d % kRowsPerTask == 0);
+    const bool fuse_direct = g_fused_tiles && qk_d > 0 && (gu_tile_rows % qk_d == 0);
+    const bool fuse_blk_atomic = g_fused_tiles && !fuse_direct && qk_d > gu_tile_rows && (qk_d % gu_tile_rows == 0);
     const bool fuse_q8 = fuse_direct || fuse_blk_atomic;
     const int n_d_blks = fuse_blk_atomic ? (n_ff / qk_d) : 0;
-    const int tiles_per_blk = fuse_blk_atomic ? (qk_d / kRowsPerTask) : 0;
+    const int tiles_per_blk = fuse_blk_atomic ? (qk_d / gu_tile_rows) : 0;
     static thread_local std::unique_ptr<std::atomic<int>[]> blk_done;
     static thread_local size_t blk_done_cap = 0;
     std::atomic<int>* blk_done_p = nullptr;
@@ -495,71 +509,115 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (size_t k = 0; k < need; ++k) blk_done_p[k].store(0, std::memory_order_relaxed);
     }
 
+    auto run_gu_tile = [&](int u, int rt) {
+        const int i0 = runp[u], i1 = runp[u + 1];
+        const CpuExpert& e = experts[byp[i0]];
+        const int r0 = rt * gu_tile_rows, r1 = std::min(n_ff, r0 + gu_tile_rows);
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* gate = e.gate + (size_t) r * gu_row;
+            const uint8_t* up = e.up + (size_t) r * gu_row;
+            for (int i = i0; i < i1; ++i) {
+                const int j = byp[i];
+                const uint8_t* a = actp + (size_t) experts[j].row * a_bytes;
+                float g = 0.f, uval = 0.f;
+                tg->vec_dot(n_embd, &g, 0, gate, 0, a, 0, 1);
+                tg->vec_dot(n_embd, &uval, 0, up, 0, a, 0, 1);
+                if (gelu) {
+                    hp[(size_t) j * n_ff + r] =
+                        0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uval;
+                    continue;
+                }
+                g = std::min(g, limit);
+                uval = std::clamp(uval, -limit, limit);
+                hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uval;
+            }
+        }
+        if (fuse_direct) {
+            const size_t h_off = (size_t) r0;
+            const size_t hq_off = (size_t) (r0 / qk_d) * d_blk_bytes;
+            const int cnt = r1 - r0;
+            for (int i = i0; i < i1; ++i) {
+                const int j = byp[i];
+                hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, cnt);
+            }
+        } else if (fuse_blk_atomic) {
+            const int blk = r0 / qk_d;
+            if (blk_done_p[(size_t) u * (size_t) n_d_blks + (size_t) blk].fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                tiles_per_blk) {
+                const size_t h_off = (size_t) blk * (size_t) qk_d;
+                const size_t hq_off = (size_t) blk * d_blk_bytes;
+                for (int i = i0; i < i1; ++i) {
+                    const int j = byp[i];
+                    hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, qk_d);
+                }
+            }
+        }
+    };
+
     struct MeanwhileGuard {
         explicit MeanwhileGuard(const std::function<void()>* m) { tls_meanwhile = m; }
         ~MeanwhileGuard() { tls_meanwhile = nullptr; }
     };
     {
         const MeanwhileGuard mw_guard(caller_meanwhile ? meanwhile : nullptr);
-        workers.run(first + n_run * gu_tasks, [&](int t) {
-            if (t < first) return (*meanwhile)();
-            t -= first;
-            const int u = t / gu_tasks;
-            const int rt = t % gu_tasks;
-            const int i0 = runp[u], i1 = runp[u + 1];
-            const CpuExpert& e = experts[byp[i0]];
-            const int r0 = rt * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
-            for (int r = r0; r < r1; ++r) {
-                const uint8_t* gate = e.gate + (size_t) r * gu_row;
-                const uint8_t* up = e.up + (size_t) r * gu_row;
-                for (int i = i0; i < i1; ++i) {
-                    const int j = byp[i];
-                    const uint8_t* a = actp + (size_t) experts[j].row * a_bytes;
-                    float g = 0.f, uval = 0.f;
-                    tg->vec_dot(n_embd, &g, 0, gate, 0, a, 0, 1);
-                    tg->vec_dot(n_embd, &uval, 0, up, 0, a, 0, 1);
-                    if (gelu) {
-                        hp[(size_t) j * n_ff + r] =
-                            0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uval;
-                        continue;
+        if (g_tickets) {
+            const int total_gu = n_run * gu_tasks;
+            if (total_gu == 0) {
+                if (meanwhile && !caller_meanwhile) {
+                    (*meanwhile)();
+                } else if (caller_meanwhile) {
+                    workers.run(0, [&](int) {});
+                }
+            } else {
+                alignas(64) std::atomic<int> gu_ticket{0};
+                const int n_gu_workers = caller_meanwhile
+                    ? std::min(std::max(1, workers.threads()), total_gu)
+                    : std::min(workers.threads() + first, first + total_gu);
+                workers.run(n_gu_workers, [&](int wt) {
+                    if (wt < first) (*meanwhile)();
+                    for (;;) {
+                        const int t = gu_ticket.fetch_add(1, std::memory_order_relaxed);
+                        if (t >= total_gu) break;
+                        run_gu_tile(run_ordp[t / gu_tasks], t % gu_tasks);
                     }
-                    g = std::min(g, limit);
-                    uval = std::clamp(uval, -limit, limit);
-                    hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * uval;
-                }
+                });
             }
-            if (fuse_direct) {
-                const size_t h_off = (size_t) r0;
-                const size_t hq_off = (size_t) (r0 / qk_d) * d_blk_bytes;
-                const int cnt = r1 - r0;
-                for (int i = i0; i < i1; ++i) {
-                    const int j = byp[i];
-                    hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, cnt);
-                }
-            } else if (fuse_blk_atomic) {
-                const int blk = r0 / qk_d;
-                if (blk_done_p[(size_t) u * (size_t) n_d_blks + (size_t) blk].fetch_add(1, std::memory_order_acq_rel) + 1 ==
-                    tiles_per_blk) {
-                    const size_t h_off = (size_t) blk * (size_t) qk_d;
-                    const size_t hq_off = (size_t) blk * d_blk_bytes;
-                    for (int i = i0; i < i1; ++i) {
-                        const int j = byp[i];
-                        hq_from(hp + (size_t) j * n_ff + h_off, hqp + (size_t) j * h_bytes + hq_off, qk_d);
-                    }
-                }
-            }
-        });
+        } else {
+            workers.run(first + n_run * gu_tasks, [&](int t) {
+                if (t < first) return (*meanwhile)();
+                t -= first;
+                run_gu_tile(t / gu_tasks, t % gu_tasks);
+            });
+        }
     }
     if (!fuse_q8) {
-        workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
+        if (g_tickets && qk_d > 0 && (n_ff % qk_d == 0)) {
+            const int n_h_blks = n_ff / qk_d;
+            const int total_hq = n * n_h_blks;
+            if (total_hq > 0) {
+                alignas(64) std::atomic<int> hq_ticket{0};
+                const int n_hq_workers = std::min(workers.threads(), total_hq);
+                workers.run(n_hq_workers, [&](int) {
+                    for (;;) {
+                        const int t = hq_ticket.fetch_add(1, std::memory_order_relaxed);
+                        if (t >= total_hq) break;
+                        const int j = t / n_h_blks;
+                        const int blk = t % n_h_blks;
+                        hq_from(hp + (size_t) j * n_ff + (size_t) blk * qk_d,
+                                hqp + (size_t) j * h_bytes + (size_t) blk * d_blk_bytes,
+                                qk_d);
+                    }
+                });
+            }
+        } else {
+            workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
+        }
     }
 
-    const int d_tasks = (n_embd + kRowsPerDownTask - 1) / kRowsPerDownTask;
-    workers.run(d_tasks, [&](int t) {
-        static thread_local std::vector<float> one;   // an output value of every use
-        one.resize((size_t) n);
-        float* s = one.data();
-        const int r0 = t * kRowsPerDownTask, r1 = std::min(n_embd, r0 + kRowsPerDownTask);
+    const int d_tile_rows = g_tickets ? kTicketDownRows : kRowsPerDownTask;
+    const int d_tasks = (n_embd + d_tile_rows - 1) / d_tile_rows;
+    auto run_down_tile = [&](int t, float* s) {
+        const int r0 = t * d_tile_rows, r1 = std::min(n_embd, r0 + d_tile_rows);
         for (int r = r0; r < r1; ++r) {
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
@@ -574,7 +632,29 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 out[(size_t) row * n_embd + r] = acc;
             }
         }
-    });
+    };
+    if (g_tickets) {
+        if (d_tasks > 0) {
+            alignas(64) std::atomic<int> d_ticket{0};
+            const int n_d_workers = std::min(workers.threads(), d_tasks);
+            workers.run(n_d_workers, [&](int) {
+                static thread_local std::vector<float> one;   // an output value of every use
+                one.resize((size_t) n);
+                float* s = one.data();
+                for (;;) {
+                    const int t = d_ticket.fetch_add(1, std::memory_order_relaxed);
+                    if (t >= d_tasks) break;
+                    run_down_tile(t, s);
+                }
+            });
+        }
+    } else {
+        workers.run(d_tasks, [&](int t) {
+            static thread_local std::vector<float> one;   // an output value of every use
+            one.resize((size_t) n);
+            run_down_tile(t, one.data());
+        });
+    }
 }
 
 #ifdef STRATA_KERNELS_BUILDING_DLL
