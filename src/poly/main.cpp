@@ -480,6 +480,7 @@ struct Session {
         const bool allow_card_picks = engine.card_picks_enabled();
         const bool card_picks =
             allow_card_picks && s.temperature <= 0.f && !Sampler::penalizes(s) && !follow && !need_logits;
+        const bool pin_draft = engine.freeze_experts();
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             int32_t t = pick(engine.logits());   // picked, and not shown yet
@@ -494,10 +495,6 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool pin_draft = [] {
-                    const char* v = std::getenv("STRATA_FREEZE_EXPERTS");
-                    return v && v[0] && v[0] != '0';
-                }();
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
@@ -787,9 +784,15 @@ int serve(Session& ss) {
                 const int before = engine.cached_experts();
                 // The operator's resize is the one thing a freeze gives way to (STRATA_FREEZE_EXPERTS):
                 // the cache it leaves is what every request after reads, and stays frozen again.
+                struct RefreezeGuard {
+                    Engine& e;
+                    ~RefreezeGuard() { e.refreeze_experts(); }
+                };
                 engine.unfreeze_experts();
-                engine.resize_cache((int) reserve);
-                engine.refreeze_experts();
+                {
+                    RefreezeGuard refreeze{engine};
+                    engine.resize_cache((int) reserve);
+                }
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",

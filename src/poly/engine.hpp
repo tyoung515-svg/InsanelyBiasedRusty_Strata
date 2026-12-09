@@ -214,6 +214,7 @@ public:
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
     void refreeze_experts();
+    bool freeze_experts() const { return freeze_experts_; }
     bool card_picks_enabled() const;
     bool stream_stage_on() const;
     /// The most tokens one eval() takes.

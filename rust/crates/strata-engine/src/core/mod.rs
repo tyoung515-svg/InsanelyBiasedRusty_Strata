@@ -3821,4 +3821,44 @@ mod tests {
         let seq = Seq::default();
         assert_eq!(seq.ahead_pos, -1);
     }
+
+    #[test]
+    fn freeze_experts_option_and_unfreeze_refreeze_roundtrip() {
+        struct DummyArch;
+        impl ArchModel for DummyArch {
+            fn load_geometry(&mut self, _core: &mut EngineCore) -> Result<()> { Ok(()) }
+            fn load_layer(&mut self, _core: &mut EngineCore, _il: usize) -> Result<()> { Ok(()) }
+            fn scratch_bytes(&self, _core: &EngineCore, _rows: usize) -> usize { 0 }
+            fn assign_scratch(&mut self, _core: &mut EngineCore) {}
+            fn layer_head(&mut self, _core: &mut EngineCore, _il: usize, _n: usize) -> Result<()> { Ok(()) }
+            fn route(&self, _core: &EngineCore, _il: usize, _logits: &[f32], _token: i32, _ids: &mut [i32], _w: &mut [f32], _tmp: &mut [f32]) {}
+            fn moe_shared(&mut self, _core: &mut EngineCore, _il: usize, _n: usize) -> Result<()> { Ok(()) }
+        }
+
+        let p = std::env::temp_dir().join(format!(
+            "strata_freeze_opt_{}.gguf",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut opts = EngineOptions::default();
+        opts.freeze_experts = true;
+        let mut core = EngineCore::new(shards, None, opts, 0);
+        core.freeze_experts = core.opt.freeze_experts;
+        core.freeze_experts_asked = core.freeze_experts;
+        let mut eng = PolyEngineImpl::new(core, Box::new(DummyArch));
+
+        assert!(eng.core().freeze_experts);
+        eng.unfreeze_experts().unwrap();
+        assert!(!eng.core().freeze_experts);
+        eng.refreeze_experts().unwrap();
+        assert!(eng.core().freeze_experts);
+    }
 }

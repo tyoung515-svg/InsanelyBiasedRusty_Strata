@@ -536,9 +536,7 @@ impl Session {
             finish: "length",
         };
         let trace = phase43_trace_enabled();
-        let pin_draft = std::env::var("STRATA_FREEZE_EXPERTS")
-            .map(|v| !v.is_empty() && !v.starts_with('0'))
-            .unwrap_or(false);
+        let pin_draft = self.kept.engine().core().freeze_experts;
         let snap_req0 = if trace {
             Phase43Snap::from_core(self.kept.engine().core())
         } else {
