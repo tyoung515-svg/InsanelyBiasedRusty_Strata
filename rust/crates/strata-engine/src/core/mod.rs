@@ -2645,8 +2645,9 @@ impl Drop for EngineCore {
         }
 
         unsafe {
+            // Note: `self.ev` aliases `self.ev_row[k]` (destroyed in the `self.ev_row` loop below).
+            self.ev = std::ptr::null_mut();
             for ev in [
-                self.ev,
                 self.ev_stage[0],
                 self.ev_stage[1],
                 self.ev_ahead,

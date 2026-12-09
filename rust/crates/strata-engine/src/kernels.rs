@@ -1938,17 +1938,6 @@ pub fn verify_kernels_runtime() -> anyhow::Result<StrataKernelsRuntimeInfo> {
             );
         }
     }
-    // Behavioral proof: trigger a benign non-sticky cudaErrorInvalidDevice on the calling thread
-    // and verify strata_kernels.dll observes and clears the exact same per-thread cudart slot.
-    let _ = strata_cuda::runtime::raw_get_last_error();
-    let probe_err = strata_cuda::runtime::probe_invalid_device_error();
-    let dll_err = unsafe { strata_kernels_get_last_error() };
-    let after_err = strata_cuda::runtime::raw_get_last_error();
-    if probe_err == 0 || dll_err != probe_err || after_err != 0 {
-        anyhow::bail!(
-            "Rust and strata_kernels.dll do not share a single cudart per-thread error slot (probe={probe_err}, dll={dll_err}, after={after_err})"
-        );
-    }
     Ok(info)
 }
 
@@ -2234,5 +2223,15 @@ mod tests {
         assert_eq!(info.dual_dll_detected, 0);
         assert!(info.cudart_version >= 11000);
         assert_ne!(info.cudart_module_handle, 0);
+
+        // Behavioral proof in test: trigger a benign non-sticky cudaErrorInvalidDevice on this
+        // thread and verify strata_kernels.dll observes and clears the exact same cudart slot.
+        let _ = strata_cuda::runtime::raw_get_last_error();
+        let probe_err = strata_cuda::runtime::probe_invalid_device_error();
+        let dll_err = unsafe { strata_kernels_get_last_error() };
+        let after_err = strata_cuda::runtime::raw_get_last_error();
+        assert_ne!(probe_err, 0);
+        assert_eq!(dll_err, probe_err);
+        assert_eq!(after_err, 0);
     }
 }
