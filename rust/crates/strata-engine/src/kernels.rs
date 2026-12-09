@@ -1906,7 +1906,10 @@ impl RuntimeVerified {
 /// 3. Rust and `strata_kernels.dll` dynamically share the exact same `cudart` runtime version
 ///    and module handle (`HMODULE` on Windows).
 pub fn verify_kernels_runtime() -> anyhow::Result<RuntimeVerified> {
+    static VERIFY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = VERIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check_abi_version()?;
+    let rust_ver = strata_cuda::runtime::runtime_version()?;
     let mut info = StrataKernelsRuntimeInfo::default();
     check_rc(
         unsafe { strata_kernels_runtime_info(&mut info) },
@@ -1924,7 +1927,6 @@ pub fn verify_kernels_runtime() -> anyhow::Result<RuntimeVerified> {
             "strata_poly_core.dll and strata_kernels.dll are both loaded in the same process; use child-process fallback"
         );
     }
-    let rust_ver = strata_cuda::runtime::runtime_version()?;
     if info.cudart_version != rust_ver {
         anyhow::bail!(
             "CUDA runtime version mismatch between Rust ({rust_ver}) and strata_kernels.dll ({})",

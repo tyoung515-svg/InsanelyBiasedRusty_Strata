@@ -150,7 +150,20 @@ pub fn ck(err: i32, what: &str) -> Result<()> {
     })
 }
 
+#[inline]
+fn ensure_runtime_init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = crate::vmm::cu_init();
+        let mut ver: c_int = 0;
+        // SAFETY: `&mut ver` is a valid out-pointer for `cudaRuntimeGetVersion`.
+        let _ = unsafe { cudaRuntimeGetVersion(&mut ver) };
+        clear_last_error();
+    });
+}
+
 pub fn runtime_version() -> Result<i32> {
+    ensure_runtime_init();
     let mut ver: c_int = 0;
     // SAFETY: `&mut ver` is a valid out-pointer for `cudaRuntimeGetVersion`.
     let rc = unsafe { cudaRuntimeGetVersion(&mut ver) };
@@ -208,6 +221,7 @@ pub fn probe_invalid_device_error() -> i32 {
 }
 
 pub fn get_device() -> Result<i32> {
+    ensure_runtime_init();
     let mut dev: c_int = 0;
     // SAFETY: `&mut dev` is a valid out-pointer for `cudaGetDevice`.
     ck(unsafe { cudaGetDevice(&mut dev) }, "cudaGetDevice")?;
@@ -215,11 +229,13 @@ pub fn get_device() -> Result<i32> {
 }
 
 pub fn set_device(device: i32) -> Result<()> {
+    ensure_runtime_init();
     // SAFETY: `cudaSetDevice` validates `device` and returns an error code if invalid.
     ck(unsafe { cudaSetDevice(device) }, "cudaSetDevice")
 }
 
 pub fn device_count() -> Result<i32> {
+    ensure_runtime_init();
     let mut count: c_int = 0;
     // SAFETY: `&mut count` is a valid out-pointer for `cudaGetDeviceCount`.
     ck(unsafe { cudaGetDeviceCount(&mut count) }, "cudaGetDeviceCount")?;
