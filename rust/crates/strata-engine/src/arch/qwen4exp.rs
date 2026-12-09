@@ -39,7 +39,8 @@ use crate::kernels::{
     strata_poly_moe_fused_enabled, strata_poly_moe_fused_run, strata_poly_moe_fused_supported,
     strata_q4_draft_head_act_bytes, strata_q4_draft_head_bytes, strata_q4_draft_head_gemv,
     strata_q4_draft_head_pack, strata_q4_draft_head_type_align,
-    strata_q4_draft_head_type_supported, strata_q4_gdn_decode_fused, strata_q4_gr_down_silu_quant,
+    strata_q4_draft_head_type_supported, strata_q4_gdn_decode_fused, strata_q4_gdn_prompt_enabled,
+    strata_q4_gdn_prompt_fused, strata_q4_gr_down_silu_quant,
     strata_q4_gr_fused_enabled, strata_q4_gr_fused_read, strata_q4_gr_fused_scratch_size,
     strata_q4_gr_gate_mean_quant, strata_q4_gr_norm_quant, strata_q4_gr_silu_quant,
     strata_q4_gr_split_silu_quant, strata_q4_gr_up_gate_mean_quant, strata_q4_gr_write,
@@ -1521,6 +1522,91 @@ impl Qwen4Exp {
             if core.lin_fits_mmq(&wqkv_z, n) {
                 mqx_type = wqkv_z.dtype;
             }
+        } else {
+            core.lin_pair(&wqkv, &wz, core.xn, self.proj, self.z, n, core.xq)?;
+            if core.lin_fits_mmq(&wz, n) {
+                mqx_type = wz.dtype;
+            }
+        }
+        if beta_alpha.p != 0 {
+            let reuse = mqx_type != K_TYPE_F32
+                && beta_alpha.dtype == mqx_type
+                && core.lin_fits_mmq(&beta_alpha, n);
+            core.lin(&beta_alpha, core.xn, self.ba, n, core.xq, 0, reuse)?;
+        } else {
+            core.lin_pair(&beta, &alpha, core.xn, self.beta, self.alpha, n, core.xq)?;
+        }
+        if !core.recording
+            && core.snap_bits == 0
+            && n >= 16
+            && unsafe { strata_q4_gdn_prompt_enabled() > 0 }
+        {
+            let (qkv_src, qkv_str, z_src, z_str) = if wqkv_z.p != 0 {
+                (
+                    self.qkvz as *const f32,
+                    (self.conv_dim + self.d_inner) as i32,
+                    off_f32(self.qkvz, self.conv_dim) as *const f32,
+                    (self.conv_dim + self.d_inner) as i32,
+                )
+            } else {
+                (
+                    self.proj as *const f32,
+                    self.conv_dim as i32,
+                    self.z as *const f32,
+                    self.d_inner as i32,
+                )
+            };
+            let (a_src, b_src, ab_str) = if beta_alpha.p != 0 {
+                (
+                    off_f32(self.ba, self.v_heads) as *const f32,
+                    self.ba as *const f32,
+                    (2 * self.v_heads) as i32,
+                )
+            } else {
+                (
+                    self.alpha as *const f32,
+                    self.beta as *const f32,
+                    self.v_heads as i32,
+                )
+            };
+            let work_bytes = core.buf_rows * self.conv_dim * std::mem::size_of::<f32>();
+            if check_bool(
+                unsafe {
+                    strata_q4_gdn_prompt_fused(
+                        qkv_src,
+                        qkv_str,
+                        z_src,
+                        z_str,
+                        a_src,
+                        b_src,
+                        ab_str,
+                        conv.p as *const f32,
+                        past as *mut f32,
+                        dt.p as *const f32,
+                        a.p as *const f32,
+                        s as *mut f32,
+                        o_norm.p as *const f32,
+                        self.gated as *mut f32,
+                        self.alpha as *mut f32,
+                        self.beta as *mut f32,
+                        self.qkv as *mut c_void,
+                        work_bytes,
+                        self.s_dim as i32,
+                        self.v_heads as i32,
+                        self.k_heads as i32,
+                        n as i32,
+                        core.rms_eps,
+                        1,
+                        core.st,
+                    )
+                },
+                "strata_q4_gdn_prompt_fused",
+            )? {
+                core.lin(&wo, self.gated, core.ao, n, 0, 0, false)?;
+                return Ok(());
+            }
+        }
+        if wqkv_z.p != 0 {
             check_rc(
                 unsafe {
                     strata_qwen4_split_2(
@@ -1535,17 +1621,8 @@ impl Qwen4Exp {
                 },
                 "strata_qwen4_split_2(qkvz)",
             )?;
-        } else {
-            core.lin_pair(&wqkv, &wz, core.xn, self.proj, self.z, n, core.xq)?;
-            if core.lin_fits_mmq(&wz, n) {
-                mqx_type = wz.dtype;
-            }
         }
         if beta_alpha.p != 0 {
-            let reuse = mqx_type != K_TYPE_F32
-                && beta_alpha.dtype == mqx_type
-                && core.lin_fits_mmq(&beta_alpha, n);
-            core.lin(&beta_alpha, core.xn, self.ba, n, core.xq, 0, reuse)?;
             check_rc(
                 unsafe {
                     strata_qwen4_split_2(
@@ -1560,8 +1637,6 @@ impl Qwen4Exp {
                 },
                 "strata_qwen4_split_2(ba)",
             )?;
-        } else {
-            core.lin_pair(&beta, &alpha, core.xn, self.beta, self.alpha, n, core.xq)?;
         }
         check_rc(
             unsafe {

@@ -7,6 +7,7 @@
 #include "mmq.hpp"
 #include "moe_grouped.hpp"
 #include "qwen4_fused.hpp"
+#include "qwen4_gdn_prompt.hpp"
 #include "qwen4_gr_fused.hpp"
 #include "qwen4_qsa_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -357,6 +358,13 @@ int32_t strata_q4_qsa_v3_enabled(void) { return run_bool([&] { return strata::po
 int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* k, const uint16_t* v, const strata_kvq8_t* kq, const strata_kvq8_t* vq, const uint8_t* knv4, const uint8_t* vnv4, const int32_t* si, int32_t cap, const int32_t* cnt, float* out, float* pb, size_t pf, int32_t d, int32_t nh, int32_t nkv, int32_t rows, float scl, int32_t ring, void* s, const float* qg, void* q8_out) {
     return run_bool([&] {
         return strata::poly::q4_qsa_attend_v3(q, k, v, to_kvq8(kq), to_kvq8(vq), knv4, vnv4, si, cap, cnt, out, pb, pf, d, nh, nkv, rows, scl, ring, s, qg, q8_out);
+    });
+}
+
+int32_t strata_q4_gdn_prompt_enabled(void) { return run_bool([&] { return strata::poly::q4_gdn_prompt_enabled(); }); }
+int32_t strata_q4_gdn_prompt_fused(const float* qi, int32_t qs, const float* zi, int32_t zs, const float* ai, const float* bi, int32_t abs, const float* cw, float* hi, const float* dt, const float* sa, float* st, const float* on, float* out, float* gt, float* bt, void* w, size_t wb, int32_t sd, int32_t vh, int32_t kh, int32_t rows, float eps, int32_t sg, void* s) {
+    return run_bool([&] {
+        return strata::poly::q4_gdn_prompt_fused(qi, qs, zi, zs, ai, bi, abs, cw, hi, dt, sa, st, on, out, gt, bt, w, wb, sd, vh, kh, rows, eps, sg != 0, s);
     });
 }
 

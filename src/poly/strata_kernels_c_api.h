@@ -339,6 +339,9 @@ STRATA_KERNELS_API int32_t strata_poly_moe_fused_run(int32_t gu_type, int32_t d_
 STRATA_KERNELS_API int32_t strata_q4_qsa_v3_enabled(void);
 STRATA_KERNELS_API int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, const strata_kvq8_t* kq8, const strata_kvq8_t* vq8, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, const int32_t* sel_ids, int32_t sel_cap, const int32_t* sel_count, float* out, float* part_buf, size_t part_floats, int32_t dim, int32_t n_head, int32_t n_kv, int32_t rows, float scale, int32_t ring, void* stream, const float* qg, void* q8_out);
 
+STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_enabled(void);
+STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_fused(const float* qkv_in, int32_t qkv_stride, const float* z_in, int32_t z_stride, const float* alpha_in, const float* beta_in, int32_t ab_stride, const float* conv_w, float* hist, const float* dt, const float* ssm_a, float* state, const float* o_norm, float* out, float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes, int32_t s_dim, int32_t v_heads, int32_t k_heads, int32_t rows, float eps, int32_t sigmoid_gate, void* stream);
+
 // ---- 11. Native MMVQ (native_mmvq.cu) ----
 
 STRATA_KERNELS_API size_t strata_native_q8_1_bytes(int32_t n_in, int32_t ncols);

@@ -1744,6 +1744,35 @@ extern "C" {
         q8_out: *mut c_void,
     ) -> i32;
 
+    pub fn strata_q4_gdn_prompt_enabled() -> i32;
+    pub fn strata_q4_gdn_prompt_fused(
+        qkv_in: *const f32,
+        qkv_stride: i32,
+        z_in: *const f32,
+        z_stride: i32,
+        alpha_in: *const f32,
+        beta_in: *const f32,
+        ab_stride: i32,
+        conv_w: *const f32,
+        hist: *mut f32,
+        dt: *const f32,
+        ssm_a: *const f32,
+        state: *mut f32,
+        o_norm: *const f32,
+        out: *mut f32,
+        gate_tmp: *mut f32,
+        beta_tmp: *mut f32,
+        work: *mut c_void,
+        work_bytes: usize,
+        s_dim: i32,
+        v_heads: i32,
+        k_heads: i32,
+        rows: i32,
+        eps: f32,
+        sigmoid_gate: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
