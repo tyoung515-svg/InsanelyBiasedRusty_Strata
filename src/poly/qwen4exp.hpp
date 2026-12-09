@@ -37,6 +37,8 @@ protected:
     void draft_step(int32_t token, int i) override;
     bool draft_step_pick(int32_t token, int i) override;
     bool has_ple() const override { return ple_n_heads_ > 0; }
+    bool bells() const override { return bells_on_; }
+    bool bell_early_ring() const override { return bells_on_; }
     void on_run_tokens(const int32_t* tokens, int64_t pos, int n) override;
     void on_read_layer_call(int il, const int32_t* tokens, int64_t pos, int n) override;
     void on_reset() override;
@@ -238,6 +240,7 @@ private:
     // Device scratch (MTP draft block)
     float *mtp_en_ = nullptr, *mtp_hn_ = nullptr, *mtp_cat_ = nullptr, *mtp_r_ = nullptr;
     std::map<int, void*> draft_graphs_;  ///< non-owning handles (owned by Engine::graphs_)
+    bool bells_on_ = false;              ///< STRATA_QWEN4_BELL=1 (opt-in, default OFF)
 };
 
 }  // namespace strata::poly

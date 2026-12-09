@@ -34,6 +34,33 @@ typedef struct strata_workers strata_workers_t;
 
 // ---- Flat C-ABI Structs ----
 
+#define STRATA_BELL_JOBS 128
+
+typedef struct strata_bell_defer_slot {
+    int32_t layer, n_imm, n_def, rows;
+    int32_t e[STRATA_BELL_JOBS];
+    int32_t row[STRATA_BELL_JOBS];
+    float w[STRATA_BELL_JOBS];
+} strata_bell_defer_slot_t;
+
+typedef struct strata_expert_bell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort;
+    uint32_t pad2[15];
+    int32_t layer, n, rows;
+    int32_t e[STRATA_BELL_JOBS];
+    int32_t row[STRATA_BELL_JOBS];
+    float w[STRATA_BELL_JOBS];
+    uint32_t _pad_def[13];
+    volatile uint32_t ack_def;
+    uint32_t pad3[15];
+    strata_bell_defer_slot_t dslot[2];
+    uint32_t _pad_tail[8];
+} strata_expert_bell_t;
+
 typedef struct strata_kvq8 {
     const int8_t* codes;
     const uint16_t* scales;
@@ -341,6 +368,11 @@ STRATA_KERNELS_API int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_
 
 STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_enabled(void);
 STRATA_KERNELS_API int32_t strata_q4_gdn_prompt_fused(const float* qkv_in, int32_t qkv_stride, const float* z_in, int32_t z_stride, const float* alpha_in, const float* beta_in, int32_t ab_stride, const float* conv_w, float* hist, const float* dt, const float* ssm_a, float* state, const float* o_norm, float* out, float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes, int32_t s_dim, int32_t v_heads, int32_t k_heads, int32_t rows, float eps, int32_t sigmoid_gate, void* stream);
+
+STRATA_KERNELS_API int32_t strata_count_picks(const int32_t* ids, int32_t rr, int32_t n_expert, int32_t* uses, void* stream);
+STRATA_KERNELS_API int32_t strata_bell_ring(const void* const* slots, const int32_t* ids, const float* w, int32_t n_expert, int32_t n_used, int32_t skip_from, int32_t layer, const float* x, float* hx, int32_t n, strata_expert_bell_t* bell, uint32_t* seq, void* stream, int32_t rows);
+STRATA_KERNELS_API int32_t strata_bell_add(const strata_expert_bell_t* bell, const uint32_t* seq, const float* hy, float* acc, int32_t n, void* stream);
+STRATA_KERNELS_API int32_t strata_bell_ack(strata_expert_bell_t* bell, uint32_t seq, void* stream);
 
 // ---- 11. Native MMVQ (native_mmvq.cu) ----
 

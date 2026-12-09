@@ -427,6 +427,9 @@ pub struct Qwen4Exp {
     gr_fused_part: u64,
     gr_fused_ssg: u64,
 
+    // Opt-in doorbell routing (`STRATA_QWEN4_BELL=1`, default OFF)
+    bells_on: bool,
+
     // Opt-in planar Q4_0 draft LM head & curated draft vocabulary
     draft_head_init: bool,
     draft_head_q4: u64,
@@ -610,6 +613,9 @@ impl Qwen4Exp {
             q8_cnt: 0,
             gr_fused_part: 0,
             gr_fused_ssg: 0,
+            bells_on: std::env::var("STRATA_QWEN4_BELL")
+                .map(|v| !v.is_empty() && !v.starts_with('0'))
+                .unwrap_or(false),
             draft_head_init: false,
             draft_head_q4: 0,
             draft_head_act: 0,
@@ -2519,7 +2525,7 @@ impl Qwen4Exp {
     }
 
     fn defer_moe_combine(&self, core: &EngineCore, n: usize) -> bool {
-        core.in_card_moe && n < K_STAGE_ROWS
+        core.in_card_moe && !core.bell && n < K_STAGE_ROWS
     }
 
     fn fuse_sh_gate(&self, core: &EngineCore, il: usize, n: usize) -> bool {
@@ -5308,6 +5314,14 @@ impl ArchModel for Qwen4Exp {
             "strata_qwen4_loop_store_summary",
         )?;
         Ok(())
+    }
+
+    fn bells(&self) -> bool {
+        self.bells_on
+    }
+
+    fn bell_early_ring(&self) -> bool {
+        true
     }
 
     fn has_ple(&self) -> bool {

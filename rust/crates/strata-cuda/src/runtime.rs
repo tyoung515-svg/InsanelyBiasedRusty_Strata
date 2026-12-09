@@ -89,6 +89,7 @@ extern "C" {
     fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> c_int;
     fn cudaFree(dev_ptr: *mut c_void) -> c_int;
     fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
     fn cudaFreeHost(ptr: *mut c_void) -> c_int;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int) -> c_int;
     fn cudaMemcpyAsync(
@@ -270,8 +271,40 @@ pub fn malloc_host(bytes: usize) -> Result<*mut u8> {
     Ok(ptr.cast())
 }
 
+/// Allocates portable, device-mapped pinned host memory (`cudaHostAllocPortable | cudaHostAllocMapped`)
+/// for live host/device doorbell communication.
+pub fn malloc_host_live(bytes: usize) -> Result<*mut u8> {
+    const CUDA_HOST_ALLOC_PORTABLE: c_uint = 0x01;
+    const CUDA_HOST_ALLOC_MAPPED: c_uint = 0x02;
+    let alloc_bytes = bytes.max(256);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut err = CUDA_SUCCESS;
+    for attempt in 0..4 {
+        err = unsafe {
+            cudaHostAlloc(
+                &mut ptr,
+                alloc_bytes,
+                CUDA_HOST_ALLOC_PORTABLE | CUDA_HOST_ALLOC_MAPPED,
+            )
+        };
+        if err == CUDA_SUCCESS {
+            return Ok(ptr.cast());
+        }
+        clear_last_error();
+        eprintln!(
+            "strata-poly: pinned live memory ({} bytes): {}, trying again ({}/4)",
+            alloc_bytes,
+            error_string(err),
+            attempt + 1
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    ck(err, "cudaHostAlloc")?;
+    Ok(ptr.cast())
+}
+
 /// # Safety
-/// `ptr` must have been allocated by `malloc_host` (or null for a no-op).
+/// `ptr` must have been allocated by `malloc_host` or `malloc_host_live` (or null for a no-op).
 pub unsafe fn free_host(ptr: *mut u8) -> Result<()> {
     if ptr.is_null() {
         return Ok(());

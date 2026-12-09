@@ -275,6 +275,42 @@ impl Default for StrataCpuExpert {
     }
 }
 
+pub const K_BELL_JOBS: usize = 128;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataBellDeferSlot {
+    pub layer: i32,
+    pub n_imm: i32,
+    pub n_def: i32,
+    pub rows: i32,
+    pub e: [i32; K_BELL_JOBS],
+    pub row: [i32; K_BELL_JOBS],
+    pub w: [f32; K_BELL_JOBS],
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct StrataExpertBell {
+    pub ring: u32,
+    pub pad0: [u32; 15],
+    pub ack: u32,
+    pub pad1: [u32; 15],
+    pub abort: u32,
+    pub pad2: [u32; 15],
+    pub layer: i32,
+    pub n: i32,
+    pub rows: i32,
+    pub e: [i32; K_BELL_JOBS],
+    pub row: [i32; K_BELL_JOBS],
+    pub w: [f32; K_BELL_JOBS],
+    pub _pad_def: [u32; 13],
+    pub ack_def: u32,
+    pub pad3: [u32; 15],
+    pub dslot: [StrataBellDeferSlot; 2],
+    pub _pad_tail: [u32; 8],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StrataPolyMoeFusedArgs {
@@ -1773,6 +1809,39 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn strata_count_picks(
+        ids: *const i32,
+        rr: i32,
+        n_expert: i32,
+        uses: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn strata_bell_ring(
+        slots: *const *const c_void,
+        ids: *const i32,
+        w: *const f32,
+        n_expert: i32,
+        n_used: i32,
+        skip_from: i32,
+        layer: i32,
+        x: *const f32,
+        hx: *mut f32,
+        n: i32,
+        bell: *mut StrataExpertBell,
+        seq: *mut u32,
+        stream: *mut c_void,
+        rows: i32,
+    ) -> i32;
+    pub fn strata_bell_add(
+        bell: *const StrataExpertBell,
+        seq: *const u32,
+        hy: *const f32,
+        acc: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn strata_bell_ack(bell: *mut StrataExpertBell, seq: u32, stream: *mut c_void) -> i32;
+
     // 11. Native MMVQ (36)
     pub fn strata_native_q8_1_bytes(n_in: i32, ncols: i32) -> usize;
     pub fn strata_native_mmvq_set_multi_exact(exact: i32) -> i32;
@@ -2362,6 +2431,12 @@ mod tests {
             assert_eq!(offset_of!(StrataKernelsRuntimeInfo, dual_dll_detected), 16);
             assert_eq!(size_of::<StrataPolyMoeFusedArgs>(), 104);
             assert_eq!(offset_of!(StrataPolyMoeFusedArgs, clamp_limit), 80);
+            assert_eq!(size_of::<StrataExpertBell>(), 4992);
+            assert_eq!(offset_of!(StrataExpertBell, ack), 64);
+            assert_eq!(offset_of!(StrataExpertBell, abort), 128);
+            assert_eq!(offset_of!(StrataExpertBell, layer), 192);
+            assert_eq!(offset_of!(StrataExpertBell, ack_def), 1792);
+            assert_eq!(offset_of!(StrataExpertBell, dslot), 1856);
         }
     }
 

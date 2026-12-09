@@ -21,10 +21,10 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
     device_count, event_create_disable_timing, event_destroy, free, free_host, get_device, malloc,
-    malloc_host, mem_get_info, memcpy_d2h_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_async_raw,
-    memcpy_h2d_sync_raw, memset_async_raw, set_device, set_device_flags, stream_create_nonblocking,
-    stream_destroy, stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
-    CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
+    malloc_host, malloc_host_live, mem_get_info, memcpy_d2h_async_raw, memcpy_d2h_sync_raw,
+    memcpy_h2d_async_raw, memcpy_h2d_sync_raw, memset_async_raw, set_device, set_device_flags,
+    stream_create_nonblocking, stream_destroy, stream_synchronize, CudaEventRaw, CudaStreamRaw,
+    OnCard, CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
 };
 use strata_cuda::vmm::{vmm_supported, MappedVmm};
 use strata_cuda::{default_threads, stage_copy_streaming_available, CudaGraphExec, VmmState};
@@ -847,6 +847,22 @@ pub struct EngineCore {
     pub ev_draft_t1: CudaEventRaw,
     pub last_draft_gpu_ms: f32,
 
+    // Doorbell partial-layer routing state (`STRATA_QWEN4_BELL=1` / `STRATA_POLY_BELL_MULTI=1`)
+    pub d_zslots: u64,
+    pub zero_slot: u64,
+    pub h_bell: *mut crate::kernels::StrataExpertBell,
+    pub d_bell_seq: u64,
+    pub d_use: u64,
+    pub h_use: Vec<i32>,
+    pub ev_bell: CudaEventRaw,
+    pub bells_model: bool,
+    pub bell_early_ring: bool,
+    pub bell_multi: bool,
+    pub bell: bool,
+    pub bell_counts: bool,
+    pub bell_pending: bool,
+    pub bell_seen: u32,
+
     pub stage: u64,
     pub stage_map: MappedVmm,
     pub stage_narrow: usize,
@@ -1129,6 +1145,20 @@ impl EngineCore {
             ev_draft_t0: std::ptr::null_mut(),
             ev_draft_t1: std::ptr::null_mut(),
             last_draft_gpu_ms: 0.0,
+            d_zslots: 0,
+            zero_slot: 0,
+            h_bell: std::ptr::null_mut(),
+            d_bell_seq: 0,
+            d_use: 0,
+            h_use: Vec::new(),
+            ev_bell: std::ptr::null_mut(),
+            bells_model: false,
+            bell_early_ring: false,
+            bell_multi: false,
+            bell: false,
+            bell_counts: false,
+            bell_pending: false,
+            bell_seen: 0,
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
             stage_narrow: 0,
@@ -1637,11 +1667,28 @@ impl EngineCore {
         vmm::end_read_with(self, model)
     }
 
+    #[inline]
+    pub fn card_rows(&self) -> usize {
+        let bell_rr = if self.bell_multi && self.bells_model {
+            ((self.opt.window.max(0) as usize).min(K_CPU_ROWS) * self.n_used)
+                .min(crate::kernels::K_BELL_JOBS)
+        } else {
+            0
+        };
+        K_SUM_ROWS.max(bell_rr)
+    }
+
     pub fn shared_scratch(&mut self, streams: usize) {
         self.streams_count = streams.max(1);
         let n = self.buf_rows;
         let e = n * self.n_embd;
+        let cr = self.card_rows();
         let ff = n.max(K_SUM_ROWS) * self.n_ff.max(self.n_ff_shexp).max(2 * self.n_ff_exp);
+        let card_ff = if self.bell_multi && self.bells_model {
+            ff.max(cr * 2 * self.n_ff_exp)
+        } else {
+            ff
+        };
         let r_mult = self.streams_count.max(if self.draft { 3 } else { 1 })
             * if self.buf_rows >= K_STAGE_ROWS && self.read_rows > self.rows {
                 2
@@ -1653,10 +1700,10 @@ impl EngineCore {
         self.xn = self.fbuf(e);
         self.ao = self.fbuf(e);
         self.fo = self.fbuf(e);
-        self.g = self.fbuf(ff);
+        self.g = self.fbuf(card_ff);
         self.u = self.fbuf(ff);
-        self.h = self.fbuf(ff);
-        self.d = self.fbuf(K_SUM_ROWS * self.n_embd);
+        self.h = self.fbuf(card_ff);
+        self.d = self.fbuf(cr * self.n_embd);
         self.rl = self.fbuf(n * self.n_expert);
         self.logits_dev = self.fbuf(self.n_vocab);
         self.wf = if self.buf_rows >= K_STAGE_ROWS && self.bf16_max > 0 {
@@ -1841,7 +1888,12 @@ impl EngineCore {
         let xq_row = unsafe { strata_native_q8_1_bytes(self.n_embd as i32, 1) };
         let q8_row = unsafe { strata_native_q8_1_bytes(((q_max + 255) / 256 * 256) as i32, 1) };
         self.xq = self.dmalloc(n * xq_row, "scratch")?;
-        self.q8 = self.dmalloc(n * q8_row, "scratch")?;
+        let mut q8_bytes = n * q8_row;
+        if self.bell_multi && self.bells_model {
+            let exp_q8_row = unsafe { strata_native_q8_1_bytes(self.n_ff_exp as i32, 1) };
+            q8_bytes = q8_bytes.max(self.card_rows() * exp_q8_row);
+        }
+        self.q8 = self.dmalloc(q8_bytes, "scratch")?;
 
         self.h_r = self
             .hmalloc(
@@ -1860,16 +1912,19 @@ impl EngineCore {
                 "pinned memory",
             )?
             .cast();
+        let live_bell = self.bells_model;
         self.h_x = self
-            .hmalloc(
+            .hmalloc_live(
                 n * self.n_embd * std::mem::size_of::<f32>(),
                 "pinned memory",
+                live_bell,
             )?
             .cast();
         self.h_cpu = self
-            .hmalloc(
+            .hmalloc_live(
                 n * self.n_embd * std::mem::size_of::<f32>(),
                 "pinned memory",
+                live_bell,
             )?
             .cast();
         self.h_logits = self
@@ -1926,14 +1981,55 @@ impl EngineCore {
                 self.scratch_batch = pbase + at[6] as u64;
                 vmm::use_scratch(self, model, false);
             }
-            self.d_ids = self.dmalloc(rr * std::mem::size_of::<i32>(), "scratch")?;
-            self.d_wts = self.dmalloc(rr * std::mem::size_of::<f32>(), "scratch")?;
+            let card_rr = if self.bell_multi && self.bells_model {
+                rr.max(self.card_rows())
+            } else {
+                rr
+            };
+            self.d_ids = self.dmalloc(card_rr * std::mem::size_of::<i32>(), "scratch")?;
+            self.d_wts = self.dmalloc(card_rr * std::mem::size_of::<f32>(), "scratch")?;
             self.h_ids = self
-                .hmalloc(rr * std::mem::size_of::<i32>(), "pinned memory")?
+                .hmalloc(card_rr * std::mem::size_of::<i32>(), "pinned memory")?
                 .cast();
             let slots_total = self.layers.len() * self.n_expert;
             let slots_bytes = slots_total * std::mem::size_of::<u64>();
             self.d_slots = self.dmalloc(slots_bytes, "scratch")?;
+            if slots_total > 0 {
+                self.d_use = self.dmalloc(slots_total * std::mem::size_of::<i32>(), "scratch")?;
+                self.zero_vram(self.d_use, slots_total * std::mem::size_of::<i32>())?;
+            }
+            let bell_env_off = std::env::var("STRATA_POLY_BELL")
+                .map(|v| v.starts_with('0'))
+                .unwrap_or(false);
+            let mut bell = self.bells_model && !self.split && !bell_env_off;
+            let mut most = 0usize;
+            for l in &self.layers {
+                if !bell {
+                    break;
+                }
+                if !l.moe {
+                    continue;
+                }
+                bell = unsafe {
+                    crate::kernels::strata_native_mmvq_ids_supported(l.gu_type as i32) != 0
+                        && crate::kernels::strata_native_mmvq_ids_supported(l.d_type as i32) != 0
+                };
+                most = most.max(2 * l.gu_bytes + l.d_bytes);
+            }
+            if bell && most > 0 {
+                let bell_bytes = std::mem::size_of::<crate::kernels::StrataExpertBell>();
+                let bell_ptr = self.hmalloc_live(bell_bytes, "pinned memory", true)?;
+                unsafe { std::ptr::write_bytes(bell_ptr, 0, bell_bytes) };
+                self.h_bell = bell_ptr.cast();
+                self.d_bell_seq = self.dmalloc(4 * std::mem::size_of::<u32>(), "scratch")?;
+                self.zero_vram(self.d_bell_seq, 4 * std::mem::size_of::<u32>())?;
+                self.d_zslots =
+                    self.dmalloc((slots_total + 1) * std::mem::size_of::<u64>(), "scratch")?;
+                let zmost = (most + 4096 + K_TAIL_BYTES) / 256 * 256;
+                self.zero_slot = self.dmalloc(zmost, "scratch")?;
+                self.zero_vram(self.zero_slot, zmost)?;
+                self.ev_bell = event_create_disable_timing()?;
+            }
             if unsafe { crate::kernels::strata_poly_moe_fused_enabled() > 0 } {
                 self.d_grp = self.dmalloc(1024, "scratch")?;
             }
@@ -2068,6 +2164,8 @@ impl EngineCore {
             model.loop_end(),
             model.loop_passes(),
         );
+        self.bells_model = model.bells();
+        self.bell_early_ring = model.bell_early_ring();
         self.guess_vocab_cached = model.guess_vocab();
         if !self.block_is_dg {
             self.dg = None;
@@ -2231,6 +2329,9 @@ impl EngineCore {
             .window
             .min(self.opt.prompt_batch)
             .min(self.opt.max_context);
+        self.bell_multi = std::env::var("STRATA_POLY_BELL_MULTI")
+            .map(|v| !v.is_empty() && !v.starts_with('0'))
+            .unwrap_or(false);
         self.alloc(model)?;
 
         if !self.opt.profile.is_empty() {
@@ -2378,10 +2479,19 @@ impl EngineCore {
         Ok(ptr)
     }
 
-    pub fn hmalloc(&mut self, bytes: usize, what: &str) -> Result<*mut u8> {
-        let ptr = malloc_host(bytes).with_context(|| format!("allocating pinned memory for {what}"))?;
+    pub fn hmalloc_live(&mut self, bytes: usize, what: &str, live: bool) -> Result<*mut u8> {
+        let ptr = if live {
+            malloc_host_live(bytes)
+        } else {
+            malloc_host(bytes)
+        }
+        .with_context(|| format!("allocating pinned memory for {what}"))?;
         self.host_allocs.push(ptr);
         Ok(ptr)
+    }
+
+    pub fn hmalloc(&mut self, bytes: usize, what: &str) -> Result<*mut u8> {
+        self.hmalloc_live(bytes, what, false)
     }
 
     pub fn kv_alloc(&mut self, bytes: usize, per: i32) -> Result<u64> {
@@ -2730,6 +2840,10 @@ impl EngineCore {
 
 impl Drop for EngineCore {
     fn drop(&mut self) {
+        if self.bell_pending {
+            let _card = OnCard::new(self.device, self.split);
+            moe::bell_unwind(self);
+        }
         // 1. Drop next_ first (recursive multi-GPU teardown).
         self.next.take();
 
@@ -2808,6 +2922,7 @@ impl Drop for EngineCore {
                 self.ev_slots[1],
                 self.ev_draft_t0,
                 self.ev_draft_t1,
+                self.ev_bell,
             ] {
                 if !ev.is_null() {
                     let _ = event_destroy(ev);

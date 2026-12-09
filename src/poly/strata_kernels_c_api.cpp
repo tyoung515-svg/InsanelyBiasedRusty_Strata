@@ -63,6 +63,12 @@ static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, 
 static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t size");
 static_assert(sizeof(strata_poly_moe_fused_args_t) == 104, "strata_poly_moe_fused_args_t size");
 static_assert(offsetof(strata_poly_moe_fused_args_t, clamp_limit) == 80, "moe_fused clamp_limit offset");
+static_assert(sizeof(strata_expert_bell_t) == sizeof(strata::poly::ExpertBell), "ExpertBell size");
+static_assert(offsetof(strata_expert_bell_t, ack) == offsetof(strata::poly::ExpertBell, ack), "ExpertBell ack");
+static_assert(offsetof(strata_expert_bell_t, abort) == offsetof(strata::poly::ExpertBell, abort), "ExpertBell abort");
+static_assert(offsetof(strata_expert_bell_t, layer) == offsetof(strata::poly::ExpertBell, layer), "ExpertBell layer");
+static_assert(offsetof(strata_expert_bell_t, ack_def) == offsetof(strata::poly::ExpertBell, ack_def), "ExpertBell ack_def");
+static_assert(offsetof(strata_expert_bell_t, dslot) == offsetof(strata::poly::ExpertBell, dslot), "ExpertBell dslot");
 
 #ifdef _WIN32
 static uint64_t find_loaded_cudart_hmodule(int cudart_ver) noexcept {
@@ -365,6 +371,25 @@ int32_t strata_q4_gdn_prompt_enabled(void) { return run_bool([&] { return strata
 int32_t strata_q4_gdn_prompt_fused(const float* qi, int32_t qs, const float* zi, int32_t zs, const float* ai, const float* bi, int32_t abs, const float* cw, float* hi, const float* dt, const float* sa, float* st, const float* on, float* out, float* gt, float* bt, void* w, size_t wb, int32_t sd, int32_t vh, int32_t kh, int32_t rows, float eps, int32_t sg, void* s) {
     return run_bool([&] {
         return strata::poly::q4_gdn_prompt_fused(qi, qs, zi, zs, ai, bi, abs, cw, hi, dt, sa, st, on, out, gt, bt, w, wb, sd, vh, kh, rows, eps, sg != 0, s);
+    });
+}
+
+int32_t strata_count_picks(const int32_t* ids, int32_t rr, int32_t n_expert, int32_t* uses, void* s) {
+    return run_void([&] { strata::poly::count_picks(ids, rr, n_expert, uses, s); });
+}
+int32_t strata_bell_ring(const void* const* slots, const int32_t* ids, const float* w, int32_t ne, int32_t nu, int32_t sf, int32_t layer, const float* x, float* hx, int32_t n, strata_expert_bell_t* bell, uint32_t* seq, void* s, int32_t rows) {
+    return run_void([&] {
+        strata::poly::bell_ring(slots, ids, w, ne, nu, sf, layer, x, hx, n, reinterpret_cast<strata::poly::ExpertBell*>(bell), seq, s, rows);
+    });
+}
+int32_t strata_bell_add(const strata_expert_bell_t* bell, const uint32_t* seq, const float* hy, float* acc, int32_t n, void* s) {
+    return run_void([&] {
+        strata::poly::bell_add(reinterpret_cast<const strata::poly::ExpertBell*>(bell), seq, hy, acc, n, s);
+    });
+}
+int32_t strata_bell_ack(strata_expert_bell_t* bell, uint32_t seq, void* s) {
+    return run_void([&] {
+        strata::poly::bell_ack(reinterpret_cast<strata::poly::ExpertBell*>(bell), seq, s);
     });
 }
 

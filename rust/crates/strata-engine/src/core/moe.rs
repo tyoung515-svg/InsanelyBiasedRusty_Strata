@@ -15,19 +15,17 @@ use strata_cuda::stage_copy_streaming;
 
 use crate::arch::ArchModel;
 use crate::kernels::{
-    check_bool, check_rc, strata_axpy, strata_bf16_to_f32, strata_copy2, strata_cpu_experts_run,
-    strata_geglu_rows, strata_gemm_f32, strata_gemv_bf16, strata_gemv_f32, strata_gemv_pair,
-    strata_moe_sum, strata_native_mmvq, strata_native_mmvq_ids, strata_native_mmvq_ids_supported,
-    strata_native_mmvq_pair, strata_native_q8_1_bytes, strata_native_quantize_q8_1,
-    strata_poly_moe_fused_enabled, strata_poly_moe_fused_run, strata_poly_moe_fused_supported,
-    strata_swiglu_clamp_q8_rows, strata_swiglu_clamp_rows, MmqCtx, StrataCpuExpert,
-    StrataGpuCachedBatch, StrataMmvqIds, StrataNoexceptFn, StrataPolyMoeFusedArgs,
+    check_bool, check_rc, strata_axpy, strata_bell_add, strata_bell_ring, strata_bf16_to_f32,
+    strata_copy2, strata_count_picks, strata_cpu_experts_run, strata_geglu_rows, strata_gemm_f32,
+    strata_gemv_bf16, strata_gemv_f32, strata_gemv_pair, strata_moe_sum, strata_native_mmvq,
+    strata_native_mmvq_ids, strata_native_mmvq_ids_supported, strata_native_mmvq_pair,
+    strata_native_q8_1_bytes, strata_native_quantize_q8_1, strata_poly_moe_fused_enabled,
+    strata_poly_moe_fused_run, strata_poly_moe_fused_supported, strata_swiglu_clamp_q8_rows,
+    strata_swiglu_clamp_rows, MmqCtx, StrataCpuExpert, StrataGpuCachedBatch, StrataMmvqIds,
+    StrataNoexceptFn, StrataPolyMoeFusedArgs, K_BELL_JOBS,
 };
 
-use super::{
-    Dev, EngineCore, RunSpan, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS, K_SUM_ROWS,
-    K_TAIL_BYTES,
-};
+use super::{Dev, EngineCore, RunSpan, K_CPU_ROWS, K_MAX_USED, K_SLOTS, K_STAGE_ROWS, K_TAIL_BYTES};
 
 #[inline]
 const fn pad_256(n: usize) -> usize {
@@ -634,7 +632,7 @@ where
     let mut dirty = Vec::new();
     for il in 0..n_all {
         let l = &core.layers[il];
-        if !l.moe || !l.full_cached || l.slot.is_empty() {
+        if !l.moe || (!l.full_cached && core.d_zslots == 0) || l.slot.is_empty() {
             continue;
         }
         let base = il * ne;
@@ -708,7 +706,7 @@ where
     };
     for il in 0..n_all {
         let l = &core.layers[il];
-        if l.moe && l.full_cached && !l.slot.is_empty() {
+        if l.moe && (l.full_cached || core.d_zslots != 0) && !l.slot.is_empty() {
             staged[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
         }
     }
@@ -728,12 +726,192 @@ where
     }
 }
 
+pub fn bell_on(core: &EngineCore, n: usize) -> bool {
+    let multi_ok = core.bell_multi && n >= 1 && n <= K_CPU_ROWS;
+    (n == 1 || multi_ok)
+        && n * core.n_used <= K_BELL_JOBS
+        && !core.h_bell.is_null()
+        && !core.all_cached()
+        && !core.split
+        && !core.opt.dump
+}
+
+pub fn bell_unwind(core: &mut EngineCore) {
+    if core.h_bell.is_null() {
+        core.bell_pending = false;
+        return;
+    }
+    unsafe {
+        std::ptr::write_volatile(&mut (*core.h_bell).abort, 1);
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    if !core.st.is_null() {
+        let _ = unsafe { stream_synchronize(core.st) };
+    }
+    if core.d_bell_seq != 0 {
+        if !core.st.is_null() {
+            let _ = unsafe {
+                memset_async_raw(core.d_bell_seq + 4, 0, 3 * size_of::<u32>(), core.st)
+            };
+            let _ = unsafe { stream_synchronize(core.st) };
+        } else {
+            let _ = core.zero_vram(core.d_bell_seq + 4, 3 * size_of::<u32>());
+        }
+    }
+    unsafe {
+        std::ptr::write_volatile(&mut (*core.h_bell).abort, 0);
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    let ring = unsafe { std::ptr::read_volatile(&(*core.h_bell).ring) };
+    core.bell_seen = ring;
+    unsafe {
+        std::ptr::write_volatile(&mut (*core.h_bell).ack, ring);
+    }
+    core.bell_pending = false;
+}
+
+fn bell_job(core: &mut EngineCore, _seq: u32) -> Result<()> {
+    let (il, n_raw, rows_raw) = unsafe {
+        (
+            std::ptr::read_volatile(&(*core.h_bell).layer),
+            std::ptr::read_volatile(&(*core.h_bell).n),
+            std::ptr::read_volatile(&(*core.h_bell).rows),
+        )
+    };
+    let n = (n_raw as isize).clamp(0, K_BELL_JOBS as isize) as usize;
+    let rows = (rows_raw as isize).clamp(1, core.rows as isize) as usize;
+    if il < 0 || (il as usize) >= core.layers.len() {
+        unsafe {
+            std::ptr::write_bytes(core.h_cpu, 0, rows * core.n_embd);
+        }
+        return Ok(());
+    }
+    let il_u = il as usize;
+    let mut host = [StrataCpuExpert {
+        gate: std::ptr::null(),
+        up: std::ptr::null(),
+        down: std::ptr::null(),
+        weight: 0.0,
+        row: 0,
+    }; K_BELL_JOBS];
+    let mut n_host = 0usize;
+    {
+        let l = &core.layers[il_u];
+        for j in 0..n {
+            let id = unsafe { std::ptr::read_volatile(&(*core.h_bell).e[j]) };
+            let row = unsafe { std::ptr::read_volatile(&(*core.h_bell).row[j]) };
+            if id < 0 || (id as usize) >= core.n_expert || row < 0 || (row as usize) >= rows {
+                continue;
+            }
+            let e = id as usize;
+            let w = unsafe { std::ptr::read_volatile(&(*core.h_bell).w[j]) };
+            host[n_host] = StrataCpuExpert {
+                gate: unsafe { l.exp_gate.add(e * l.gu_stride) },
+                up: unsafe { l.exp_up.add(e * l.gu_stride) },
+                down: unsafe { l.exp_down.add(e * l.d_bytes) },
+                weight: w,
+                row,
+            };
+            n_host += 1;
+        }
+    }
+    if n_host > 0 {
+        let t0 = Instant::now();
+        let workers_ptr = core
+            .workers
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |w| w.as_raw());
+        let l = &core.layers[il_u];
+        let rc = unsafe {
+            strata_cpu_experts_run(
+                workers_ptr,
+                host.as_ptr().cast(),
+                n_host as i32,
+                rows as i32,
+                l.gu_type as i32,
+                l.d_type as i32,
+                core.n_embd as i32,
+                core.n_ff_exp as i32,
+                core.h_x,
+                core.clamp_exp[il_u],
+                i32::from(core.gelu),
+                core.h_cpu,
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        check_rc(rc, "strata_cpu_experts_run(bell)")?;
+        core.stats.cpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        core.stats.cpu_experts += n_host as i64;
+        core.stats.gpu_experts -= n_host as i64;
+    } else {
+        unsafe {
+            std::ptr::write_bytes(core.h_cpu, 0, rows * core.n_embd);
+        }
+    }
+    Ok(())
+}
+
+pub fn bell_serve(core: &mut EngineCore) -> Result<()> {
+    unsafe { event_record(core.ev_bell, core.st)? };
+    let mut moved = Instant::now();
+    let mut spins: u32 = 0;
+    loop {
+        let r = unsafe { std::ptr::read_volatile(&(*core.h_bell).ring) };
+        if r != core.bell_seen {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            core.bell_seen = r;
+            if let Err(e) = bell_job(core, r) {
+                bell_unwind(core);
+                return Err(e);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            unsafe {
+                std::ptr::write_volatile(&mut (*core.h_bell).ack, r);
+            }
+            moved = Instant::now();
+            spins = spins.wrapping_add(1);
+            continue;
+        }
+        match unsafe { event_query(core.ev_bell) } {
+            Ok(true) => {
+                core.bell_pending = false;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                core.bell_pending = false;
+                return Err(e.into());
+            }
+        }
+        if spins.is_multiple_of(4096) && moved.elapsed().as_secs() > 60 {
+            bell_unwind(core);
+            bail!("the doorbell: no ring and no end from the card in 60 s");
+        }
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+    }
+}
+
+pub fn sync_st(core: &mut EngineCore) -> Result<()> {
+    if core.bell_pending {
+        bell_serve(core)?;
+    }
+    if !core.st.is_null() {
+        unsafe { stream_synchronize(core.st)? };
+    }
+    Ok(())
+}
+
 pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
     core.check_poisoned()?;
-    if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
+    if core.d_slots == 0 || n * core.n_used > core.card_rows() || core.opt.dump {
         return Ok(false);
     }
     debug_assert!(!core.recording);
+    let bell = bell_on(core, n);
+    let check_all = core.d_zslots != 0;
     let n_all = core.layers.len();
     let ne = core.n_expert;
     let total = n_all * ne;
@@ -760,14 +938,15 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
         l.full_cached = full;
         if full {
             any_full = true;
-            // Only `full_cached` layers ever read `d_slots` (`moe_card_with` / `draft_moe_card`).
+        }
+        if full || check_all {
             let base = il * ne;
             if first_init || core.h_slots[base..base + ne] != l.slot[..ne] {
                 any_dirty = true;
             }
         }
     }
-    if !any_full {
+    if !any_full && !bell {
         return Ok(false);
     }
     if any_dirty {
@@ -794,29 +973,37 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
                 memcpy_h2d_sync_raw(dst, src, bytes).map_err(Into::into)
             })?;
         }
+        if core.d_zslots != 0 {
+            let mut z = Vec::with_capacity(total + 1);
+            for &p in &core.h_slots {
+                z.push(if p != 0 { p } else { core.zero_slot });
+            }
+            z.push(core.zero_slot);
+            unsafe {
+                memcpy_h2d_sync_raw(
+                    core.d_zslots,
+                    z.as_ptr().cast(),
+                    z.len() * size_of::<u64>(),
+                )?;
+            }
+        }
     }
     Ok(true)
 }
 
-pub fn moe_card_with(
+pub fn moe_card_ring(
     core: &mut EngineCore,
     model: &mut dyn ArchModel,
     il: usize,
     n: usize,
 ) -> Result<bool> {
-    let (full_cached, card, gu_type, d_type, gu_bytes) = {
-        let l = &core.layers[il];
-        (l.full_cached, l.card, l.gu_type, l.d_type, l.gu_bytes)
-    };
-    if !full_cached || card == 0 {
+    if !core.bell || n < 1 || core.layers[il].card == 0 {
         return Ok(false);
     }
-    debug_assert!(
-        core.h_slots.len() >= (il + 1) * core.n_expert
-            && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                == core.layers[il].slot[..core.n_expert],
-        "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
-    );
+    let (gu_type, d_type) = {
+        let l = &core.layers[il];
+        (l.gu_type, l.d_type)
+    };
     let gu_ok = check_bool(
         unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
         "strata_native_mmvq_ids_supported",
@@ -833,6 +1020,152 @@ pub fn moe_card_with(
     let rr = (n * core.n_used) as i32;
     let table =
         (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
+    if core.d_use != 0 {
+        let use_ptr = (core.d_use + (il * core.n_expert * size_of::<i32>()) as u64) as *mut i32;
+        check_rc(
+            unsafe {
+                strata_count_picks(
+                    core.d_ids as *const i32,
+                    rr,
+                    core.n_expert as i32,
+                    use_ptr,
+                    core.st,
+                )
+            },
+            "strata_count_picks",
+        )?;
+    }
+    let skip_from = if core.opt.tail_skip > 0 {
+        core.opt.tail_skip
+    } else {
+        core.n_used as i32
+    };
+    check_rc(
+        unsafe {
+            strata_bell_ring(
+                table,
+                core.d_ids as *const i32,
+                core.d_wts as *const f32,
+                core.n_expert as i32,
+                core.n_used as i32,
+                skip_from,
+                il as i32,
+                core.xn as *const f32,
+                core.h_x,
+                core.n_embd as i32,
+                core.h_bell,
+                core.d_bell_seq as *mut u32,
+                core.st,
+                n as i32,
+            )
+        },
+        "strata_bell_ring",
+    )?;
+    if !core.recording {
+        core.bell_pending = true;
+    }
+    Ok(true)
+}
+
+pub fn moe_card_with(
+    core: &mut EngineCore,
+    model: &mut dyn ArchModel,
+    il: usize,
+    n: usize,
+) -> Result<bool> {
+    moe_card_with_rung(core, model, il, n, false)
+}
+
+pub fn moe_card_with_rung(
+    core: &mut EngineCore,
+    model: &mut dyn ArchModel,
+    il: usize,
+    n: usize,
+    pre_rung: bool,
+) -> Result<bool> {
+    let rings = core.bell && n >= 1;
+    let (full_cached, card, gu_type, d_type, gu_bytes) = {
+        let l = &core.layers[il];
+        (l.full_cached, l.card, l.gu_type, l.d_type, l.gu_bytes)
+    };
+    if !pre_rung {
+        if (!full_cached && !rings) || card == 0 {
+            return Ok(false);
+        }
+        debug_assert!(
+            core.h_slots.len() >= (il + 1) * core.n_expert
+                && core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
+                    == core.layers[il].slot[..core.n_expert],
+            "moe_card_with(il={il}): d_slots row was not uploaded after last slot change"
+        );
+        let gu_ok = check_bool(
+            unsafe { strata_native_mmvq_ids_supported(gu_type as i32) },
+            "strata_native_mmvq_ids_supported",
+        )?;
+        let d_ok = check_bool(
+            unsafe { strata_native_mmvq_ids_supported(d_type as i32) },
+            "strata_native_mmvq_ids_supported",
+        )?;
+        if !gu_ok || !d_ok || !model.route_card(core, il, n, core.d_ids, core.d_wts)? {
+            core.layers[il].card = 0;
+            return Ok(false);
+        }
+        core.layers[il].card = 1;
+    }
+    let rr = (n * core.n_used) as i32;
+    let mut table =
+        (core.d_slots + (il * core.n_expert * size_of::<u64>()) as u64) as *const *const c_void;
+    if rings {
+        if !pre_rung {
+            if core.d_use != 0 {
+                let use_ptr =
+                    (core.d_use + (il * core.n_expert * size_of::<i32>()) as u64) as *mut i32;
+                check_rc(
+                    unsafe {
+                        strata_count_picks(
+                            core.d_ids as *const i32,
+                            rr,
+                            core.n_expert as i32,
+                            use_ptr,
+                            core.st,
+                        )
+                    },
+                    "strata_count_picks",
+                )?;
+            }
+            let skip_from = if core.opt.tail_skip > 0 {
+                core.opt.tail_skip
+            } else {
+                core.n_used as i32
+            };
+            check_rc(
+                unsafe {
+                    strata_bell_ring(
+                        table,
+                        core.d_ids as *const i32,
+                        core.d_wts as *const f32,
+                        core.n_expert as i32,
+                        core.n_used as i32,
+                        skip_from,
+                        il as i32,
+                        core.xn as *const f32,
+                        core.h_x,
+                        core.n_embd as i32,
+                        core.h_bell,
+                        core.d_bell_seq as *mut u32,
+                        core.st,
+                        n as i32,
+                    )
+                },
+                "strata_bell_ring",
+            )?;
+            if !core.recording {
+                core.bell_pending = true;
+            }
+        }
+        table = (core.d_zslots + (il * core.n_expert * size_of::<u64>()) as u64)
+            as *const *const c_void;
+    }
     let mut fused_done = false;
     if !core.gelu
         && unsafe { strata_poly_moe_fused_enabled() > 0 }
@@ -993,6 +1326,21 @@ pub fn moe_card_with(
                 )
             },
             "strata_moe_sum",
+        )?;
+    }
+    if rings {
+        check_rc(
+            unsafe {
+                strata_bell_add(
+                    core.h_bell,
+                    core.d_bell_seq as *const u32,
+                    core.h_cpu,
+                    core.fo as *mut f32,
+                    (n * core.n_embd) as i32,
+                    core.st,
+                )
+            },
+            "strata_bell_add",
         )?;
     }
     Ok(true)

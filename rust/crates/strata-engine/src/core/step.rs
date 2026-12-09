@@ -25,8 +25,13 @@ enum GraphVecKind {
 }
 
 #[inline]
-fn moe_graph_key(rec: usize, in_card_moe: bool) -> usize {
-    (rec << 1) | usize::from(in_card_moe)
+fn moe_graph_key(rec: usize, in_card_moe: bool, bell: bool, total_recs: usize) -> usize {
+    let base = (rec << 1) | usize::from(in_card_moe);
+    if bell {
+        2 * total_recs + base
+    } else {
+        base
+    }
 }
 
 fn launch_replayed_vec(
@@ -258,7 +263,7 @@ pub(crate) fn run(
     }
     vmm::cover(core, core.pos + n as i64)?;
 
-    unsafe { stream_synchronize(core.st)? };
+    super::moe::sync_st(core)?;
     if core.n_swap > 0 {
         super::cache::settle_swaps(core)?;
         super::cache::follow_ex(core, if n < K_STAGE_ROWS { n as i32 } else { 0 }, true)?;
@@ -360,19 +365,14 @@ pub(crate) fn run(
 
     let wn = core.opt.window.max(0) as usize;
     let base_recs = 3 * wn + core.opt.batch.max(0) as usize + 1;
+    let total_recs = base_recs * if model.has_loop() { model.loop_passes() } else { 1 };
     let sched = build_schedule(core, model);
 
     let up = |core: &mut EngineCore, model: &mut dyn ArchModel, il: usize, m: usize, rec: usize| -> Result<()> {
         let fixed = core.layers[il].fixed;
         if replay && fixed {
             let hk = model.head_key(core, il, m);
-            let n_passes_rec = if model.has_loop() {
-                model.loop_passes()
-            } else {
-                1
-            };
-            let recs = base_recs * n_passes_rec;
-            let head = hk * recs + rec;
+            let head = hk * total_recs + rec;
             launch_replayed_vec(core, model, il, GraphVecKind::Heads, head, |c, m_dyn| {
                 m_dyn.layer_head(c, il, m)
             })?;
@@ -384,7 +384,7 @@ pub(crate) fn run(
         }
         unsafe { event_record(core.ev, core.st)? };
         if replay {
-            let key = moe_graph_key(rec, core.in_card_moe);
+            let key = moe_graph_key(rec, core.in_card_moe, core.bell, total_recs);
             launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
                 m_dyn.moe_shared(c, il, m)
             })?;
@@ -398,7 +398,7 @@ pub(crate) fn run(
         core.dbg("ffn", il as isize, core.fo, core.n_embd);
         let fixed = core.layers[il].fixed;
         if replay && fixed {
-            let key = moe_graph_key(rec, core.in_card_moe);
+            let key = moe_graph_key(rec, core.in_card_moe, core.bell, total_recs);
             launch_replayed_vec(core, model, il, GraphVecKind::Tail, key, |c, m_dyn| {
                 m_dyn.layer_tail(c, il, m)
             })
@@ -409,7 +409,7 @@ pub(crate) fn run(
 
     let streamed =
         core.mmq.is_some() && n >= core.opt.stage_rows as usize && (core.opt.stage_rows as usize) < K_STAGE_ROWS;
-    if n > 1 && core.windowed && !core.all_cached() && core.halves && !streamed {
+    if n > 1 && core.windowed && !core.all_cached() && !super::moe::bell_on(core, n) && core.halves && !streamed {
         let first = [0usize, (n + 1) / 2, n];
         let bits = core.snap_bits;
         let mut at: isize = 0;
@@ -562,107 +562,133 @@ pub(crate) fn run(
     }
 
     let card = n < K_STAGE_ROWS && super::moe::card_moe(core, n)?;
-    let fuse_ok = |core: &EngineCore, st: &ExecStep| -> bool {
-        let l = &core.layers[st.il];
-        l.fixed && (!l.moe || (l.full_cached && l.card == 1))
-    };
+    core.bell = card && super::moe::bell_on(core, n);
+    core.bell_counts |= core.bell;
+    let run_res: Result<()> = (|| -> Result<()> {
+        let fuse_ok = |core: &EngineCore, st: &ExecStep| -> bool {
+            let l = &core.layers[st.il];
+            l.fixed && (!l.moe || ((core.bell || l.full_cached) && l.card == 1))
+        };
 
-    let mut si = 0usize;
-    while si < sched.len() {
-        if card && replay && fuse_ok(core, &sched[si]) {
-            let mut sj = si + 1;
-            while sj < sched.len() && fuse_ok(core, &sched[sj]) {
-                sj += 1;
-            }
-            if sj - si >= 2 {
-                let mut key = Vec::with_capacity(5 + (sj - si));
-                key.push(n as i32);
-                key.push(si as i32);
-                key.push(sj as i32);
-                key.push(if core.windowed { 1 } else { 0 });
-                key.push(core.snap_bits as i32);
-                for k in si..sj {
-                    key.push(model.head_key(core, sched[k].il, n) as i32);
+        let mut si = 0usize;
+        while si < sched.len() {
+            if card && replay && fuse_ok(core, &sched[si]) {
+                let mut sj = si + 1;
+                while sj < sched.len() && fuse_ok(core, &sched[sj]) {
+                    sj += 1;
                 }
-                if !core.passes.get(&key).is_some_and(|g| core.graph_valid(g)) {
-                    let g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
-                        for k in si..sj {
-                            let st = sched[k];
-                            if st.pass_start {
-                                model.on_loop_pass(c, st.pass, n)?;
-                            }
-                            model.set_loop_pass(st.pass);
-                            model.layer_head(c, st.il, n)?;
-                            if c.layers[st.il].moe {
-                                c.in_card_moe = true;
-                                model.moe_shared(c, st.il, n)?;
-                                let _ = super::moe::moe_card_with(c, model, st.il, n)?;
-                                model.layer_tail(c, st.il, n)?;
-                                c.in_card_moe = false;
-                            }
-                            if st.layer_done {
-                                model.on_loop_layer_done(c, st.il, st.pass, n)?;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    core.passes.insert(key.clone(), g);
-                }
-                if let Some(g) = core.passes.get(&key) {
-                    core.launch_graph(g)?;
-                }
-                for k in si..sj {
-                    if core.layers[sched[k].il].moe {
-                        core.stats.gpu_experts += (n * core.n_used) as i64;
+                if sj - si >= 2 {
+                    let mut key = Vec::with_capacity(6 + (sj - si));
+                    key.push(n as i32);
+                    key.push(si as i32);
+                    key.push(sj as i32);
+                    key.push(if core.windowed { 1 } else { 0 });
+                    key.push(core.snap_bits as i32);
+                    key.push(i32::from(core.bell));
+                    for k in si..sj {
+                        key.push(model.head_key(core, sched[k].il, n) as i32);
                     }
-                }
-                si = sj;
-                continue;
-            }
-        }
-
-        let st = sched[si];
-        if st.pass_start {
-            model.on_loop_pass(core, st.pass, n)?;
-        }
-        model.set_loop_pass(st.pass);
-        let rec = st.pass * base_recs + (n - 1);
-        up(core, model, st.il, n, rec)?;
-        if core.layers[st.il].moe {
-            if core.batched(st.il, n) {
-                super::moe::moe_rows(core, Some(model), st.il, n)?;
-            } else {
-                let did_card = if card && core.layers[st.il].full_cached {
-                    if replay && core.layers[st.il].card == 1 {
-                        let key = moe_graph_key(rec, core.in_card_moe);
-                        launch_replayed_vec(core, model, st.il, GraphVecKind::CardMoe, key, |c, m_dyn| {
-                            let _ = super::moe::moe_card_with(c, m_dyn, st.il, n)?;
+                    if !core.passes.get(&key).is_some_and(|g| core.graph_valid(g)) {
+                        let g: CudaGraphExec = super::graph::record_site(core, 5, |c| {
+                            for k in si..sj {
+                                let st = sched[k];
+                                if st.pass_start {
+                                    model.on_loop_pass(c, st.pass, n)?;
+                                }
+                                model.set_loop_pass(st.pass);
+                                model.layer_head(c, st.il, n)?;
+                                if c.layers[st.il].moe {
+                                    c.in_card_moe = true;
+                                    let early_ring = c.bell
+                                        && c.bell_early_ring
+                                        && super::moe::moe_card_ring(c, model, st.il, n)?;
+                                    model.moe_shared(c, st.il, n)?;
+                                    let _ = super::moe::moe_card_with_rung(
+                                        c, model, st.il, n, early_ring,
+                                    )?;
+                                    model.layer_tail(c, st.il, n)?;
+                                    c.in_card_moe = false;
+                                }
+                                if st.layer_done {
+                                    model.on_loop_layer_done(c, st.il, st.pass, n)?;
+                                }
+                            }
                             Ok(())
                         })?;
-                        core.stats.gpu_experts += (n * core.n_used) as i64;
-                        true
-                    } else if super::moe::moe_card_with(core, model, st.il, n)? {
-                        core.stats.gpu_experts += (n * core.n_used) as i64;
-                        true
-                    } else {
-                        false
+                        core.passes.insert(key.clone(), g);
                     }
-                } else {
-                    false
-                };
-                if !did_card && super::moe::moe(core, Some(model), st.il, n, None)? {
-                    core.moe_add(n)?;
+                    if let Some(g) = core.passes.get(&key) {
+                        core.launch_graph(g)?;
+                        if core.bell {
+                            core.bell_pending = true;
+                            super::moe::bell_serve(core)?;
+                        }
+                    }
+                    for k in si..sj {
+                        if core.layers[sched[k].il].moe {
+                            core.stats.gpu_experts += (n * core.n_used) as i64;
+                        }
+                    }
+                    si = sj;
+                    continue;
                 }
             }
-            tail(core, model, st.il, n, rec)?;
+
+            let st = sched[si];
+            if st.pass_start {
+                model.on_loop_pass(core, st.pass, n)?;
+            }
+            model.set_loop_pass(st.pass);
+            let rec = st.pass * base_recs + (n - 1);
+            up(core, model, st.il, n, rec)?;
+            if core.layers[st.il].moe {
+                if core.batched(st.il, n) {
+                    super::moe::moe_rows(core, Some(model), st.il, n)?;
+                } else {
+                    let did_card = if card && (core.layers[st.il].full_cached || core.bell) {
+                        if replay && core.layers[st.il].card == 1 {
+                            let key = moe_graph_key(rec, core.in_card_moe, core.bell, total_recs);
+                            launch_replayed_vec(core, model, st.il, GraphVecKind::CardMoe, key, |c, m_dyn| {
+                                let _ = super::moe::moe_card_with(c, m_dyn, st.il, n)?;
+                                Ok(())
+                            })?;
+                            if core.bell {
+                                core.bell_pending = true;
+                                super::moe::bell_serve(core)?;
+                            }
+                            core.stats.gpu_experts += (n * core.n_used) as i64;
+                            true
+                        } else if super::moe::moe_card_with(core, model, st.il, n)? {
+                            if core.bell {
+                                super::moe::bell_serve(core)?;
+                            }
+                            core.stats.gpu_experts += (n * core.n_used) as i64;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !did_card && super::moe::moe(core, Some(model), st.il, n, None)? {
+                        core.moe_add(n)?;
+                    }
+                }
+                tail(core, model, st.il, n, rec)?;
+            }
+            if st.layer_done {
+                model.on_loop_layer_done(core, st.il, st.pass, n)?;
+            }
+            si += 1;
         }
-        if st.layer_done {
-            model.on_loop_layer_done(core, st.il, st.pass, n)?;
-        }
-        si += 1;
+        model.set_loop_pass(0);
+        Ok(())
+    })();
+    core.bell = false;
+    if run_res.is_err() && core.bell_pending {
+        super::moe::bell_unwind(core);
     }
-    model.set_loop_pass(0);
-    Ok(())
+    run_res
 }
 
 fn clear_eval_picks_chain(mut next: Option<&mut Box<super::PolyEngineImpl>>) {
@@ -792,7 +818,7 @@ pub fn eval(
         }
 
         if want_logits {
-            unsafe { stream_synchronize(core.st)? };
+            super::moe::sync_st(core)?;
             core.logits_stale = picks;
             core.last_window_t = 1;
         } else {
@@ -834,7 +860,7 @@ pub fn window(
     let _card = OnCard::new(core.device, core.split)?;
     vmm::end_read_with(core, model)?;
 
-    let mut timed = t > 1 && !core.all_cached();
+    let mut timed = t > 1 && !core.all_cached() && !super::moe::bell_on(core, t);
     let recorded = std::mem::replace(&mut core.recorded, false);
     if timed && !core.freeze_experts {
         let force_halves = if core.opt.halves >= 0 {
@@ -948,7 +974,7 @@ pub fn window(
             )?;
         }
     }
-    unsafe { stream_synchronize(core.st)? };
+    super::moe::sync_st(core)?;
     core.logits_stale = picks;
     core.last_window_t = t;
     if timed && !core.recorded && !core.freeze_experts {
@@ -1038,7 +1064,7 @@ pub fn step(
         at[i] = core.pos;
     }
 
-    unsafe { stream_synchronize(core.st)? };
+    super::moe::sync_st(core)?;
     if core.n_swap > 0 {
         super::cache::follow_ex(core, n as i32, true)?;
     }
@@ -1111,6 +1137,8 @@ pub fn step(
     let rec = n - 1;
     let replay = core.opt.graphs && !core.opt.dump;
     let card = n < K_STAGE_ROWS && super::moe::card_moe(core, n)?;
+    core.bell = card && super::moe::bell_on(core, n);
+    core.bell_counts |= core.bell;
     let batch_heads = model.batch_heads();
     let rows_vec: Option<Vec<Row>> = if batch_heads {
         Some(
@@ -1188,31 +1216,38 @@ pub fn step(
             unsafe { event_record(core.ev, core.st)? };
             let l = &core.layers[il];
             let will_card = unsafe {
-                card && l.full_cached
+                card && (l.full_cached || core.bell)
                     && l.card != 0
                     && crate::kernels::strata_native_mmvq_ids_supported(l.gu_type as i32) != 0
                     && crate::kernels::strata_native_mmvq_ids_supported(l.d_type as i32) != 0
             };
             core.in_card_moe = will_card;
             if step_replay {
-                let key = moe_graph_key(rec, core.in_card_moe);
+                let key = moe_graph_key(rec, core.in_card_moe, core.bell, recs);
                 launch_replayed_vec(core, model, il, GraphVecKind::Shared, key, |c, m_dyn| {
                     m_dyn.moe_shared(c, il, n)
                 })?;
             } else {
                 model.moe_shared(core, il, n)?;
             }
-            if card && core.layers[il].full_cached && core.layers[il].card == 1 && step_replay {
-                let key = moe_graph_key(rec, core.in_card_moe);
+            if card && (core.layers[il].full_cached || core.bell) && core.layers[il].card == 1 && step_replay {
+                let key = moe_graph_key(rec, core.in_card_moe, core.bell, recs);
                 launch_replayed_vec(core, model, il, GraphVecKind::CardMoe, key, |c, m_dyn| {
                     let _ = super::moe::moe_card_with(c, m_dyn, il, n)?;
                     Ok(())
                 })?;
+                if core.bell {
+                    core.bell_pending = true;
+                    super::moe::bell_serve(core)?;
+                }
                 core.stats.gpu_experts += (n * core.n_used) as i64;
             } else if card
-                && core.layers[il].full_cached
+                && (core.layers[il].full_cached || core.bell)
                 && super::moe::moe_card_with(core, model, il, n)?
             {
+                if core.bell {
+                    super::moe::bell_serve(core)?;
+                }
                 core.stats.gpu_experts += (n * core.n_used) as i64;
             } else {
                 core.in_card_moe = false;
@@ -1223,7 +1258,7 @@ pub fn step(
         }
         let fixed = core.layers[il].fixed;
         let tail_res = if step_replay && fixed {
-            let key = moe_graph_key(rec, core.in_card_moe);
+            let key = moe_graph_key(rec, core.in_card_moe, core.bell, recs);
             launch_replayed_vec(core, model, il, GraphVecKind::Tail, key, |c, m_dyn| {
                 m_dyn.layer_tail(c, il, n)
             })
@@ -1234,31 +1269,39 @@ pub fn step(
         tail_res
     };
 
-    if !model.has_loop() {
-        for il in core.lo..core.hi {
-            step_layer(core, model, il)?;
-        }
-    } else {
-        let cs = model.loop_start();
-        let ce = model.loop_end();
-        let np = model.loop_passes();
-        model.set_loop_pass(0);
-        for il in core.lo..cs {
-            step_layer(core, model, il)?;
-        }
-        for p in 0..np {
-            model.on_loop_pass(core, p, n)?;
-            model.set_loop_pass(p);
-            for il in cs..ce {
+    let step_res: Result<()> = (|| -> Result<()> {
+        if !model.has_loop() {
+            for il in core.lo..core.hi {
                 step_layer(core, model, il)?;
-                model.on_loop_layer_done(core, il, p, n)?;
+            }
+        } else {
+            let cs = model.loop_start();
+            let ce = model.loop_end();
+            let np = model.loop_passes();
+            model.set_loop_pass(0);
+            for il in core.lo..cs {
+                step_layer(core, model, il)?;
+            }
+            for p in 0..np {
+                model.on_loop_pass(core, p, n)?;
+                model.set_loop_pass(p);
+                for il in cs..ce {
+                    step_layer(core, model, il)?;
+                    model.on_loop_layer_done(core, il, p, n)?;
+                }
+            }
+            model.set_loop_pass(0);
+            for il in ce..core.hi {
+                step_layer(core, model, il)?;
             }
         }
-        model.set_loop_pass(0);
-        for il in ce..core.hi {
-            step_layer(core, model, il)?;
-        }
+        Ok(())
+    })();
+    core.bell = false;
+    if step_res.is_err() && core.bell_pending {
+        super::moe::bell_unwind(core);
     }
+    step_res?;
 
     if core.next.is_some() {
         let h = pass_rows(core, n)?;
@@ -1269,8 +1312,8 @@ pub fn step(
                 n * r_row * std::mem::size_of::<f32>(),
                 core.st,
             )?;
-            stream_synchronize(core.st)?;
         }
+        super::moe::sync_st(core)?;
         if let Some(ref mut next) = core.next {
             next.core.pass = h as u64;
             next.step(seqs, tokens).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1289,8 +1332,8 @@ pub fn step(
                 n * core.n_vocab * std::mem::size_of::<f32>(),
                 core.st,
             )?;
-            stream_synchronize(core.st)?;
         }
+        super::moe::sync_st(core)?;
         core.logits_stale = false;
         core.last_window_t = n;
     }
