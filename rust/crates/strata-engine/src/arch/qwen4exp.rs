@@ -26,7 +26,7 @@ use strata_cuda::CudaGraphExec;
 use strata_gguf::MetaValue;
 
 use crate::arch::ArchModel;
-use crate::core::{Dev, EngineCore, KvFmt, K_STAGE_ROWS, K_SUM_ROWS};
+use crate::core::{Dev, EngineCore, KvFmt, K_STAGE_ROWS};
 use crate::kernels::{
     check_bool, check_rc, strata_attend, strata_attend_batch, strata_conv4_silu, strata_copy2,
     strata_gdn_mma_step_sigmoid, strata_gdn_step, strata_ggml_blck_size, strata_ggml_has_to_float,
@@ -2396,55 +2396,7 @@ impl Qwen4Exp {
     }
 
     fn ensure_card_moe_1(&self, core: &mut EngineCore) -> Result<bool> {
-        if core.d_slots == 0 || core.n_used > K_SUM_ROWS || core.opt.dump {
-            return Ok(false);
-        }
-        let n_all = core.layers.len();
-        let total = n_all * core.n_expert;
-        let mut any_full = false;
-        let mut same = core.h_slots.len() == total;
-        for il in 0..n_all {
-            let l = &mut core.layers[il];
-            if !l.moe || l.slot.is_empty() {
-                l.full_cached = false;
-                continue;
-            }
-            let mut full = true;
-            for e in 0..core.n_expert {
-                let p = l.slot[e];
-                if p == 0 {
-                    full = false;
-                }
-                if same && core.h_slots[il * core.n_expert + e] != p {
-                    same = false;
-                }
-            }
-            l.full_cached = full;
-            if full {
-                any_full = true;
-            }
-        }
-        if !any_full {
-            return Ok(false);
-        }
-        if !same {
-            core.h_slots.resize(total, 0);
-            for il in 0..n_all {
-                let l = &core.layers[il];
-                if l.moe && !l.slot.is_empty() {
-                    let dst = &mut core.h_slots[il * core.n_expert..(il + 1) * core.n_expert];
-                    dst.copy_from_slice(&l.slot[..core.n_expert]);
-                }
-            }
-            unsafe {
-                memcpy_h2d_sync_raw(
-                    core.d_slots,
-                    core.h_slots.as_ptr().cast(),
-                    core.h_slots.len() * std::mem::size_of::<u64>(),
-                )?;
-            }
-        }
-        Ok(true)
+        crate::core::moe::card_moe(core, 1)
     }
 
     fn draft_moe_card(&mut self, core: &mut EngineCore, il: usize, n: usize) -> Result<bool> {

@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, Context, Result};
 use strata_cuda::runtime::{
-    device_count, event_destroy, free, free_host, get_device, malloc,
+    device_count, event_create_disable_timing, event_destroy, free, free_host, get_device, malloc,
     malloc_host, mem_get_info, memcpy_d2h_async_raw, memcpy_d2h_sync_raw, memcpy_h2d_async_raw,
     memcpy_h2d_sync_raw, memset_async_raw, set_device, set_device_flags, stream_create_nonblocking,
     stream_destroy, stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
@@ -819,6 +819,11 @@ pub struct EngineCore {
     pub h_ids: *mut i32,
     pub d_slots: u64,
     pub h_slots: Vec<u64>,
+    pub h_slots_pin: [*mut u64; 2],
+    pub h_slots_cap: usize,
+    pub ev_slots: [CudaEventRaw; 2],
+    pub slots_buf: usize,
+    pub slots_ready: [bool; 2],
 
     pub stage: u64,
     pub stage_map: MappedVmm,
@@ -1086,6 +1091,11 @@ impl EngineCore {
             h_ids: std::ptr::null_mut(),
             d_slots: 0,
             h_slots: Vec::new(),
+            h_slots_pin: [std::ptr::null_mut(); 2],
+            h_slots_cap: 0,
+            ev_slots: [std::ptr::null_mut(); 2],
+            slots_buf: 0,
+            slots_ready: [false; 2],
             stage: 0,
             stage_map: MappedVmm::new(device, 0),
             stage_narrow: 0,
@@ -1888,10 +1898,18 @@ impl EngineCore {
             self.h_ids = self
                 .hmalloc(rr * std::mem::size_of::<i32>(), "pinned memory")?
                 .cast();
-            self.d_slots = self.dmalloc(
-                self.layers.len() * self.n_expert * std::mem::size_of::<*const u8>(),
-                "scratch",
-            )?;
+            let slots_total = self.layers.len() * self.n_expert;
+            let slots_bytes = slots_total * std::mem::size_of::<u64>();
+            self.d_slots = self.dmalloc(slots_bytes, "scratch")?;
+            if slots_total > 0 {
+                self.h_slots_pin[0] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
+                self.h_slots_pin[1] = self.hmalloc(slots_bytes, "pinned slot table")?.cast();
+                self.h_slots_cap = slots_total;
+                self.ev_slots[0] = event_create_disable_timing()?;
+                self.ev_slots[1] = event_create_disable_timing()?;
+                self.slots_buf = 0;
+                self.slots_ready = [false; 2];
+            }
             self.tab_dev = self.dmalloc(tab, "scratch")?;
             self.h_tab = self.hmalloc(tab, "pinned memory")?.cast();
             // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
@@ -2735,6 +2753,8 @@ impl Drop for EngineCore {
                 self.ev_out[1],
                 self.ev_hr,
                 self.follow_fence,
+                self.ev_slots[0],
+                self.ev_slots[1],
             ] {
                 if !ev.is_null() {
                     let _ = event_destroy(ev);

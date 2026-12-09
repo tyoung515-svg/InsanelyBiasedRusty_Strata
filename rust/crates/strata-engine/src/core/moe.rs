@@ -602,10 +602,17 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
     if core.d_slots == 0 || n * core.n_used > K_SUM_ROWS || core.opt.dump {
         return Ok(false);
     }
+    debug_assert!(!core.recording);
     let n_all = core.layers.len();
-    let total = n_all * core.n_expert;
+    let ne = core.n_expert;
+    let total = n_all * ne;
+    let first_init = core.h_slots.len() != total;
+    if first_init {
+        core.h_slots.clear();
+        core.h_slots.resize(total, 0);
+    }
     let mut any_full = false;
-    let mut same = core.h_slots.len() == total;
+    let mut any_dirty = first_init;
     for il in 0..n_all {
         let l = &mut core.layers[il];
         if !l.moe || l.slot.is_empty() {
@@ -613,13 +620,14 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
             continue;
         }
         let mut full = true;
-        for e in 0..core.n_expert {
+        let base = il * ne;
+        for e in 0..ne {
             let p = l.slot[e];
             if p == 0 {
                 full = false;
             }
-            if same && core.h_slots[il * core.n_expert + e] != p {
-                same = false;
+            if !any_dirty && core.h_slots[base + e] != p {
+                any_dirty = true;
             }
         }
         l.full_cached = full;
@@ -630,22 +638,63 @@ pub fn card_moe(core: &mut EngineCore, n: usize) -> Result<bool> {
     if !any_full {
         return Ok(false);
     }
-    if !same {
-        core.h_slots.clear();
-        core.h_slots.resize(total, 0);
-        for il in 0..n_all {
-            let l = &core.layers[il];
-            if l.moe && !l.slot.is_empty() {
-                core.h_slots[il * core.n_expert..(il + 1) * core.n_expert]
-                    .copy_from_slice(&l.slot);
+    if any_dirty {
+        let use_async_pin = !core.h_slots_pin[0].is_null()
+            && !core.h_slots_pin[1].is_null()
+            && core.h_slots_cap >= total
+            && !core.ev_slots[0].is_null()
+            && !core.ev_slots[1].is_null()
+            && !core.st.is_null();
+        if use_async_pin {
+            let buf = core.slots_buf;
+            if core.slots_ready[buf] {
+                unsafe { event_synchronize(core.ev_slots[buf])? };
             }
-        }
-        unsafe {
-            memcpy_h2d_sync_raw(
-                core.d_slots,
-                core.h_slots.as_ptr().cast(),
-                core.h_slots.len() * size_of::<u64>(),
-            )?;
+            let pin_base = core.h_slots_pin[buf];
+            let layer_bytes = ne * size_of::<u64>();
+            let mut uploaded = false;
+            for il in 0..n_all {
+                let l = &core.layers[il];
+                if !l.moe || l.slot.is_empty() {
+                    continue;
+                }
+                let base = il * ne;
+                let shadow = &mut core.h_slots[base..base + ne];
+                if !first_init && shadow == &l.slot[..ne] {
+                    continue;
+                }
+                shadow.copy_from_slice(&l.slot[..ne]);
+                let byte_off = (base * size_of::<u64>()) as u64;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(l.slot.as_ptr(), pin_base.add(base), ne);
+                    memcpy_h2d_async_raw(
+                        core.d_slots + byte_off,
+                        pin_base.add(base).cast(),
+                        layer_bytes,
+                        core.st,
+                    )?;
+                }
+                uploaded = true;
+            }
+            if uploaded {
+                unsafe { event_record(core.ev_slots[buf], core.st)? };
+                core.slots_ready[buf] = true;
+                core.slots_buf ^= 1;
+            }
+        } else {
+            for il in 0..n_all {
+                let l = &core.layers[il];
+                if l.moe && !l.slot.is_empty() {
+                    core.h_slots[il * ne..(il + 1) * ne].copy_from_slice(&l.slot[..ne]);
+                }
+            }
+            unsafe {
+                memcpy_h2d_sync_raw(
+                    core.d_slots,
+                    core.h_slots.as_ptr().cast(),
+                    core.h_slots.len() * size_of::<u64>(),
+                )?;
+            }
         }
     }
     Ok(true)
