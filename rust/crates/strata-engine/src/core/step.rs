@@ -489,10 +489,17 @@ pub(crate) fn run(
                     let m = half(core, model, &mut at, k);
                     let add = if late_k >= 0 {
                         struct SendPtr<T: ?Sized>(*mut T);
+                        impl<T: ?Sized> SendPtr<T> {
+                            #[inline]
+                            fn as_ptr(&self) -> *mut T {
+                                self.0
+                            }
+                        }
                         // SAFETY: Task 0 runs mutually exclusively with the caller's read-only
                         // MoE dispatch metadata while `cpu_experts_run` joins all workers before
                         // returning; the pointers remain valid for the duration of `moe()`.
                         unsafe impl<T: ?Sized> Send for SendPtr<T> {}
+                        unsafe impl<T: ?Sized> Sync for SendPtr<T> {}
                         let core_ptr1 = SendPtr(core as *mut EngineCore);
                         let core_ptr2: *mut EngineCore = core;
                         let model_ptr1 = SendPtr(model as *mut (dyn ArchModel + '_));
@@ -503,9 +510,9 @@ pub(crate) fn run(
                         let at_ptr = SendPtr(&mut at as *mut isize);
                         let mut cb_err: Option<anyhow::Error> = None;
                         let mut other = || -> Result<()> {
-                            let c_ref = unsafe { &mut *core_ptr1.0 };
-                            let m_ref = unsafe { &mut *model_ptr1.0 };
-                            let a_ref = unsafe { &mut *at_ptr.0 };
+                            let c_ref = unsafe { &mut *core_ptr1.as_ptr() };
+                            let m_ref = unsafe { &mut *model_ptr1.as_ptr() };
+                            let a_ref = unsafe { &mut *at_ptr.as_ptr() };
                             if c_ref.split || c_ref.device != 0 {
                                 set_device(c_ref.device)?;
                             }
