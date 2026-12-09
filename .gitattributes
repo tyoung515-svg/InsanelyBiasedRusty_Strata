@@ -87,3 +87,5 @@ src/artifact/** linguist-vendored
 include/strata/** linguist-vendored
 tools/** linguist-vendored
 tools/ab_cpp_vs_rust_engine.py -linguist-vendored
+
+# Active stack counted by the language bar: rust/** (Rust) and the strata-poly CUDA kernels above.
