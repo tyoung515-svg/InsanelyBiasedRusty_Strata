@@ -392,6 +392,11 @@ struct Phase43Snap {
     sites: [u64; 8],
     vmm_bumps: [u64; 6],
     vmm_gen: u64,
+    p2_calls: u64,
+    p2_zero_miss: u64,
+    p2_call_hist: [u64; 10],
+    p2_tok_rows: u64,
+    p2_tok_hist: [u64; 10],
 }
 
 impl Phase43Snap {
@@ -402,8 +407,21 @@ impl Phase43Snap {
             sites: c.graph_records_by_site,
             vmm_bumps: c.vmm_gen_bumps_by_site,
             vmm_gen: c.vmm_gen,
+            p2_calls: c.p2_partial_calls,
+            p2_zero_miss: c.p2_partial_zero_miss,
+            p2_call_hist: c.p2_partial_call_miss_hist,
+            p2_tok_rows: c.p2_partial_tok_rows,
+            p2_tok_hist: c.p2_partial_tok_miss_hist,
         }
     }
+}
+
+fn fmt_miss_hist(a: [u64; 10], b: [u64; 10]) -> String {
+    let d: [u64; 10] = std::array::from_fn(|i| b[i].saturating_sub(a[i]));
+    format!(
+        "[0:{},1:{},2:{},3:{},4:{},5:{},6:{},7:{},8:{},9+:{}]",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]
+    )
 }
 
 fn phase43_trace_enabled() -> bool {
@@ -972,6 +990,23 @@ impl Session {
                 mtp_stop_cap,
                 step_parts.join(","),
                 gpu_parts.join(",")
+            );
+            let p2_calls = snap_dec_end.p2_calls.saturating_sub(snap_prompt_end.p2_calls);
+            let p2_zero = snap_dec_end.p2_zero_miss.saturating_sub(snap_prompt_end.p2_zero_miss);
+            let p2_zero_pct = if p2_calls > 0 { 100.0 * (p2_zero as f64) / (p2_calls as f64) } else { 0.0 };
+            let p2_toks = snap_dec_end.p2_tok_rows.saturating_sub(snap_prompt_end.p2_tok_rows);
+            let p2_tok_zero = snap_dec_end.p2_tok_hist[0].saturating_sub(snap_prompt_end.p2_tok_hist[0]);
+            let p2_tok_zero_pct = if p2_toks > 0 { 100.0 * (p2_tok_zero as f64) / (p2_toks as f64) } else { 0.0 };
+            eprintln!(
+                "strata-poly: phase43_trace p2_partial calls={} zero_miss={} zero_miss_pct={:.2} call_hist={} tok_rows={} tok_zero_miss={} tok_zero_miss_pct={:.2} tok_hist={}",
+                p2_calls,
+                p2_zero,
+                p2_zero_pct,
+                fmt_miss_hist(snap_prompt_end.p2_call_hist, snap_dec_end.p2_call_hist),
+                p2_toks,
+                p2_tok_zero,
+                p2_tok_zero_pct,
+                fmt_miss_hist(snap_prompt_end.p2_tok_hist, snap_dec_end.p2_tok_hist),
             );
         }
         Ok(r)

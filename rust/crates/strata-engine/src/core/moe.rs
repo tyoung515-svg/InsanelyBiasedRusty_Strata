@@ -427,6 +427,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
             unsafe { std::mem::MaybeUninit::uninit().assume_init() };
         let mut host_k: [std::mem::MaybeUninit<i32>; K_CPU_ROWS * K_MAX_USED] =
             unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut row_misses = [0usize; K_CPU_ROWS];
         let mut n_host = 0usize;
         let mut n_cached = 0usize;
 
@@ -476,6 +477,7 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
                     weight: w[k],
                     row: t as i32,
                 });
+                row_misses[t] += 1;
                 n_host += 1;
             }
         }
@@ -506,6 +508,17 @@ pub(crate) fn moe_with_model<M: ArchModel + ?Sized>(
 
         core.stats.gpu_experts += n_cached as i64;
         core.stats.cpu_experts += n_host as i64;
+        if !core.layers[il].full_cached {
+            core.p2_partial_calls += 1;
+            if n_host == 0 {
+                core.p2_partial_zero_miss += 1;
+            }
+            core.p2_partial_call_miss_hist[n_host.min(9)] += 1;
+            for t in 0..m {
+                core.p2_partial_tok_rows += 1;
+                core.p2_partial_tok_miss_hist[row_misses[t].min(9)] += 1;
+            }
+        }
 
         let want_first = at == 0 && first.is_some();
         let gpu_batch = StrataGpuCachedBatch {

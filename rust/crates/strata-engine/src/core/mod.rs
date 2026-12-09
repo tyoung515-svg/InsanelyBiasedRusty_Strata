@@ -672,6 +672,11 @@ pub struct EngineCore {
     pub graph_record_ms_total: f64,
     pub graph_records_by_site: [u64; 8],
     pub vmm_gen_bumps_by_site: [u64; 6],
+    pub p2_partial_calls: u64,
+    pub p2_partial_zero_miss: u64,
+    pub p2_partial_call_miss_hist: [u64; 10],
+    pub p2_partial_tok_rows: u64,
+    pub p2_partial_tok_miss_hist: [u64; 10],
     pub env_halves: i32,
     pub rows_of: Option<Vec<Row>>,
 
@@ -960,6 +965,11 @@ impl EngineCore {
             graph_record_ms_total: 0.0,
             graph_records_by_site: [0; 8],
             vmm_gen_bumps_by_site: [0; 6],
+            p2_partial_calls: 0,
+            p2_partial_zero_miss: 0,
+            p2_partial_call_miss_hist: [0; 10],
+            p2_partial_tok_rows: 0,
+            p2_partial_tok_miss_hist: [0; 10],
             env_halves: match std::env::var("STRATA_POLY_HALVES") {
                 Ok(v) if !v.is_empty() => {
                     if v.starts_with('0') {
