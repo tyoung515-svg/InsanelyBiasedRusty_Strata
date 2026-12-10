@@ -17,6 +17,7 @@ Compares C++ `strata-poly.exe` (`engine=cpp`) — or a baseline Rust binary via
 5. Noise-Aware Live Greedy-Match Gate (`--gate5`, on by default; live without `--follow`,
    `--reps 5`, `1k/4k/16k x no_draft/mtp`, 256 tokens): compares within-baseline (10 pairs),
    within-Rust (10 pairs), and cross (25 pairs) common prefix lengths plus MTP acceptance.
+   The 1k cells run with `--cpu-share 0` (GATE5_PINNED_ARGS) so the prompt's CPU/GPU split is not timing-driven.
 """
 
 from __future__ import annotations
@@ -279,6 +280,12 @@ def validate_parity_case(
         )
     return entry, err
 
+
+# Gate 5 rule (Travis, 2026-12-10): the 1k cells run with the CPU expert share pinned.  Below stage_ahead
+# (1k prompts), read() sets its CPU/GPU split from live wall-clock timings, so unpinned 1k runs flip near-ties at
+# token 2 inside one engine and the cell measures timing, not the port.  Pinned, 1k no_draft is 25/25 exact
+# (runs/phase4.4/closeout/diag/GATE5-DIAG.md section 5).  Gate 4 speed cells keep the default share.
+GATE5_PINNED_ARGS: dict[str, list[str]] = {"1k": ["--cpu-share", "0"]}
 
 # Extra command-line arguments appended to every engine invocation (set from --engine-arg).  Information
 # probes only (for example `--cpu-share 0`); never part of the gate's own definition.
@@ -1159,7 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--model", args.model, "--kv", "q8_0", "--max-context", str(mc),
                     "--tokens", f"@{pf}", "--max-new", str(args.max_new_perf),
                     "--lookup", "0",
-                ] + extra
+                ] + extra + GATE5_PINNED_ARGS.get(label, [])
 
                 base_rows, rust_rows = [], []
                 base_seqs, rust_seqs = [], []
@@ -1287,6 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
             "rust_bin": args.rust_bin,
             "vram_cap_mib": args.vram_cap_mib if args.vram_cap_mib > 0 else None,
             "near_tie_nat": args.gate5_near_tie_nat,
+            "pinned_args": {k: list(v) for k, v in GATE5_PINNED_ARGS.items()},
             "env_overrides": dict(perf_env),
             "gpu_start": g5_gpu_start,
             "gpu_end": g5_gpu_end,
