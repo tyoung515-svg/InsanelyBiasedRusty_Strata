@@ -611,8 +611,8 @@ impl Qwen4Exp {
             gr_fused_part: 0,
             gr_fused_ssg: 0,
             bells_on: std::env::var("STRATA_QWEN4_BELL")
-                .map(|v| !v.is_empty() && !v.starts_with('0'))
-                .unwrap_or(false),
+                .map(|v| !v.starts_with('0'))
+                .unwrap_or(true),
             draft_head_init: false,
             draft_head_q4: 0,
             draft_head_act: 0,

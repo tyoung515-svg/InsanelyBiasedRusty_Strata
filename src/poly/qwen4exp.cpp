@@ -259,8 +259,8 @@ void Qwen4Exp::load_geometry() {
             }
         }
     }
-    if (const char* v = std::getenv("STRATA_QWEN4_BELL"); v && v[0] == '1') {
-        bells_on_ = true;
+    if (const char* v = std::getenv("STRATA_QWEN4_BELL"); v && v[0] == '0') {
+        bells_on_ = false;
     }
 }
 

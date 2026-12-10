@@ -959,6 +959,19 @@ fn qwen4_graph_mode_transitions_match_no_graphs() {
     use strata_host::PolyEngine;
 
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // This test specifically verifies full_cached (in_card_moe=true) <-> partial fallback
+    // (in_card_moe=false, mode=0) graph keying, which requires doorbell routing off.
+    struct RestoreBell(Option<std::ffi::OsString>);
+    impl Drop for RestoreBell {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("STRATA_QWEN4_BELL", v),
+                None => std::env::remove_var("STRATA_QWEN4_BELL"),
+            }
+        }
+    }
+    let _bell_guard = RestoreBell(std::env::var_os("STRATA_QWEN4_BELL"));
+    std::env::set_var("STRATA_QWEN4_BELL", "0");
     assert!(
         strata_cuda::runtime::device_count().unwrap_or(0) > 0,
         "GPU required for qwen4_graph_mode_transitions_match_no_graphs"
@@ -1087,6 +1100,18 @@ fn qwen4_slot_table_freshness_and_replay_e2e() {
     use strata_host::PolyEngine;
 
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Tests `d_slots` partial->full invalidation & re-upload, which requires non-bell partial fallback.
+    struct RestoreBell(Option<std::ffi::OsString>);
+    impl Drop for RestoreBell {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("STRATA_QWEN4_BELL", v),
+                None => std::env::remove_var("STRATA_QWEN4_BELL"),
+            }
+        }
+    }
+    let _bell_guard = RestoreBell(std::env::var_os("STRATA_QWEN4_BELL"));
+    std::env::set_var("STRATA_QWEN4_BELL", "0");
     assert!(
         strata_cuda::runtime::device_count().unwrap_or(0) > 0,
         "GPU required for qwen4_slot_table_freshness_and_replay_e2e"

@@ -240,7 +240,7 @@ private:
     // Device scratch (MTP draft block)
     float *mtp_en_ = nullptr, *mtp_hn_ = nullptr, *mtp_cat_ = nullptr, *mtp_r_ = nullptr;
     std::map<int, void*> draft_graphs_;  ///< non-owning handles (owned by Engine::graphs_)
-    bool bells_on_ = false;              ///< STRATA_QWEN4_BELL=1 (opt-in, default OFF)
+    bool bells_on_ = true;               ///< STRATA_QWEN4_BELL (default ON; =0 disables)
 };
 
 }  // namespace strata::poly

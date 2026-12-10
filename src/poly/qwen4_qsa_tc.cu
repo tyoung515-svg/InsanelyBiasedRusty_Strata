@@ -42,7 +42,7 @@ void checked_launch(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// Opt-in on CUDA SM80+ (default OFF; STRATA_QSA_V3=1 enables verify_attn + prompt warp, =2 forces attn_chunk_v2).
+// Default ON on CUDA SM80+ (STRATA_QSA_V3=0 disables, =1 enables verify_attn + prompt warp, =2 forces attn_chunk_v2).
 std::atomic<int> g_qsa_v3_override{-1};
 
 int qsa_v3_mode() {
@@ -50,7 +50,8 @@ int qsa_v3_mode() {
     if (ov >= 0) return ov;
     static const int env_mode = []() {
         const char* s = std::getenv("STRATA_QSA_V3");
-        if (!s || !s[0] || s[0] == '0') return 0;
+        if (!s || !s[0]) return 1;
+        if (s[0] == '0') return 0;
         const int v = std::atoi(s);
         return v > 0 ? v : 1;
     }();

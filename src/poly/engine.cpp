@@ -2025,7 +2025,7 @@ void Engine::load(const Options& o) {
     // repeat bit for bit, which is what a test, a benchmark of quality or a comparison with another engine needs.
     freeze_experts_ = freeze_experts_asked_ = opt_.freeze_experts || std::getenv("STRATA_FREEZE_EXPERTS") != nullptr;
 #if !defined(STRATA_GPU_METAL)
-    if (const char* v = std::getenv("STRATA_POLY_BELL_MULTI"); v && v[0] == '1') bell_multi_ = true;
+    if (const char* v = std::getenv("STRATA_POLY_BELL_MULTI"); v && v[0] == '0') bell_multi_ = false;
 #endif
     if (opt_.vram_cap_mib < 0) {
         if (const char* v = std::getenv("STRATA_VRAM_CAP_MIB")) {

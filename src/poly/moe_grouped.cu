@@ -1167,7 +1167,7 @@ void launch_down(int d_type, dim3 grid, size_t sh, cudaStream_t s,
 bool poly_moe_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_MOE_FUSED");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return !(v != nullptr && v[0] == '0');
     }();
     return on;
 }

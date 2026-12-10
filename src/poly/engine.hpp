@@ -786,7 +786,7 @@ protected:
     int32_t* d_use_ = nullptr;                    ///< per-(layer, expert) GPU router pick counter for doorbell follow()
     std::vector<int32_t> h_use_;
     void* ev_bell_ = nullptr;
-    bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1 (default OFF)
+    bool bell_multi_ = true;                      ///< STRATA_POLY_BELL_MULTI (default ON; =0 disables)
     bool bell_ = false;                           ///< this run()/step() call uses the doorbell
     bool bell_counts_ = false;                    ///< d_use_ has un-drained counts from a doorbell call
     bool bell_pending_ = false;                   ///< GPU doorbell ring(s) queued on st_, awaiting bell_serve()

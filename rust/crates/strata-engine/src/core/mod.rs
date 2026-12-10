@@ -2456,8 +2456,8 @@ impl EngineCore {
             .min(self.opt.prompt_batch)
             .min(self.opt.max_context);
         self.bell_multi = std::env::var("STRATA_POLY_BELL_MULTI")
-            .map(|v| !v.is_empty() && !v.starts_with('0'))
-            .unwrap_or(false);
+            .map(|v| !v.starts_with('0'))
+            .unwrap_or(true);
         self.alloc(model)?;
 
         if !self.opt.profile.is_empty() {
