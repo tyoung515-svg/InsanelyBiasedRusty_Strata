@@ -7,9 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use strata_cuda::runtime::{
-    event_create_disable_timing, event_query, event_record, free, mem_get_info,
-    memcpy_d2d_async_raw, memcpy_h2d_async_raw, set_device, stream_create_nonblocking,
-    stream_synchronize, CudaEventRaw, CudaStreamRaw, OnCard,
+    free, mem_get_info, memcpy_d2d_async_raw, memcpy_d2h_async_raw, memcpy_h2d_async_raw,
+    memset_async_raw, set_device, stream_create_nonblocking, stream_synchronize, CudaEvent,
+    CudaStreamRaw, OnCard,
 };
 use strata_cuda::{ram_available, stage_copy_streaming};
 
@@ -243,6 +243,7 @@ pub fn fill_expert_cache(core: &mut EngineCore) -> Result<()> {
         a.il.cmp(&b.il).then_with(|| a.e.cmp(&b.e))
     });
 
+    core.slots.invalidate_all();
     for c in taken {
         let s = core.exp + core.exp_at as u64;
         core.exp_at += c.bytes;
@@ -271,6 +272,7 @@ pub fn fill_expert_cache(core: &mut EngineCore) -> Result<()> {
         core.full_bytes = arena;
         core.full_cached = core.cached;
     }
+    super::cache_trace::log_fill(core, free_b, reserve);
     Ok(())
 }
 
@@ -346,11 +348,12 @@ fn follow_loop(ctx: FollowerCtx) {
             let e = s.e.load(Ordering::Relaxed);
             let dst_slot = s.slot.load(Ordering::Relaxed);
             let pinned = s.pinned;
-            let done = s.done;
+            let done = &s.done;
             drop(lk);
 
             let l = ctx.layers[il];
             let gu = l.gu_bytes;
+            // SAFETY: `g_src`/`u_src`/`d_src` point into immutable GGUF mmap and `pinned` is exclusively owned while `at == SWAP_ASKED`.
             unsafe {
                 let g_src = (l.exp_gate as *const u8).add(e * l.gu_stride);
                 let u_src = (l.exp_up as *const u8).add(e * l.gu_stride);
@@ -365,8 +368,9 @@ fn follow_loop(ctx: FollowerCtx) {
                     std::ptr::copy_nonoverlapping(d_src, pinned.add(2 * gu), l.d_bytes);
                 }
                 memcpy_h2d_async_raw(dst_slot, pinned, 2 * gu + l.d_bytes, swap_st)?;
-                event_record(done, swap_st)?;
             }
+            // SAFETY: `swap_st` is a live CUDA stream owned by the coordinator until follower joins.
+            unsafe { done.record_raw(swap_st)? };
             s.at.store(SWAP_SENT, Ordering::Release);
             lk = ctx.swap_m.lock().unwrap_or_else(|e| e.into_inner());
         }
@@ -402,7 +406,7 @@ pub fn start_swaps(core: &mut EngineCore) -> Result<()> {
     for _ in 0..count {
         let s = SwapSlot::default();
         let pinned = core.hmalloc(core.slot_max, "pinned memory")?;
-        let done: CudaEventRaw = event_create_disable_timing()?;
+        let done = CudaEvent::new_disable_timing()?;
         slots.push(SwapSlot {
             pinned,
             done,
@@ -476,11 +480,54 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         return Ok(());
     }
     let ne = core.n_expert;
+    if core.bell_counts && core.d_use != 0 {
+        core.bell_counts = false;
+        let count = core.layers.len() * ne;
+        core.h_use.resize(count, 0);
+        unsafe {
+            memcpy_d2h_async_raw(
+                core.h_use.as_mut_ptr().cast(),
+                core.d_use,
+                count * std::mem::size_of::<i32>(),
+                core.st,
+            )?;
+        }
+        super::moe::sync_st(core)?;
+        unsafe {
+            memset_async_raw(
+                core.d_use,
+                0,
+                count * std::mem::size_of::<i32>(),
+                core.st,
+            )?;
+        }
+        let mut nz = 0usize;
+        for i in 0..count {
+            let u = core.h_use[i];
+            if u == 0 {
+                continue;
+            }
+            nz += 1;
+            if i < core.use_counts.len() {
+                core.use_counts[i] += u as i64;
+            }
+            if core.n_swap > 0 && i < core.recent.len() {
+                core.recent[i] += u as f32;
+            }
+        }
+        if super::cache_trace::enabled() {
+            let hh = super::cache_trace::hash_i32(&core.h_use[..count]);
+            super::cache_trace::log_line(&format!(
+                "BELL_DRAIN pos={} written={written} nz={nz} h_use_hash={hh:016x}",
+                core.pos
+            ));
+        }
+    }
     let mut n_free = 0usize;
     for j in 0..core.n_swap {
         let s = &core.swap_slots[j];
         if s.at.load(Ordering::Acquire) == SWAP_SENT {
-            let arrived = unsafe { event_query(s.done)? };
+            let arrived = s.done.query()?;
             if !arrived {
                 continue;
             }
@@ -488,10 +535,18 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
             let e = s.e.load(Ordering::Relaxed);
             let slot = s.slot.load(Ordering::Relaxed);
             core.layers[il].slot[e] = slot;
+            core.slots.invalidate_layer(il);
             core.coming[il * ne + e] = 0;
             s.at.store(SWAP_FREE, Ordering::Release);
             core.stats.swapped_experts += 1;
             core.staged_il = -1;
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SWAP_ARRIVE pos={} written={written} slot_j={j} in={il}:{e} off={}",
+                    core.pos,
+                    slot - core.exp
+                ));
+            }
         }
         if s.at.load(Ordering::Acquire) == SWAP_FREE {
             n_free += 1;
@@ -503,6 +558,15 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
     let keep = (-(written as f32) / K_SWAP_HALF).exp2();
     for r in &mut core.recent {
         *r *= keep;
+    }
+    if super::cache_trace::enabled() {
+        let uh = super::cache_trace::hash_i64(&core.use_counts);
+        let rh = super::cache_trace::hash_f32(&core.recent);
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        super::cache_trace::log_line(&format!(
+            "FOLLOW_STATE pos={} written={written} n_free={n_free} cached={} swapped={} use_hash={uh:016x} recent_hash={rh:016x} slots_hash={sh:016x}",
+            core.pos, core.cached, core.stats.swapped_experts
+        ));
     }
     if n_free == 0 {
         return Ok(());
@@ -641,6 +705,7 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         };
         let given = core.layers[pout.il as usize].slot[pout.e];
         core.layers[pout.il as usize].slot[pout.e] = 0;
+        core.slots.invalidate_layer(pout.il as usize);
         core.staged_il = -1;
         core.coming[pin.il as usize * ne + pin.e] = 1;
 
@@ -649,6 +714,21 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         s.e.store(pin.e, Ordering::Relaxed);
         s.slot.store(given, Ordering::Relaxed);
         s.at.store(SWAP_ASKED, Ordering::Release);
+        if super::cache_trace::enabled() {
+            super::cache_trace::log_line(&format!(
+                "SWAP_ASK pos={} written={written} slot_j={sj} in={}:{}:{:08x}:{} out={}:{}:{:08x}:{} off={}",
+                core.pos,
+                pin.il,
+                pin.e,
+                pin.recent.to_bits(),
+                pin.prior,
+                pout.il,
+                pout.e,
+                pout.recent.to_bits(),
+                pout.prior,
+                given - core.exp
+            ));
+        }
         asked = true;
         n_free -= 1;
     }
@@ -711,14 +791,30 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             e,
         }
     };
-    let more = |a: &Held, b: &Held| -> std::cmp::Ordering {
+    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold slot in the tail never
+    // trades places with an equally cold one below the cut (that would be a copy for nothing).
+    let more_lt = |a: &Held, b: &Held| -> bool {
         if a.keep_full != b.keep_full {
-            return b.keep_full.cmp(&a.keep_full);
+            return a.keep_full;
         }
         if a.recent != b.recent {
-            b.recent.total_cmp(&a.recent)
+            a.recent > b.recent
         } else {
-            b.prior.cmp(&a.prior)
+            a.prior > b.prior
+        }
+    };
+    // The order the two sorts below use: `more_lt`, then (il, e), lower first.  After a long prompt hundreds of
+    // cold slots tie on (keep_full, recent, prior); which of them is evicted has no meaning, but it must not
+    // depend on how a sort arranges equal elements.  The order is total, so any correct sort gives the same
+    // result, and C++ `Engine::shrink_cache` uses the identical comparator with `std::sort`.
+    let before = |a: &Held, b: &Held| -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if more_lt(a, b) {
+            Ordering::Less
+        } else if more_lt(b, a) {
+            Ordering::Greater
+        } else {
+            a.il.cmp(&b.il).then_with(|| a.e.cmp(&b.e))
         }
     };
 
@@ -746,9 +842,18 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         }
     }
 
-    past.sort_by(more);
+    past.sort_by(&before);
     for l in &mut low {
-        l.sort_by(|a, b| more(b, a));
+        l.sort_by(|a, b| before(b, a));
+    }
+    if super::cache_trace::enabled() {
+        super::cache_trace::log_line(&format!(
+            "SHRINK_BEGIN pos={} ask={bytes} cut={cut} mapped={} end={end} cached={} past={}",
+            core.pos,
+            core.arena.mapped,
+            core.cached,
+            past.len()
+        ));
     }
     let mut next = vec![0usize; core.n_trade];
     for x in past {
@@ -757,7 +862,7 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         let from = core.layers[x.il].slot[x.e];
         let l = &low[trade];
         let k = &mut next[trade];
-        if *k < l.len() && more(&x, &l[*k]) == std::cmp::Ordering::Less {
+        if *k < l.len() && more_lt(&x, &l[*k]) {
             let dst_cand = l[*k];
             let to = core.layers[dst_cand.il].slot[dst_cand.e];
             unsafe {
@@ -765,9 +870,32 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             }
             core.layers[x.il].slot[x.e] = to;
             core.layers[dst_cand.il].slot[dst_cand.e] = 0;
+            core.slots.invalidate_layer(x.il);
+            core.slots.invalidate_layer(dst_cand.il);
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SHRINK_MOVE pos={} keep={}:{} evict={}:{} off={}",
+                    core.pos,
+                    x.il,
+                    x.e,
+                    dst_cand.il,
+                    dst_cand.e,
+                    to - core.exp
+                ));
+            }
             *k += 1;
         } else {
             core.layers[x.il].slot[x.e] = 0;
+            core.slots.invalidate_layer(x.il);
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SHRINK_DROP pos={} drop={}:{} off={}",
+                    core.pos,
+                    x.il,
+                    x.e,
+                    from - core.exp
+                ));
+            }
         }
         core.cached -= 1;
     }
@@ -783,11 +911,21 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         }
         return Err(e);
     }
+    if core.arena.mapped < before {
+        core.record_unmap(strata_cuda::VmmRegion::Arena, core.arena.mapped);
+    }
     if cut > K_TAIL_BYTES {
         core.zero_vram(core.exp + end as u64, K_TAIL_BYTES)?;
     }
     core.exp_at = core.exp_at.min(end);
     core.staged_il = -1;
+    if super::cache_trace::enabled() {
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        super::cache_trace::log_line(&format!(
+            "SHRINK_END pos={} mapped={} exp_at={} cached={} slots_hash={sh:016x}",
+            core.pos, core.arena.mapped, core.exp_at, core.cached
+        ));
+    }
     Ok(())
 }
 
@@ -890,8 +1028,8 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
 
     if !core.h_stage[0].is_null()
         && !core.h_stage[1].is_null()
-        && !core.ev_stage[0].is_null()
-        && !core.ev_stage[1].is_null()
+        && !core.ev_stage[0].is_empty()
+        && !core.ev_stage[1].is_empty()
         && core.chunk_bytes >= core.slot_max
     {
         let stream_stage = core.stream_stage_on();
@@ -911,8 +1049,7 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
             let cnt = tj - ti;
             core.stage_turn ^= 1;
             let h = core.h_stage[core.stage_turn];
-            let left = core.ev_stage[core.stage_turn];
-            unsafe { strata_cuda::runtime::event_synchronize(left)? };
+            core.ev_stage[core.stage_turn].synchronize()?;
 
             let mut off = Vec::with_capacity(cnt);
             let mut cur_off = 0usize;
@@ -974,9 +1111,11 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
                     memcpy_h2d_async_raw(s, h.add(off[k]), eb, core.st)?;
                 }
                 l.slot[c.e] = s;
+                core.slots.invalidate_layer(c.il);
                 core.cached += 1;
             }
-            unsafe { event_record(left, core.st)? };
+            // SAFETY: `core.st` is a live CUDA stream and `ev_stage` is initialized in `alloc()`.
+            unsafe { core.ev_stage[core.stage_turn].record_raw(core.st)? };
             ti = tj;
         }
         // Phase 4.1.1 Fix #1: synchronize st_ on parallel pinned upload path.
@@ -1005,6 +1144,7 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
                 core.h2d(s + (2 * gu_bytes) as u64, exp_down.add(c.e * d_bytes), d_bytes)?;
             }
             core.layers[c.il].slot[c.e] = s;
+            core.slots.invalidate_layer(c.il);
             core.cached += 1;
         }
         // Phase 4.1.1 Fix #1: synchronize st_ on synchronous fallback h2d() loop too.
@@ -1014,6 +1154,25 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
     }
     core.staged_il = -1;
     held_is_budget(core);
+    if super::cache_trace::enabled() {
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        let mut added = String::new();
+        for (idx, c) in taken.iter().enumerate() {
+            if idx > 0 {
+                added.push(',');
+            }
+            let off = core.layers[c.il].slot[c.e] - core.exp;
+            added.push_str(&format!("{}:{}@{off}", c.il, c.e));
+        }
+        super::cache_trace::log_line(&format!(
+            "GROW_END pos={} ask={bytes} mapped={} exp_at={} cached={} took={} slots_hash={sh:016x} added={added}",
+            core.pos,
+            core.arena.mapped,
+            core.exp_at,
+            core.cached,
+            taken.len()
+        ));
+    }
     Ok(taken.len())
 }
 
@@ -1042,6 +1201,7 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
     for l in &mut core.layers {
         l.slot.fill(0);
     }
+    core.slots.invalidate_all();
     core.staged_il = -1;
     core.cached = 0;
     core.exp_at = 0;
@@ -1056,6 +1216,9 @@ pub fn resize_card_cache(core: &mut EngineCore, mib: i32) -> Result<()> {
                 core.poison(format!("partial arena VMM resize unmap failed: {e}"));
             }
             return Err(e);
+        }
+        if core.arena.mapped < before {
+            core.record_unmap(strata_cuda::VmmRegion::Arena, core.arena.mapped);
         }
         core.exp = 0;
     } else if core.exp != 0 {
@@ -1185,7 +1348,7 @@ mod tests {
 
     #[test]
     fn read_profile_parses_valid_and_ignores_invalid() {
-        let path = std::env::temp_dir().join(format!("strata_prof_{}.txt", std::process::id()));
+        let path = crate::core::test_unique_temp_path("strata_prof", "txt");
         std::fs::write(&path, "0 3 15\n1 2 42\n99 0 10\nbad line\n0 -1 5\n").unwrap();
         let mut prior = Vec::new();
         read_profile(path.to_str().unwrap(), 2, 4, &mut prior);

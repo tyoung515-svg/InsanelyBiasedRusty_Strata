@@ -145,6 +145,14 @@ One test-only hunk since (2026-10-19, correctness checks of DeepSeek V4 Flash an
 list is over Linux's 128 KiB single-argument limit. `tools/qwen35/q36_llama_dump.cpp` (upstream's llama.cpp-side parity
 program, not part of the build) takes the same `@FILE` for `--tokens` and `--force`. Nothing on the serve path changes.
 
+## Opt-in Ports from PolyStrata (`4918713..3649b66`, default OFF)
+
+- **`STRATA_POLY_GR_FUSED=1`** (from PolyStrata `a964020`, `becd21d`, source commit `3649b66`, MIT): `src/poly/qwen4_gr_fused.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::hc_mix` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) for `n <= 2`.
+- **`STRATA_POLY_MOE_FUSED=1`** (from PolyStrata `4b6b7aa`, source commit `3649b66`, MIT): `src/poly/moe_grouped.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Engine::moe_card` (`src/poly/engine.cpp`), `moe::moe_card_with` (`rust/crates/strata-engine/src/core/moe.rs`), and `Qwen4Exp::draft_moe_card` (`rust/crates/strata-engine/src/arch/qwen4exp.rs`).
+- **`STRATA_QSA_V3=1`** (from PolyStrata `71ceb11`, `becd21d`, source commit `3649b66`, MIT + Apache-2.0 Basalt/NInfer): `src/poly/qwen4_qsa_tc.{cu,hpp}`, `src/poly/qwen4_kv_nvfp4.hpp`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::run_qsa` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) with fused output sigmoid gate + Q8_1 quantization when `dense_rows == 0`.
+- **`STRATA_POLY_GDN_PROMPT=1`** (from PolyStrata `15ad372`, `b218be3`, source commit `3649b66`, MIT + Apache-2.0 Infernix/NInfer and Basalt): `src/poly/qwen4_gdn_prompt.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::run_gdn` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) for `n >= 16` without capture/snap, reading strided `qkvz`/`ba` directly and reusing `qkv` scratch.
+- **`STRATA_QWEN4_BELL=1`** & **`STRATA_POLY_BELL_MULTI=1`** (from PolyStrata `762a86d`, `1385941`, `35bb9a7`, source commit `3649b66`, MIT): `src/poly/bell.cuh`, `count_picks`/`bell_ring`/`bell_add`/`bell_ack` in `kernels.{hpp,cu}` and `strata_kernels_c_api.{h,cpp}`, wired into `Engine` (`src/poly/engine.{hpp,cpp}`, `src/poly/qwen4exp.{hpp,cpp}`) and `rust/crates/strata-engine` (`arch/qwen4exp.rs`, `core/{mod,moe,cache,step}.rs`), keeping `STRATA_WORKER_SPINS` default at `20000`.
+
 ## DeepSeek-V4.1 engine (`src/dsv41`, from Strata v0.2.4)
 
 Added 2026-10-24 to run DeepSeek-V4.1-Flash-1017 (ISTA-DASLab's GSQ-RCO GGUF sets) on the A6000 VM. Neither engine of

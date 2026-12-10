@@ -1,7 +1,7 @@
 //! VMM address reservation, mapping/unmapping, KV cover/trim, and prompt-lending (M2.1b).
 
 use anyhow::{bail, Result};
-use strata_cuda::runtime::{device_synchronize, mem_get_info, stream_synchronize, OnCard};
+use strata_cuda::runtime::{device_synchronize, mem_get_info, OnCard};
 use strata_cuda::vmm::MappedVmm;
 
 use crate::arch::ArchModel;
@@ -115,7 +115,28 @@ pub fn cover(core: &mut EngineCore, end: i64) -> Result<()> {
             cut = cut.max(more + quarter - free_b);
         }
         if cut > 0 {
+            super::cache_trace::log_cover(
+                core.pos,
+                end,
+                rows,
+                held,
+                more,
+                core.budget,
+                free_b,
+                cut,
+            );
             cache::shrink_cache(core, cut)?;
+        } else if super::cache_trace::enabled() {
+            super::cache_trace::log_cover(
+                core.pos,
+                end,
+                rows,
+                held,
+                more,
+                core.budget,
+                free_b,
+                0,
+            );
         }
     }
     for k in &mut core.kv {
@@ -159,6 +180,7 @@ pub fn trim_card_kv(core: &mut EngineCore, end: i64) -> Result<usize> {
         freed += delta;
         if delta > 0 {
             any_changed = true;
+            core.vmm_state.record_unmap(strata_cuda::VmmRegion::Kv, k.vmm.mapped);
         }
         if let Err(e) = res {
             if any_changed {
@@ -179,21 +201,20 @@ pub fn widen_stage(core: &mut EngineCore) -> Result<()> {
     {
         return Ok(());
     }
-    unsafe {
-        if !core.up.is_null() {
-            stream_synchronize(core.up)?;
-        }
-        if !core.st.is_null() {
-            stream_synchronize(core.st)?;
-        }
-    }
+    core.sync_compute_and_prefetch_streams()?;
     let want = up_to(core.stage_wide + 256 + K_TAIL_BYTES, core.grain)
         .saturating_sub(core.stage_map.mapped);
     let (free_b, _) = mem_get_info()?;
     let quarter = ((core.reserve_mib.max(0) as usize) << 20) / 4;
-    if core.exp != 0 && free_b < want + quarter {
+    let widen_cut = if core.exp != 0 && free_b < want + quarter {
+        want + quarter - free_b
+    } else {
+        0
+    };
+    super::cache_trace::log_widen_stage(core.pos, want, quarter, free_b, widen_cut);
+    if widen_cut > 0 {
         let had = core.arena.mapped;
-        cache::shrink_cache(core, want + quarter - free_b)?;
+        cache::shrink_cache(core, widen_cut)?;
         cache::held_is_budget(core);
         core.stage_cut += had.saturating_sub(core.arena.mapped);
     }
@@ -230,6 +251,9 @@ pub fn narrow_stage(core: &mut EngineCore) -> Result<()> {
                 core.poison(format!("partial stage VMM unmap failed: {e}"));
             }
             return Err(e);
+        }
+        if core.stage_map.mapped < before {
+            core.record_unmap(strata_cuda::VmmRegion::Stage, core.stage_map.mapped);
         }
         core.stage_bytes = core.stage_narrow;
         core.staged_il = -1;
@@ -283,14 +307,7 @@ fn take_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         }
         return Ok(());
     }
-    unsafe {
-        if !core.up.is_null() {
-            stream_synchronize(core.up)?;
-        }
-        if !core.st.is_null() {
-            stream_synchronize(core.st)?;
-        }
-    }
+    core.sync_compute_and_prefetch_streams()?;
     let want = up_to(core.prompt_bytes, core.grain);
     let (free_b, _) = mem_get_info()?;
     let quarter = ((core.reserve_mib.max(0) as usize) << 20) / 4;
@@ -306,6 +323,15 @@ fn take_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         usize::MAX,
         "a prompt's buffers",
     )?;
+    if core.mq != 0 && core.mq_bytes > 0 {
+        core.zero_vram(core.mq, core.mq_bytes)?;
+    }
+    if core.mq2 != 0 && core.mq2_bytes > 0 {
+        core.zero_vram(core.mq2, core.mq2_bytes)?;
+    }
+    if core.mqx != 0 && core.mqx_bytes > 0 {
+        core.zero_vram(core.mqx, core.mqx_bytes)?;
+    }
     core.prompt_lent = false;
     if core.two_scratch {
         if let Some(m) = model {
@@ -325,9 +351,12 @@ pub fn lend_prompt_with(core: &mut EngineCore, model: &mut dyn ArchModel) -> Res
 
 fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -> Result<()> {
     if core.two_scratch && core.prompt_scratch {
-        if let Some(m) = model {
-            use_scratch(core, m, false);
-        }
+        let Some(m) = model else {
+            anyhow::bail!(
+                "lend_prompt requires an ArchModel while batch scratch is mapped on prompt storage"
+            );
+        };
+        use_scratch(core, m, false);
     }
     if core.prompt_lent
         || !core.prompt_lends
@@ -348,6 +377,9 @@ fn lend_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         }
         return Err(e);
     }
+    if core.prompt_map.mapped < before {
+        core.record_unmap(strata_cuda::VmmRegion::Prompt, core.prompt_map.mapped);
+    }
     core.prompt_lent = true;
     core.budget += up_to(core.prompt_bytes, core.grain);
     let _ = cache::grow_cache(core, core.prompt_bytes)?;
@@ -365,9 +397,10 @@ pub fn end_read_with(core: &mut EngineCore, model: &mut dyn ArchModel) -> Result
     if let Some(ref mut next) = core.next {
         let (nc, nm) = (next.core_mut() as *mut EngineCore, next.model_mut() as *mut dyn ArchModel);
         // SAFETY: `next.core` and `next.model` are disjoint fields inside `PolyEngineImpl`.
-        unsafe {
-            end_read_with(&mut *nc, &mut *nm)?;
-        }
+        let next_core = unsafe { &mut *nc };
+        // SAFETY: `next.model` is disjoint from `next.core` inside `PolyEngineImpl`.
+        let next_model = unsafe { &mut *nm };
+        end_read_with(next_core, next_model)?;
     }
     Ok(())
 }
@@ -380,7 +413,7 @@ mod tests {
 
     #[test]
     fn kv_rows_for_whole_and_growing() {
-        let p = std::env::temp_dir().join(format!("strata_vmm_empty_{}.gguf", std::process::id()));
+        let p = crate::core::test_unique_temp_path("strata_vmm_empty", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -390,7 +423,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         core.opt.max_context = 8192;
         core.exp = 1;
         assert_eq!(kv_rows_for(&core, 1), 4096);
@@ -401,10 +440,7 @@ mod tests {
 
     #[test]
     fn poison_invalidates_vmm_state_and_rejects_check() {
-        let p = std::env::temp_dir().join(format!(
-            "strata_vmm_poison_{}.gguf",
-            std::process::id()
-        ));
+        let p = crate::core::test_unique_temp_path("strata_vmm_poison", "gguf");
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes());
@@ -414,7 +450,13 @@ mod tests {
         let shards = Shards::open(&p).unwrap();
         let _ = std::fs::remove_file(&p);
 
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
         let gen0 = core.vmm_gen;
         let kv0 = core.vmm_state.kv_gen;
         let arena0 = core.vmm_state.arena_gen;
@@ -429,5 +471,34 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("engine poisoned"));
+    }
+
+    #[test]
+    fn lend_prompt_without_model_rejects_active_prompt_scratch() {
+        let p = crate::core::test_unique_temp_path("strata_vmm_lend_guard", "gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&p, &buf).unwrap();
+        let shards = Shards::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            EngineOptions::default(),
+            0,
+            crate::kernels::verify_kernels_runtime().unwrap(),
+        );
+        core.two_scratch = true;
+        core.prompt_scratch = true;
+        core.prompt_lends = true;
+        core.exp = 1;
+
+        let err = lend_prompt(&mut core).unwrap_err();
+        assert!(err.to_string().contains("requires an ArchModel"));
+        assert!(!core.prompt_lent);
     }
 }

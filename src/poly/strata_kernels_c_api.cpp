@@ -5,7 +5,11 @@
 #include "draft_head_q4.hpp"
 #include "gdn_mma.hpp"
 #include "mmq.hpp"
+#include "moe_grouped.hpp"
 #include "qwen4_fused.hpp"
+#include "qwen4_gdn_prompt.hpp"
+#include "qwen4_gr_fused.hpp"
+#include "qwen4_qsa_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include "ggml.h"
@@ -57,6 +61,14 @@ static_assert(sizeof(strata_kernels_runtime_info_t) == 24, "strata_kernels_runti
 static_assert(offsetof(strata_kernels_runtime_info_t, cudart_module_handle) == 8, "runtime_info cudart_module_handle offset");
 static_assert(offsetof(strata_kernels_runtime_info_t, dual_dll_detected) == 16, "runtime_info dual_dll_detected offset");
 static_assert(sizeof(strata_kernels_config_t) == 40, "strata_kernels_config_t size");
+static_assert(sizeof(strata_poly_moe_fused_args_t) == 104, "strata_poly_moe_fused_args_t size");
+static_assert(offsetof(strata_poly_moe_fused_args_t, clamp_limit) == 80, "moe_fused clamp_limit offset");
+static_assert(sizeof(strata_expert_bell_t) == sizeof(strata::poly::ExpertBell), "ExpertBell size");
+static_assert(offsetof(strata_expert_bell_t, ack) == offsetof(strata::poly::ExpertBell, ack), "ExpertBell ack");
+static_assert(offsetof(strata_expert_bell_t, abort) == offsetof(strata::poly::ExpertBell, abort), "ExpertBell abort");
+static_assert(offsetof(strata_expert_bell_t, layer) == offsetof(strata::poly::ExpertBell, layer), "ExpertBell layer");
+static_assert(offsetof(strata_expert_bell_t, ack_def) == offsetof(strata::poly::ExpertBell, ack_def), "ExpertBell ack_def");
+static_assert(offsetof(strata_expert_bell_t, dslot) == offsetof(strata::poly::ExpertBell, dslot), "ExpertBell dslot");
 
 #ifdef _WIN32
 static uint64_t find_loaded_cudart_hmodule(int cudart_ver) noexcept {
@@ -312,6 +324,74 @@ int32_t strata_q4_draft_head_pack(const void* hs, uint32_t st, int32_t ni, int64
 int32_t strata_q4_draft_head_gemv(const void* q4, const float* x, void* ab, float* y, int32_t ni, int64_t nr, int32_t nc, float scl, void* s) { return run_void([&] { strata::poly::q4_draft_head_gemv(q4, x, ab, y, ni, nr, nc, scl, s); }); }
 int32_t strata_q4_draft_head_gather_rows(const void* src, int64_t rb, const int32_t* vd, int64_t orw, void* dst, void* s) { return run_void([&] { strata::poly::q4_draft_head_gather_rows(src, rb, vd, orw, dst, s); }); }
 int32_t strata_q4_likeliest_remap(const float* l, int32_t n, const int32_t* vd, strata_likeliest_t* out, void* s) { return run_void([&] { strata::poly::q4_likeliest_remap(l, n, vd, reinterpret_cast<strata::poly::Likeliest*>(out), s); }); }
+
+int32_t strata_q4_gr_fused_enabled(void) { return run_bool([&] { return strata::poly::q4_gr_fused_enabled(); }); }
+void strata_q4_gr_fused_scratch_size(int32_t ne, int32_t hc, int32_t hclr, int32_t mr, size_t* pf, size_t* sf) {
+    const auto sc = strata::poly::q4_gr_fused_scratch_size(ne, hc, hclr, mr);
+    if (pf) *pf = sc.part_floats;
+    if (sf) *sf = sc.ssg_floats;
+}
+int32_t strata_q4_gr_fused_read(int32_t wdt, const void* wd, int32_t wit, const void* wi, int32_t hi, int32_t wut, const void* wu, float* rio, const float* bo, const float* pi, const float* wn, float* om, void* oxq, float* oi, float* pb, float* sb, uint32_t* cnt, int32_t ne, int32_t hc, int32_t hclr, int32_t rows, float eps, void* s) {
+    return run_bool([&] { return strata::poly::q4_gr_fused_read(wdt, wd, wit, wi, hi != 0, wut, wu, rio, bo, pi, wn, om, oxq, oi, pb, sb, reinterpret_cast<unsigned*>(cnt), ne, hc, hclr, rows, eps, s); });
+}
+
+int32_t strata_poly_moe_fused_enabled(void) { return run_bool([&] { return strata::poly::poly_moe_fused_enabled(); }); }
+int32_t strata_poly_moe_fused_supported(int32_t gt, int32_t dt, int32_t ne, int32_t nf) { return run_bool([&] { return strata::poly::poly_moe_fused_supported(gt, dt, ne, nf); }); }
+int32_t strata_poly_moe_fused_run(int32_t gt, int32_t dt, const strata_poly_moe_fused_args_t* a, void* s) {
+    return run_bool([&] {
+        if (!a) throw std::invalid_argument("null moe_fused_args");
+        strata::poly::PolyMoeFusedArgs fa;
+        fa.table = a->table;
+        fa.ids = a->ids;
+        fa.up_off = a->up_off;
+        fa.down_off = a->down_off;
+        fa.xq = a->xq;
+        fa.hq = a->hq;
+        fa.out = a->out;
+        fa.grp_buf = a->grp_buf;
+        fa.gate_scale = a->gate_scale;
+        fa.up_scale = a->up_scale;
+        fa.clamp_limit = a->clamp_limit;
+        fa.n_tok = a->n_tok;
+        fa.n_used = a->n_used;
+        fa.n_embd = a->n_embd;
+        fa.n_ff = a->n_ff;
+        return strata::poly::poly_moe_fused_run(gt, dt, fa, s);
+    });
+}
+
+int32_t strata_q4_qsa_v3_enabled(void) { return run_bool([&] { return strata::poly::q4_qsa_v3_enabled(); }); }
+int32_t strata_q4_qsa_attend_v3(const float* q, const uint16_t* k, const uint16_t* v, const strata_kvq8_t* kq, const strata_kvq8_t* vq, const uint8_t* knv4, const uint8_t* vnv4, const int32_t* si, int32_t cap, const int32_t* cnt, float* out, float* pb, size_t pf, int32_t d, int32_t nh, int32_t nkv, int32_t rows, float scl, int32_t ring, void* s, const float* qg, void* q8_out) {
+    return run_bool([&] {
+        return strata::poly::q4_qsa_attend_v3(q, k, v, to_kvq8(kq), to_kvq8(vq), knv4, vnv4, si, cap, cnt, out, pb, pf, d, nh, nkv, rows, scl, ring, s, qg, q8_out);
+    });
+}
+
+int32_t strata_q4_gdn_prompt_enabled(void) { return run_bool([&] { return strata::poly::q4_gdn_prompt_enabled(); }); }
+int32_t strata_q4_gdn_prompt_fused(const float* qi, int32_t qs, const float* zi, int32_t zs, const float* ai, const float* bi, int32_t abs, const float* cw, float* hi, const float* dt, const float* sa, float* st, const float* on, float* out, float* gt, float* bt, void* w, size_t wb, int32_t sd, int32_t vh, int32_t kh, int32_t rows, float eps, int32_t sg, void* s) {
+    return run_bool([&] {
+        return strata::poly::q4_gdn_prompt_fused(qi, qs, zi, zs, ai, bi, abs, cw, hi, dt, sa, st, on, out, gt, bt, w, wb, sd, vh, kh, rows, eps, sg != 0, s);
+    });
+}
+
+int32_t strata_count_picks(const int32_t* ids, int32_t rr, int32_t n_expert, int32_t* uses, void* s) {
+    return run_void([&] { strata::poly::count_picks(ids, rr, n_expert, uses, s); });
+}
+int32_t strata_bell_ring(const void* const* slots, const int32_t* ids, const float* w, int32_t ne, int32_t nu, int32_t sf, int32_t layer, const float* x, float* hx, int32_t n, strata_expert_bell_t* bell, uint32_t* seq, void* s, int32_t rows) {
+    return run_void([&] {
+        strata::poly::bell_ring(slots, ids, w, ne, nu, sf, layer, x, hx, n, reinterpret_cast<strata::poly::ExpertBell*>(bell), seq, s, rows);
+    });
+}
+int32_t strata_bell_add(const strata_expert_bell_t* bell, const uint32_t* seq, const float* hy, float* acc, int32_t n, void* s) {
+    return run_void([&] {
+        strata::poly::bell_add(reinterpret_cast<const strata::poly::ExpertBell*>(bell), seq, hy, acc, n, s);
+    });
+}
+int32_t strata_bell_ack(strata_expert_bell_t* bell, uint32_t seq, void* s) {
+    return run_void([&] {
+        strata::poly::bell_ack(reinterpret_cast<strata::poly::ExpertBell*>(bell), seq, s);
+    });
+}
 
 // ---- 11. Native MMVQ ----
 size_t strata_native_q8_1_bytes(int32_t ni, int32_t nc) { return run_val<size_t>(0, [&] { return strata::kernels::native_q8_1_bytes(ni, nc); }); }

@@ -89,6 +89,7 @@ extern "C" {
     fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> c_int;
     fn cudaFree(dev_ptr: *mut c_void) -> c_int;
     fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
     fn cudaFreeHost(ptr: *mut c_void) -> c_int;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int) -> c_int;
     fn cudaMemcpyAsync(
@@ -119,18 +120,19 @@ extern "C" {
 }
 
 pub fn error_string(err: i32) -> String {
-    unsafe {
-        let ptr = cudaGetErrorString(err);
-        if ptr.is_null() {
-            format!("CUDA error {err}")
-        } else {
-            CStr::from_ptr(ptr).to_string_lossy().into_owned()
-        }
+    // SAFETY: `cudaGetErrorString` accepts any integer error code and returns null or a static C string.
+    let ptr = unsafe { cudaGetErrorString(err) };
+    if ptr.is_null() {
+        format!("CUDA error {err}")
+    } else {
+        // SAFETY: `ptr` is non-null and CUDA guarantees `cudaGetErrorString` returns static NUL-terminated text.
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
     }
 }
 
 /// Clears any sticky CUDA runtime error from the calling thread.
 pub fn clear_last_error() {
+    // SAFETY: `cudaGetLastError` takes no arguments and clears/returns the thread's error state.
     unsafe {
         let _ = cudaGetLastError();
     }
@@ -149,12 +151,24 @@ pub fn ck(err: i32, what: &str) -> Result<()> {
     })
 }
 
+#[inline]
+fn ensure_runtime_init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = crate::vmm::cu_init();
+        let mut ver: c_int = 0;
+        // SAFETY: `&mut ver` is a valid out-pointer for `cudaRuntimeGetVersion`.
+        let _ = unsafe { cudaRuntimeGetVersion(&mut ver) };
+        clear_last_error();
+    });
+}
+
 pub fn runtime_version() -> Result<i32> {
+    ensure_runtime_init();
     let mut ver: c_int = 0;
-    ck(
-        unsafe { cudaRuntimeGetVersion(&mut ver) },
-        "cudaRuntimeGetVersion",
-    )?;
+    // SAFETY: `&mut ver` is a valid out-pointer for `cudaRuntimeGetVersion`.
+    let rc = unsafe { cudaRuntimeGetVersion(&mut ver) };
+    ck(rc, "cudaRuntimeGetVersion")?;
     Ok(ver)
 }
 
@@ -179,6 +193,7 @@ pub fn cudart_module_handle() -> u64 {
         }
         for name in candidates {
             if let Ok(cstr) = CString::new(name) {
+                // SAFETY: `cstr` is a valid NUL-terminated string passed to Win32 `GetModuleHandleA`.
                 let h = unsafe { GetModuleHandleA(cstr.as_ptr().cast()) };
                 if !h.is_null() {
                     return h as usize as u64;
@@ -195,38 +210,48 @@ pub fn cudart_module_handle() -> u64 {
 
 /// Calls `cudaGetLastError()` and returns the raw CUDA error code.
 pub fn raw_get_last_error() -> i32 {
+    // SAFETY: `cudaGetLastError` takes no arguments and queries the calling thread's error slot.
     unsafe { cudaGetLastError() }
 }
 
 /// Triggers a benign, non-sticky `cudaErrorInvalidDevice` (`101`) on the calling thread's
 /// `cudart` error slot without touching any GPU context, returning the error code.
 pub fn probe_invalid_device_error() -> i32 {
+    // SAFETY: `cudaSetDevice(-1)` safely returns `cudaErrorInvalidDevice` without mutating context state.
     unsafe { cudaSetDevice(-1) }
 }
 
 pub fn get_device() -> Result<i32> {
+    ensure_runtime_init();
     let mut dev: c_int = 0;
+    // SAFETY: `&mut dev` is a valid out-pointer for `cudaGetDevice`.
     ck(unsafe { cudaGetDevice(&mut dev) }, "cudaGetDevice")?;
     Ok(dev)
 }
 
 pub fn set_device(device: i32) -> Result<()> {
+    ensure_runtime_init();
+    // SAFETY: `cudaSetDevice` validates `device` and returns an error code if invalid.
     ck(unsafe { cudaSetDevice(device) }, "cudaSetDevice")
 }
 
 pub fn device_count() -> Result<i32> {
+    ensure_runtime_init();
     let mut count: c_int = 0;
+    // SAFETY: `&mut count` is a valid out-pointer for `cudaGetDeviceCount`.
     ck(unsafe { cudaGetDeviceCount(&mut count) }, "cudaGetDeviceCount")?;
     Ok(count)
 }
 
 pub fn set_device_flags(flags: u32) -> Result<()> {
+    // SAFETY: `cudaSetDeviceFlags` takes plain integer flags for the active device.
     ck(unsafe { cudaSetDeviceFlags(flags) }, "cudaSetDeviceFlags")
 }
 
 pub fn mem_get_info() -> Result<(usize, usize)> {
     let mut free = 0usize;
     let mut total = 0usize;
+    // SAFETY: `&mut free` and `&mut total` are valid out-pointers for `cudaMemGetInfo`.
     ck(unsafe { cudaMemGetInfo(&mut free, &mut total) }, "cudaMemGetInfo")?;
     Ok((free, total))
 }
@@ -234,6 +259,7 @@ pub fn mem_get_info() -> Result<(usize, usize)> {
 pub fn malloc(bytes: usize) -> Result<u64> {
     let alloc_bytes = bytes.max(256);
     let mut ptr: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `&mut ptr` is a valid out-pointer for `cudaMalloc`.
     ck(unsafe { cudaMalloc(&mut ptr, alloc_bytes) }, "cudaMalloc")?;
     Ok(ptr as u64)
 }
@@ -253,6 +279,7 @@ pub fn malloc_host(bytes: usize) -> Result<*mut u8> {
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let mut err = CUDA_SUCCESS;
     for attempt in 0..4 {
+        // SAFETY: `&mut ptr` is a valid out-pointer for `cudaMallocHost`.
         err = unsafe { cudaMallocHost(&mut ptr, alloc_bytes) };
         if err == CUDA_SUCCESS {
             return Ok(ptr.cast());
@@ -270,8 +297,40 @@ pub fn malloc_host(bytes: usize) -> Result<*mut u8> {
     Ok(ptr.cast())
 }
 
+/// Allocates portable, device-mapped pinned host memory (`cudaHostAllocPortable | cudaHostAllocMapped`)
+/// for live host/device doorbell communication.
+pub fn malloc_host_live(bytes: usize) -> Result<*mut u8> {
+    const CUDA_HOST_ALLOC_PORTABLE: c_uint = 0x01;
+    const CUDA_HOST_ALLOC_MAPPED: c_uint = 0x02;
+    let alloc_bytes = bytes.max(256);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut err = CUDA_SUCCESS;
+    for attempt in 0..4 {
+        err = unsafe {
+            cudaHostAlloc(
+                &mut ptr,
+                alloc_bytes,
+                CUDA_HOST_ALLOC_PORTABLE | CUDA_HOST_ALLOC_MAPPED,
+            )
+        };
+        if err == CUDA_SUCCESS {
+            return Ok(ptr.cast());
+        }
+        clear_last_error();
+        eprintln!(
+            "strata-poly: pinned live memory ({} bytes): {}, trying again ({}/4)",
+            alloc_bytes,
+            error_string(err),
+            attempt + 1
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    ck(err, "cudaHostAlloc")?;
+    Ok(ptr.cast())
+}
+
 /// # Safety
-/// `ptr` must have been allocated by `malloc_host` (or null for a no-op).
+/// `ptr` must have been allocated by `malloc_host` or `malloc_host_live` (or null for a no-op).
 pub unsafe fn free_host(ptr: *mut u8) -> Result<()> {
     if ptr.is_null() {
         return Ok(());
@@ -303,6 +362,7 @@ pub unsafe fn memcpy_h2d_async_raw(
 }
 
 pub fn memcpy_h2d_async(dst: u64, src: &[u8], stream: &CudaStream) -> Result<()> {
+    // SAFETY: Caller supplies a valid `dst` device buffer of at least `src.len()` bytes; `src` and `stream` are live.
     unsafe { memcpy_h2d_async_raw(dst, src.as_ptr(), src.len(), stream.as_raw()) }
 }
 
@@ -330,6 +390,7 @@ pub unsafe fn memcpy_d2h_async_raw(
 }
 
 pub fn memcpy_d2h_async(dst: &mut [u8], src: u64, stream: &CudaStream) -> Result<()> {
+    // SAFETY: Caller supplies a valid `src` device buffer of at least `dst.len()` bytes; `dst` and `stream` are live.
     unsafe { memcpy_d2h_async_raw(dst.as_mut_ptr(), src, dst.len(), stream.as_raw()) }
 }
 
@@ -357,6 +418,7 @@ pub unsafe fn memcpy_d2d_async_raw(
 }
 
 pub fn memcpy_d2d_async(dst: u64, src: u64, bytes: usize, stream: &CudaStream) -> Result<()> {
+    // SAFETY: Caller guarantees valid device allocations at `dst` and `src` of at least `bytes` bytes on `stream`.
     unsafe { memcpy_d2d_async_raw(dst, src, bytes, stream.as_raw()) }
 }
 
@@ -378,6 +440,7 @@ pub unsafe fn memcpy_h2d_sync_raw(dst: u64, src: *const u8, bytes: usize) -> Res
 }
 
 pub fn memcpy_h2d_sync(dst: u64, src: &[u8]) -> Result<()> {
+    // SAFETY: Caller guarantees `dst` holds a valid device allocation of at least `src.len()` bytes.
     unsafe { memcpy_h2d_sync_raw(dst, src.as_ptr(), src.len()) }
 }
 
@@ -399,6 +462,7 @@ pub unsafe fn memcpy_d2h_sync_raw(dst: *mut u8, src: u64, bytes: usize) -> Resul
 }
 
 pub fn memcpy_d2h_sync(dst: &mut [u8], src: u64) -> Result<()> {
+    // SAFETY: Caller guarantees `src` holds a valid device allocation of at least `dst.len()` bytes.
     unsafe { memcpy_d2h_sync_raw(dst.as_mut_ptr(), src, dst.len()) }
 }
 
@@ -420,6 +484,7 @@ pub unsafe fn memset_async_raw(
 }
 
 pub fn memset_async(dst: u64, value: i32, bytes: usize, stream: &CudaStream) -> Result<()> {
+    // SAFETY: Caller guarantees `dst` holds a valid device allocation of at least `bytes` bytes; `stream` is live.
     unsafe { memset_async_raw(dst, value, bytes, stream.as_raw()) }
 }
 
@@ -433,15 +498,15 @@ pub unsafe fn memset_sync(dst: u64, value: i32, bytes: usize) -> Result<()> {
 }
 
 pub fn device_synchronize() -> Result<()> {
+    // SAFETY: `cudaDeviceSynchronize` takes no pointers and waits for work on the current device.
     ck(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")
 }
 
 pub fn stream_create_nonblocking() -> Result<CudaStreamRaw> {
     let mut s: CudaStreamRaw = std::ptr::null_mut();
-    ck(
-        unsafe { cudaStreamCreateWithFlags(&mut s, CUDA_STREAM_NON_BLOCKING) },
-        "cudaStreamCreateWithFlags",
-    )?;
+    // SAFETY: `&mut s` is a valid out-pointer for `cudaStreamCreateWithFlags`.
+    let rc = unsafe { cudaStreamCreateWithFlags(&mut s, CUDA_STREAM_NON_BLOCKING) };
+    ck(rc, "cudaStreamCreateWithFlags")?;
     Ok(s)
 }
 
@@ -468,19 +533,17 @@ pub unsafe fn stream_wait_event(stream: CudaStreamRaw, event: CudaEventRaw) -> R
 
 pub fn event_create_disable_timing() -> Result<CudaEventRaw> {
     let mut ev: CudaEventRaw = std::ptr::null_mut();
-    ck(
-        unsafe { cudaEventCreateWithFlags(&mut ev, CUDA_EVENT_DISABLE_TIMING) },
-        "cudaEventCreateWithFlags",
-    )?;
+    // SAFETY: `&mut ev` is a valid out-pointer for `cudaEventCreateWithFlags`.
+    let rc = unsafe { cudaEventCreateWithFlags(&mut ev, CUDA_EVENT_DISABLE_TIMING) };
+    ck(rc, "cudaEventCreateWithFlags")?;
     Ok(ev)
 }
 
 pub fn event_create_timed() -> Result<CudaEventRaw> {
     let mut ev: CudaEventRaw = std::ptr::null_mut();
-    ck(
-        unsafe { cudaEventCreateWithFlags(&mut ev, 0) },
-        "cudaEventCreateWithFlags(timed)",
-    )?;
+    // SAFETY: `&mut ev` is a valid out-pointer for `cudaEventCreateWithFlags`.
+    let rc = unsafe { cudaEventCreateWithFlags(&mut ev, 0) };
+    ck(rc, "cudaEventCreateWithFlags(timed)")?;
     Ok(ev)
 }
 
@@ -538,7 +601,9 @@ pub struct CudaStream {
     device: i32,
 }
 
+// SAFETY: `cudaStream_t` is an opaque CUDA handle safe to move and share for stream-ordered CUDA calls.
 unsafe impl Send for CudaStream {}
+// SAFETY: Concurrent CUDA runtime stream APIs are thread-safe per CUDA specification.
 unsafe impl Sync for CudaStream {}
 
 impl CudaStream {
@@ -560,11 +625,13 @@ impl CudaStream {
 
     pub fn synchronize(&self) -> Result<()> {
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live CUDA stream owned by `self`.
         unsafe { stream_synchronize(self.raw) }
     }
 
     pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live `CudaStream` and `event.as_raw()` is a live `CudaEvent`.
         unsafe { stream_wait_event(self.raw, event.as_raw()) }
     }
 }
@@ -573,6 +640,7 @@ impl Drop for CudaStream {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once here.
             unsafe {
                 let _ = cudaStreamDestroy(self.raw);
             }
@@ -581,16 +649,36 @@ impl Drop for CudaStream {
     }
 }
 
-/// RAII wrapper for a `cudaEventDisableTiming` CUDA event.
+/// RAII wrapper for a CUDA event (`cudaEventDisableTiming` or timed).
 pub struct CudaEvent {
     raw: CudaEventRaw,
     device: i32,
 }
 
+// SAFETY: CUDA event handles are thread-safe to send across threads and query/record on streams.
 unsafe impl Send for CudaEvent {}
+// SAFETY: CUDA event handles may be queried or waited on from any thread once created.
 unsafe impl Sync for CudaEvent {}
 
+impl Default for CudaEvent {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl CudaEvent {
+    /// Creates an empty (uninitialized) `CudaEvent` placeholder without calling into CUDA.
+    pub const fn empty() -> Self {
+        Self {
+            raw: std::ptr::null_mut(),
+            device: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_null()
+    }
+
     pub fn new_disable_timing() -> Result<Self> {
         let device = get_device()?;
         Ok(Self {
@@ -599,32 +687,74 @@ impl CudaEvent {
         })
     }
 
+    pub fn new_timed() -> Result<Self> {
+        let device = get_device()?;
+        Ok(Self {
+            raw: event_create_timed()?,
+            device,
+        })
+    }
+
     pub fn device(&self) -> i32 {
         self.device
     }
 
-    pub fn as_raw(&self) -> CudaEventRaw {
+    pub(crate) fn as_raw(&self) -> CudaEventRaw {
         self.raw
     }
 
     pub fn record(&self, stream: &CudaStream) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        // SAFETY: `self.raw` is a live CUDA event and `stream.as_raw()` is a live `CudaStream`.
         unsafe { event_record(self.raw, stream.as_raw()) }
     }
 
     /// # Safety
     /// `stream` must be a valid CUDA stream handle.
     pub unsafe fn record_raw(&self, stream: CudaStreamRaw) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         event_record(self.raw, stream)
     }
 
+    /// Enqueues a wait on this event onto a raw CUDA stream handle.
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream handle.
+    pub unsafe fn wait_on_raw(&self, stream: CudaStreamRaw) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        stream_wait_event(stream, self.raw)
+    }
+
     pub fn synchronize(&self) -> Result<()> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live CUDA event on `self.device`.
         unsafe { event_synchronize(self.raw) }
     }
 
     pub fn query(&self) -> Result<bool> {
+        if self.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
         let _guard = OnCard::new(self.device, true)?;
+        // SAFETY: `self.raw` is a live CUDA event on `self.device`.
         unsafe { event_query(self.raw) }
+    }
+
+    pub fn elapsed_time(&self, end: &CudaEvent) -> Result<f32> {
+        if self.raw.is_null() || end.raw.is_null() {
+            return Err(CudaError::Message("CudaEvent is uninitialized".to_string()));
+        }
+        // SAFETY: Both `self.raw` and `end.raw` are live CUDA events; CUDA validates timing/completion.
+        unsafe { event_elapsed_time(self.raw, end.raw) }
     }
 }
 
@@ -632,6 +762,7 @@ impl Drop for CudaEvent {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.raw` is owned exclusively by `self` and destroyed once here.
             unsafe {
                 let _ = cudaEventDestroy(self.raw);
             }
@@ -647,7 +778,9 @@ pub struct DeviceBuffer {
     device: i32,
 }
 
+// SAFETY: `DeviceBuffer` exclusively owns an opaque CUDA device pointer safe to transfer across threads.
 unsafe impl Send for DeviceBuffer {}
+// SAFETY: Immutable metadata/address queries on `DeviceBuffer` do not race on host memory.
 unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
@@ -682,6 +815,7 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if self.ptr != 0 {
             let _guard = OnCard::new(self.device, true);
+            // SAFETY: `self.ptr` was allocated via `cudaMalloc`, is non-zero, and freed once here.
             unsafe {
                 let _ = cudaFree(self.ptr as *mut c_void);
             }
@@ -696,7 +830,9 @@ pub struct PinnedBuffer {
     len: usize,
 }
 
+// SAFETY: `PinnedBuffer` exclusively owns a page-locked host allocation safe to transfer across threads.
 unsafe impl Send for PinnedBuffer {}
+// SAFETY: `&PinnedBuffer` only exposes shared slice access (`&[u8]`) synchronized by Rust borrowing rules.
 unsafe impl Sync for PinnedBuffer {}
 
 impl PinnedBuffer {
@@ -725,6 +861,7 @@ impl PinnedBuffer {
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: `self.ptr` points to a valid `self.len`-byte allocation alive for `&self`.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -733,6 +870,7 @@ impl PinnedBuffer {
         if self.len == 0 {
             &mut []
         } else {
+            // SAFETY: `self.ptr` points to an exclusively borrowed `self.len`-byte allocation alive for `&mut self`.
             unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
@@ -741,6 +879,7 @@ impl PinnedBuffer {
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated via `cudaMallocHost`, is non-null, and freed once here.
             unsafe {
                 let _ = cudaFreeHost(self.ptr.cast());
             }
@@ -773,6 +912,7 @@ impl OnCard {
 impl Drop for OnCard {
     fn drop(&mut self) {
         if self.split {
+            // SAFETY: `self.was` is the valid CUDA device ordinal captured in `OnCard::new`.
             unsafe {
                 let _ = cudaSetDevice(self.was);
             }

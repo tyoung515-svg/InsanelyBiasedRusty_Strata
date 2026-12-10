@@ -7,7 +7,13 @@ use strata_gguf::GgufWriter;
 use strata_ple::Shards;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("strata_qwen4exp_{tag}_{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!(
+        "strata_qwen4exp_{tag}_{}_{seq}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -171,7 +177,13 @@ fn geometry_and_meta_parsing_stock_and_nextn() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, true, false, true);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::new(p.to_string_lossy()), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::new(p.to_string_lossy()),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(false);
     model.load_geometry(&mut core).unwrap();
 
@@ -249,7 +261,13 @@ fn geometry_validation_rejects_invalid_configs() {
     w.write_to_file(&p_loop_ple).unwrap();
 
     let shards = Shards::open(&p_loop_ple).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(true);
     let err = model.load_geometry(&mut core).unwrap_err();
     assert!(
@@ -284,7 +302,13 @@ fn geometry_validation_rejects_invalid_configs() {
     w2.write_to_file(&p_var_ratio).unwrap();
 
     let shards2 = Shards::open(&p_var_ratio).unwrap();
-    let mut core2 = EngineCore::new(shards2, None, EngineOptions::default(), 0);
+    let mut core2 = EngineCore::new(
+        shards2,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model2 = Qwen4Exp::new(false);
     let err2 = model2.load_geometry(&mut core2).unwrap_err();
     assert!(
@@ -302,7 +326,13 @@ fn ple_ngram_hashing_and_row_gather_parity() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, true, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::new(p.to_string_lossy()), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::new(p.to_string_lossy()),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     // Attach an image at row 3 (2x1 patches -> replaced with ple_image_tok = 3)
     core.images.push(Image {
         at: 3,
@@ -368,7 +398,13 @@ fn route_softmax_topk_tie_breaking_and_floor() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, false, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     let mut model = Qwen4Exp::new(false);
     model.load_geometry(&mut core).unwrap();
 
@@ -428,7 +464,13 @@ fn card_row_bytes_extra_bytes_and_kv_formats() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::new(p.to_string_lossy());
         opts.kv_format = fmt;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(false);
         model.load_geometry(&mut core).unwrap();
         core.hi = core.n_layer;
@@ -467,7 +509,13 @@ fn loop_schedule_per_pass_slots_and_override() {
     // 1. Default file loop count (3)
     {
         let shards = Shards::open(&p).unwrap();
-        let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+        let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         core.hi = core.n_layer;
@@ -504,7 +552,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 2;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 2);
@@ -516,7 +570,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 1;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 1);
@@ -528,7 +588,13 @@ fn loop_schedule_per_pass_slots_and_override() {
         let shards = Shards::open(&p).unwrap();
         let mut opts = EngineOptions::default();
         opts.loop_count = 9;
-        let mut core = EngineCore::new(shards, None, opts, 0);
+        let mut core = EngineCore::new(
+            shards,
+            None,
+            opts,
+            0,
+            strata_engine::kernels::verify_kernels_runtime().unwrap(),
+        );
         let mut model = Qwen4Exp::new(true);
         model.load_geometry(&mut core).unwrap();
         assert_eq!(model.loop_passes(), 3);
@@ -544,7 +610,13 @@ fn imrope_turn_of_vision_coordinates() {
     write_minimal_qwen4_gguf(&p, "qwen4exp", 4, false, false, false);
 
     let shards = Shards::open(&p).unwrap();
-    let mut core = EngineCore::new(shards, None, EngineOptions::default(), 0);
+    let mut core = EngineCore::new(
+        shards,
+        None,
+        EngineOptions::default(),
+        0,
+        strata_engine::kernels::verify_kernels_runtime().unwrap(),
+    );
     // Image 1: at=2, 6 patches (3x2 grid) -> max(nx=3, ny=2) = 3 positions consumed, skipped += 6 - 3 = 3
     core.images.push(Image {
         at: 2,
@@ -879,14 +951,31 @@ fn assert_logits_close(a: &[f32], b: &[f32], label: &str, tol: f32) {
     );
 }
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn qwen4_graph_mode_transitions_match_no_graphs() {
     use strata_engine::core::PolyEngineImpl;
     use strata_host::PolyEngine;
 
-    if strata_cuda::runtime::device_count().unwrap_or(0) <= 0 {
-        return;
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // This test specifically verifies full_cached (in_card_moe=true) <-> partial fallback
+    // (in_card_moe=false, mode=0) graph keying, which requires doorbell routing off.
+    struct RestoreBell(Option<std::ffi::OsString>);
+    impl Drop for RestoreBell {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("STRATA_QWEN4_BELL", v),
+                None => std::env::remove_var("STRATA_QWEN4_BELL"),
+            }
+        }
     }
+    let _bell_guard = RestoreBell(std::env::var_os("STRATA_QWEN4_BELL"));
+    std::env::set_var("STRATA_QWEN4_BELL", "0");
+    assert!(
+        strata_cuda::runtime::device_count().unwrap_or(0) > 0,
+        "GPU required for qwen4_graph_mode_transitions_match_no_graphs"
+    );
 
     let dir = temp_dir("graph_mode_transition");
     let model_path = dir.join("qwen4_1l.gguf");
@@ -1001,6 +1090,199 @@ fn qwen4_graph_mode_transitions_match_no_graphs() {
     eng_ref2.step(&[0, 1], &[17, 18]).unwrap();
     assert_logits_close(eng_g2.logits_of(0), eng_ref2.logits_of(0), "part->full restored step(n=2) #2 row0", 1e-4);
     assert_logits_close(eng_g2.logits_of(1), eng_ref2.logits_of(1), "part->full restored step(n=2) #2 row1", 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen4_slot_table_freshness_and_replay_e2e() {
+    use strata_engine::core::PolyEngineImpl;
+    use strata_host::PolyEngine;
+
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Tests `d_slots` partial->full invalidation & re-upload, which requires non-bell partial fallback.
+    struct RestoreBell(Option<std::ffi::OsString>);
+    impl Drop for RestoreBell {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("STRATA_QWEN4_BELL", v),
+                None => std::env::remove_var("STRATA_QWEN4_BELL"),
+            }
+        }
+    }
+    let _bell_guard = RestoreBell(std::env::var_os("STRATA_QWEN4_BELL"));
+    std::env::set_var("STRATA_QWEN4_BELL", "0");
+    assert!(
+        strata_cuda::runtime::device_count().unwrap_or(0) > 0,
+        "GPU required for qwen4_slot_table_freshness_and_replay_e2e"
+    );
+
+    let dir = temp_dir("slot_table_freshness_e2e");
+    let model_path = dir.join("qwen4_1l.gguf");
+    write_runnable_1layer_qwen4_gguf(&model_path);
+
+    let make_opts = |graphs: bool| {
+        let mut o = EngineOptions::new(model_path.to_string_lossy());
+        o.graphs = graphs;
+        o.batch = 2;
+        o.max_context = 128;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.draft = false;
+        o
+    };
+
+    let mut eng_g = PolyEngineImpl::open(make_opts(true)).unwrap();
+    let mut eng_ref = PolyEngineImpl::open(make_opts(false)).unwrap();
+    assert!(eng_g.core().layers[0].slot.iter().all(|&s| s != 0));
+
+    let read_dev_slots = |core: &EngineCore| -> Vec<u64> {
+        let ne = core.layers[0].slot.len();
+        let bytes = ne * std::mem::size_of::<u64>();
+        let mut host = vec![0u8; bytes];
+        // SAFETY: `core.slots.d_slots()` is a valid device allocation of at least `bytes` bytes
+        // and `host` has length `bytes`.
+        unsafe {
+            strata_cuda::runtime::memcpy_d2h_async_raw(
+                host.as_mut_ptr(),
+                core.slots.d_slots(),
+                bytes,
+                core.st,
+            )
+            .unwrap();
+        }
+        // SAFETY: `core.st` is the engine's live CUDA stream.
+        unsafe {
+            strata_cuda::runtime::stream_synchronize(core.st).unwrap();
+        }
+        host.chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    // 1. First full-cached step uploads layer 0 slots and records CardMoe graph with uploaded_gen.
+    eng_g.step(&[0, 1], &[1, 2]).unwrap();
+    eng_ref.step(&[0, 1], &[1, 2]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e #1 row0", 1e-4);
+    assert_logits_close(eng_g.logits_of(1), eng_ref.logits_of(1), "slot_e2e #1 row1", 1e-4);
+    let gen1 = eng_g.core().slots.uploaded_gen(0);
+    assert!(gen1 >= 1, "expected uploaded_gen >= 1 after full-cached step");
+    assert_eq!(read_dev_slots(eng_g.core()), eng_g.core().layers[0].slot);
+
+    // 2. Cache hit replay does not bump uploaded_gen and stays bit-exact.
+    eng_g.step(&[0, 1], &[3, 4]).unwrap();
+    eng_ref.step(&[0, 1], &[3, 4]).unwrap();
+    assert_eq!(eng_g.core().slots.uploaded_gen(0), gen1);
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e replay row0", 1e-4);
+    assert_logits_close(eng_g.logits_of(1), eng_ref.logits_of(1), "slot_e2e replay row1", 1e-4);
+
+    // 3. Full -> Partial -> Full transitions invalidate and re-upload cleanly.
+    let saved_g = eng_g.core().layers[0].slot[0];
+    let saved_ref = eng_ref.core().layers[0].slot[0];
+    eng_g.core_mut().layers[0].slot[0] = 0;
+    eng_ref.core_mut().layers[0].slot[0] = 0;
+    eng_g.step(&[0, 1], &[5, 6]).unwrap();
+    eng_ref.step(&[0, 1], &[5, 6]).unwrap();
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e partial row0", 1e-4);
+
+    eng_g.core_mut().layers[0].slot[0] = saved_g;
+    eng_ref.core_mut().layers[0].slot[0] = saved_ref;
+    eng_g.step(&[0, 1], &[7, 8]).unwrap();
+    eng_ref.step(&[0, 1], &[7, 8]).unwrap();
+    let gen2 = eng_g.core().slots.uploaded_gen(0);
+    assert!(gen2 > gen1, "expected fresh uploaded_gen ({gen2} > {gen1}) after partial->full");
+    assert_eq!(read_dev_slots(eng_g.core()), eng_g.core().layers[0].slot);
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e restored row0", 1e-4);
+
+    // 4. Simulate slot relocation (swap expert 0 and 1 slot addresses) while keeping full_cached=true:
+    // uploaded_gen must advance, d_slots on GPU must reflect swapped addresses, and CardMoe replay
+    // must re-capture rather than reading stale addresses.
+    eng_g.core_mut().layers[0].slot.swap(0, 1);
+    eng_ref.core_mut().layers[0].slot.swap(0, 1);
+    eng_g.step(&[0, 1], &[9, 10]).unwrap();
+    eng_ref.step(&[0, 1], &[9, 10]).unwrap();
+    let gen3 = eng_g.core().slots.uploaded_gen(0);
+    assert!(gen3 > gen2, "expected relocation uploaded_gen ({gen3} > {gen2})");
+    assert_eq!(read_dev_slots(eng_g.core()), eng_g.core().layers[0].slot);
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e swapped #1 row0", 1e-4);
+
+    eng_g.step(&[0, 1], &[11, 12]).unwrap();
+    eng_ref.step(&[0, 1], &[11, 12]).unwrap();
+    assert_eq!(eng_g.core().slots.uploaded_gen(0), gen3);
+    assert_logits_close(eng_g.logits_of(0), eng_ref.logits_of(0), "slot_e2e swapped replay row0", 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen4_step_multi_row_matches_single_eval() {
+    use strata_engine::core::PolyEngineImpl;
+    use strata_host::PolyEngine;
+
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        strata_cuda::runtime::device_count().unwrap_or(0) > 0,
+        "GPU required for qwen4_step_multi_row_matches_single_eval"
+    );
+
+    let dir = temp_dir("step_multi_row_sg");
+    let model_path = dir.join("qwen4_1l.gguf");
+    write_runnable_1layer_qwen4_gguf(&model_path);
+
+    let make_opts = |graphs: bool, batch: i32| {
+        let mut o = EngineOptions::new(model_path.to_string_lossy());
+        o.graphs = graphs;
+        o.batch = batch;
+        o.max_context = 128;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.draft = false;
+        o
+    };
+
+    // Independent single-sequence ground truth for seq0 ([1, 3]) and seq1 ([2, 4])
+    let mut ref0 = PolyEngineImpl::open(make_opts(false, 0)).unwrap();
+    let mut ref1 = PolyEngineImpl::open(make_opts(false, 0)).unwrap();
+    ref0.eval(&[1], true).unwrap();
+    let ref0_t1 = ref0.logits().to_vec();
+    ref0.eval(&[3], true).unwrap();
+    let ref0_t2 = ref0.logits().to_vec();
+
+    ref1.eval(&[2], true).unwrap();
+    let ref1_t1 = ref1.logits().to_vec();
+    ref1.eval(&[4], true).unwrap();
+    let ref1_t2 = ref1.logits().to_vec();
+
+    for graphs in [false, true] {
+        let mut eng = PolyEngineImpl::open(make_opts(graphs, 2)).unwrap();
+        eng.step(&[0, 1], &[1, 2]).unwrap();
+        assert_logits_close(
+            eng.logits_of(0),
+            &ref0_t1,
+            &format!("step(n=2, graphs={graphs}) #1 row0 vs single eval"),
+            1e-4,
+        );
+        assert_logits_close(
+            eng.logits_of(1),
+            &ref1_t1,
+            &format!("step(n=2, graphs={graphs}) #1 row1 vs single eval"),
+            1e-4,
+        );
+
+        eng.step(&[0, 1], &[3, 4]).unwrap();
+        assert_logits_close(
+            eng.logits_of(0),
+            &ref0_t2,
+            &format!("step(n=2, graphs={graphs}) #2 row0 vs single eval"),
+            1e-4,
+        );
+        assert_logits_close(
+            eng.logits_of(1),
+            &ref1_t2,
+            &format!("step(n=2, graphs={graphs}) #2 row1 vs single eval"),
+            1e-4,
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

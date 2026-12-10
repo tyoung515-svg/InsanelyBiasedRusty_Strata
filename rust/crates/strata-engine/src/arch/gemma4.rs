@@ -28,7 +28,6 @@ use crate::kernels::{
     strata_softcap, strata_store_f16, strata_store_f16_at,
 };
 
-const K_MIN_WEIGHT_SUM: f32 = 6.103515625e-5;
 const K_SCORE_FLOATS: usize = 16usize << 20;
 
 #[inline]
@@ -2188,52 +2187,30 @@ impl ArchModel for Gemma4 {
         Ok(())
     }
 
-    fn route(
-        &self,
-        core: &EngineCore,
-        il: usize,
-        logits: &[f32],
-        _token: i32,
-        ids: &mut [i32],
-        w: &mut [f32],
-        probs: &mut [f32],
-    ) {
+    fn route_model(&self, core: &EngineCore, il: usize) -> Option<crate::core::moe::RouteModel<'_>> {
         let escale = self
             .blocks
             .get(il)
             .map(|b| b.escale.as_slice())
             .unwrap_or(&[]);
-        let n_expert = core.n_expert;
-        let n_used = core.n_used;
-        let s = 1.0f32 / (core.n_embd as f32).sqrt();
-        let mut mx = logits[0] * s;
-        for &v in &logits[1..n_expert] {
-            mx = mx.max(v * s);
-        }
-        let mut all = 0.0f64;
-        for e in 0..n_expert {
-            let p = (logits[e] * s - mx).exp();
-            probs[e] = p;
-            all += p as f64;
-        }
-        let inv = (1.0f64 / all) as f32;
-        let mut sum = 0.0f32;
-        for k in 0..n_used {
-            let mut best = 0usize;
-            for e in 1..n_expert {
-                if probs[e] > probs[best] {
-                    best = e;
-                }
-            }
-            ids[k] = best as i32;
-            w[k] = probs[best] * inv;
-            sum += w[k];
-            probs[best] = -1.0;
-        }
-        let denom = sum.max(K_MIN_WEIGHT_SUM);
-        for k in 0..n_used {
-            let es = escale.get(ids[k] as usize).copied().unwrap_or(1.0);
-            w[k] = w[k] / denom * es;
+        Some(crate::core::moe::RouteModel::Gemma {
+            n_embd: core.n_embd,
+            escale,
+        })
+    }
+
+    fn route(
+        &self,
+        core: &EngineCore,
+        il: usize,
+        logits: &[f32],
+        token: i32,
+        ids: &mut [i32],
+        w: &mut [f32],
+        probs: &mut [f32],
+    ) {
+        if let Some(rm) = self.route_model(core, il) {
+            rm.eval_row(core.n_expert, core.n_used, logits, token, ids, w, probs);
         }
     }
 
