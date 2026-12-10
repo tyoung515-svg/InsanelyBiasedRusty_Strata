@@ -332,6 +332,7 @@ class TestMainEndToEndMocked(unittest.TestCase):
                 "--skip-parity",
                 "--skip-perf",
                 "--gate5-top-probs",
+                "--gate5-near-tie-nat", "0",
                 "--out-json", str(out_json),
             ]
 
@@ -406,6 +407,111 @@ class TestMainEndToEndMocked(unittest.TestCase):
             # Capture defaults without touching real runs/phase4.4 by checking parser via main([]) failure/help or inspect
             src = (ROOT / "tools" / "ab_cpp_vs_rust_engine.py").read_text(encoding="utf-8")
             self.assertIn('"runs" / "phase4.4"', src)
+
+
+class TestGate5CalibrationAndPinnedCap(unittest.TestCase):
+    def test_near_tie_passes_when_gap_below_threshold_and_records_json(self):
+        base = [_make_seq(200, i) for i in range(5)]
+        rust = [_make_seq(4, 99) for _ in range(5)]
+        res = AB.evaluate_gate5_cell("4k", "mtp", base, rust, _mtp_rows([80.0] * 5), _mtp_rows([80.5] * 5))
+        self.assertFalse(res["pass"])
+        probes = [{"cell": "4k_mtp", "engine": "cpp", "prefix": 4, "logit_margin": 0.0037}]
+        AB.apply_near_tie_calibration(res, probes, near_tie_nat=0.05, base_label="cpp")
+        self.assertTrue(res["pass"])
+        self.assertTrue(res["near_tie"]["pass"])
+        self.assertEqual(res["near_tie"]["step"], 4)
+        self.assertAlmostEqual(res["near_tie"]["gap_nat"], 0.0037, places=5)
+
+    def test_near_tie_fails_when_gap_at_or_above_threshold(self):
+        base = [_make_seq(200, i) for i in range(5)]
+        rust = [_make_seq(4, 99) for _ in range(5)]
+        res = AB.evaluate_gate5_cell("4k", "no_draft", base, rust, _mtp_rows([None] * 5), _mtp_rows([None] * 5))
+        probes = [{"cell": "4k_no_draft", "engine": "cpp", "prefix": 4, "logit_margin": 0.08}]
+        AB.apply_near_tie_calibration(res, probes, near_tie_nat=0.05, base_label="cpp")
+        self.assertFalse(res["pass"])
+        self.assertFalse(res["near_tie"]["pass"])
+        self.assertEqual(res["near_tie"]["step"], 4)
+        self.assertAlmostEqual(res["near_tie"]["gap_nat"], 0.08, places=5)
+
+    def test_near_tie_still_fails_when_mtp_acceptance_fails(self):
+        base = [_make_seq(200, i) for i in range(5)]
+        rust = [_make_seq(4, 99) for _ in range(5)]
+        res = AB.evaluate_gate5_cell("4k", "mtp", base, rust, _mtp_rows([80.0] * 5), _mtp_rows([70.0] * 5))
+        probes = [{"cell": "4k_mtp", "engine": "cpp", "prefix": 4, "logit_margin": 0.0037}]
+        AB.apply_near_tie_calibration(res, probes, near_tie_nat=0.05, base_label="cpp")
+        self.assertTrue(res["near_tie"]["pass"])
+        self.assertFalse(res["rules"]["mtp_acc_ok"])
+        self.assertFalse(res["pass"])
+
+    def test_pinned_vram_cap_plumbing_default_and_disabled(self):
+        seen_envs: list[dict[str, str]] = []
+
+        class FakeTok:
+            @classmethod
+            def from_gguf(cls, _path):
+                return cls()
+
+        def fake_build_prompt(_tk, _depth, out_path):
+            Path(out_path).write_text("1,2,3\n", encoding="utf-8")
+
+        def fake_verify_banner(_bin, exp_eng):
+            return f"strata-poly engine={exp_eng} version=test"
+
+        def fake_run_engine_with_stderr(bin_path, exp_eng, cmd_args, env_extra=None):
+            seen_envs.append(dict(env_extra or {}))
+            toks = _make_seq(256, 0, total=256)
+            rec = {
+                "engine": exp_eng,
+                "startup_engine": exp_eng,
+                "cached_experts": 6302,
+                "total_experts": 10240,
+                "vram_free_mib": 479,
+                "prompt_tokens": 1024,
+                "pp_tps": 3000.0,
+                "ttft_ms": 341.3,
+                "gen_tokens": 256,
+                "dec_tps": 140.0,
+                "vram_pct": 91.0,
+                "cpu_ms_tok": 0.0,
+                "route_ms_tok": 0.2,
+                "swaps": 100,
+                "acc_ok": 80,
+                "acc_tot": 100,
+                "acc_pct": 80.0 if "--no-draft" not in cmd_args else None,
+                "wall_s": 1.0,
+                "env_overrides": dict(env_extra or {}),
+            }
+            return rec, ",".join(str(t) for t in toks), f"strata-poly: engine={exp_eng}\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            out_pinned = Path(td) / "pinned.json"
+            with (
+                mock.patch.object(AB.B.Tokenizer, "from_gguf", FakeTok.from_gguf),
+                mock.patch.object(AB.B, "build_real_prompt", fake_build_prompt),
+                mock.patch.object(AB, "verify_version_banner", fake_verify_banner),
+                mock.patch.object(AB, "run_engine_with_stderr", fake_run_engine_with_stderr),
+                mock.patch.object(AB, "query_gpu_telemetry", return_value=None),
+            ):
+                rc = AB.main(["--depths", "1k", "--reps", "2", "--warmup", "0", "--skip-parity", "--out-json", str(out_pinned)])
+            self.assertEqual(rc, 0)
+            data = json.loads(out_pinned.read_text(encoding="utf-8"))
+            self.assertEqual(data["vram_cap_mib"], AB.DEFAULT_VRAM_CAP_MIB)
+            self.assertTrue(all(e.get("STRATA_VRAM_CAP_MIB") == str(AB.DEFAULT_VRAM_CAP_MIB) for e in seen_envs))
+
+            seen_envs.clear()
+            out_uncapped = Path(td) / "uncapped.json"
+            with (
+                mock.patch.object(AB.B.Tokenizer, "from_gguf", FakeTok.from_gguf),
+                mock.patch.object(AB.B, "build_real_prompt", fake_build_prompt),
+                mock.patch.object(AB, "verify_version_banner", fake_verify_banner),
+                mock.patch.object(AB, "run_engine_with_stderr", fake_run_engine_with_stderr),
+                mock.patch.object(AB, "query_gpu_telemetry", return_value=None),
+            ):
+                rc2 = AB.main(["--depths", "1k", "--reps", "2", "--warmup", "0", "--skip-parity", "--vram-cap-mib", "0", "--out-json", str(out_uncapped)])
+            self.assertEqual(rc2, 0)
+            data2 = json.loads(out_uncapped.read_text(encoding="utf-8"))
+            self.assertIsNone(data2["vram_cap_mib"])
+            self.assertTrue(all("STRATA_VRAM_CAP_MIB" not in e for e in seen_envs))
 
 
 if __name__ == "__main__":

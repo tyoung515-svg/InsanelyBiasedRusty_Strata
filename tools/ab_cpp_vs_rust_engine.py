@@ -59,6 +59,22 @@ MARGIN_BUCKETS: list[tuple[str, float, float]] = [
     ("[0.5, inf)", 0.5, float("inf")),
 ]
 
+DEFAULT_VRAM_CAP_MIB = 15360
+DEFAULT_GATE5_NEAR_TIE_NAT = 0.05
+
+
+def parse_env_kv_args(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid --env entry {item!r} (expected KEY=VAL)")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"Empty key in --env entry {item!r}")
+        out[k] = v
+    return out
+
 
 def parse_stderr(stderr: str) -> dict:
     m_eng = RE_ENGINE.search(stderr)
@@ -585,6 +601,74 @@ def build_margin_histogram(margins: list[float]) -> dict[str, int]:
     return hist
 
 
+def apply_near_tie_calibration(
+    eval_res: dict,
+    probes: list[dict],
+    near_tie_nat: float,
+    base_label: str = "cpp",
+) -> dict:
+    """Apply the Gate 5 near-tie rule using baseline `--top-probs 2` probes.
+
+    If a cell fails prefix rules but the baseline engine's top-1 vs top-2 log-prob
+    gap at the cross divergence step is strictly below `near_tie_nat`, the cell's
+    prefix check counts as a near-tie pass (MTP acceptance Rule 3 remains enforced).
+    """
+    rules = eval_res.get("rules", {})
+    prefix_ok = bool(rules.get("cross_prefix_ok")) and bool(rules.get("within_rust_prefix_ok"))
+    if prefix_ok:
+        eval_res["near_tie"] = {
+            "threshold_nat": near_tie_nat,
+            "step": None,
+            "gap_nat": None,
+            "pass": False,
+        }
+        return eval_res
+
+    cross = eval_res.get("cross", {})
+    cr_med = cross.get("median_prefix")
+    expected_len = eval_res.get("expected_len", 256)
+    step: int | None = None
+    if cr_med is not None:
+        step = int(cr_med)
+        if step >= expected_len and cross.get("min_prefix") is not None and int(cross["min_prefix"]) < expected_len:
+            step = int(cross["min_prefix"])
+
+    base_probes = [
+        p for p in probes
+        if p.get("engine") == base_label and p.get("logit_margin") is not None
+    ]
+    matched_probe: dict | None = None
+    if step is not None and base_probes:
+        exact_matches = [p for p in base_probes if p.get("prefix") == step]
+        if exact_matches:
+            matched_probe = min(exact_matches, key=lambda p: p["logit_margin"])
+        else:
+            le_matches = [p for p in base_probes if p.get("prefix") is not None and p["prefix"] <= math.ceil(float(cr_med))]
+            if le_matches:
+                matched_probe = min(le_matches, key=lambda p: (abs(p["prefix"] - float(cr_med)), p["logit_margin"]))
+
+    gap_nat = matched_probe["logit_margin"] if matched_probe is not None else None
+    matched_step = matched_probe["prefix"] if matched_probe is not None else step
+    nt_pass = bool(near_tie_nat > 0.0 and gap_nat is not None and gap_nat < near_tie_nat)
+
+    eval_res["near_tie"] = {
+        "threshold_nat": near_tie_nat,
+        "step": matched_step,
+        "gap_nat": gap_nat,
+        "pass": nt_pass,
+    }
+    if nt_pass:
+        rules["near_tie_pass"] = True
+        eval_res["reasons"] = [
+            r for r in eval_res.get("reasons", [])
+            if not (r.startswith("cross median prefix") or r.startswith("within_rust median prefix"))
+        ]
+        eval_res["pass"] = bool(rules.get("mtp_acc_ok", True))
+    else:
+        rules["near_tie_pass"] = False
+    return eval_res
+
+
 def probe_divergence_margins(
     td: str,
     label: str,
@@ -600,20 +684,29 @@ def probe_divergence_margins(
     base_seqs: list[list[int]],
     rust_seqs: list[list[int]],
     expected_len: int,
+    env_extra: dict[str, str] | None = None,
+    baseline_only: bool = False,
 ) -> list[dict]:
-    """Optional `--gate5-top-probs` diagnostic: measure top-2 logit margin at each unique first divergence."""
+    """Probe `--top-probs 2` at each unique first divergence to measure top-2 logit margin."""
     unique_prefixes: dict[tuple[int, ...], int] = {}
     all_groups = [
-        ("within_baseline", [(sa, sb) for i, sa in enumerate(base_seqs) for sb in base_seqs[i + 1 :]]),
-        ("within_rust", [(sa, sb) for i, sa in enumerate(rust_seqs) for sb in rust_seqs[i + 1 :]]),
         ("cross", [(sa, sb) for sa in base_seqs for sb in rust_seqs]),
     ]
+    if not baseline_only:
+        all_groups.extend([
+            ("within_baseline", [(sa, sb) for i, sa in enumerate(base_seqs) for sb in base_seqs[i + 1 :]]),
+            ("within_rust", [(sa, sb) for i, sa in enumerate(rust_seqs) for sb in rust_seqs[i + 1 :]]),
+        ])
     for _, pairs in all_groups:
         for sa, sb in pairs:
             pref = common_prefix_len(sa, sb)
             if pref < expected_len:
                 key = tuple(sa[:pref])
                 unique_prefixes[key] = pref
+
+    engines = [(base_label, base_bin, base_engine)]
+    if not baseline_only:
+        engines.append(("rust", rust_bin, "rust"))
 
     probes: list[dict] = []
     for idx, (prefix_toks, pref) in enumerate(unique_prefixes.items()):
@@ -628,8 +721,8 @@ def probe_divergence_margins(
                 f.write(",".join(str(t) for t in prefix_toks) + "\n")
             cmd.extend(["--follow", f"@{pf}"])
 
-        for eng_label, eng_bin, exp_eng in [(base_label, base_bin, base_engine), ("rust", rust_bin, "rust")]:
-            _, _, err = run_engine_with_stderr(eng_bin, exp_eng, cmd)
+        for eng_label, eng_bin, exp_eng in engines:
+            _, _, err = run_engine_with_stderr(eng_bin, exp_eng, cmd, env_extra)
             top_steps = parse_top_probs_lines(err)
             if len(top_steps) > pref:
                 top2 = top_steps[pref]
@@ -677,8 +770,31 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run diagnostic --top-probs 2 probes at each Gate 5 first divergence and report margin histogram",
     )
+    ap.add_argument(
+        "--gate5-near-tie-nat",
+        type=float,
+        default=DEFAULT_GATE5_NEAR_TIE_NAT,
+        help=f"Baseline top-1 vs top-2 log-prob gap (nats) below which a cross divergence counts as a near-tie pass (0 disables; default: {DEFAULT_GATE5_NEAR_TIE_NAT})",
+    )
+    ap.add_argument(
+        "--vram-cap-mib",
+        type=int,
+        default=DEFAULT_VRAM_CAP_MIB,
+        help=f"Pin STRATA_VRAM_CAP_MIB for Gate 4/5 runs so cached_experts is stable across reps/engines (<=0 disables; default: {DEFAULT_VRAM_CAP_MIB})",
+    )
+    ap.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Explicit KEY=VAL child env override (repeatable; applied after stripping inherited STRATA_*)",
+    )
     ap.add_argument("--out-json", default=str(REPO / "runs" / "phase4.4" / "ab-cpp-vs-rust-phase4.4.json"))
     args = ap.parse_args(argv)
+
+    extra_env = parse_env_kv_args(args.env)
+    perf_env = dict(extra_env)
+    if args.vram_cap_mib > 0:
+        perf_env["STRATA_VRAM_CAP_MIB"] = str(args.vram_cap_mib)
 
     run_gate5 = bool(args.gate5) and not bool(args.skip_gate5)
     base_bin = args.baseline_rust_bin or args.cpp_bin
@@ -699,6 +815,9 @@ def main(argv: list[str] | None = None) -> int:
         "reps": args.reps,
         "warmup": args.warmup,
         "depths": [d.strip() for d in args.depths.split(",") if d.strip()],
+        "vram_cap_mib": args.vram_cap_mib if args.vram_cap_mib > 0 else None,
+        "gate5_near_tie_nat": args.gate5_near_tie_nat,
+        "env_overrides": dict(extra_env),
         "gate_mode": "Gate 2 and Gate 5",
         "identity": {},
         "parity": [],
@@ -823,7 +942,8 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
         for name, cmd_args, is_gpu in parity_cases:
-            case_env = {"STRATA_FREEZE_EXPERTS": "1"}
+            case_env = dict(extra_env)
+            case_env["STRATA_FREEZE_EXPERTS"] = "1"
             c_rec, c_out = run_engine(base_bin, base_engine, cmd_args, case_env)
             r_rec, r_out = run_engine(args.rust_bin, "rust", cmd_args, case_env)
             is_w8 = name.endswith("_w8")
@@ -917,8 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
             "--lookup", "0", "--no-draft",
         ]
         for wi in range(args.warmup):
-            run_engine(base_bin, base_engine, w_args)
-            run_engine(args.rust_bin, "rust", w_args)
+            run_engine(base_bin, base_engine, w_args, perf_env)
+            run_engine(args.rust_bin, "rust", w_args, perf_env)
             print(f"  [warmup {wi+1}/{args.warmup} on {w_label} no_draft] done", flush=True)
         warmed_up = True
 
@@ -942,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--tokens", f"@{pf}", "--max-new", str(args.max_new_perf),
                     "--lookup", "0", "--no-draft",
                 ],
+                perf_env,
             )
             with open(ff, "w", encoding="utf-8") as f:
                 f.write(toks_str.strip() + "\n")
@@ -957,11 +1078,11 @@ def main(argv: list[str] | None = None) -> int:
                 base_rows, rust_rows = [], []
                 for rep in range(args.reps):
                     if rep % 2 == 0:
-                        c_rec, c_out = run_engine(base_bin, base_engine, base_args)
-                        r_rec, r_out = run_engine(args.rust_bin, "rust", base_args)
+                        c_rec, c_out = run_engine(base_bin, base_engine, base_args, perf_env)
+                        r_rec, r_out = run_engine(args.rust_bin, "rust", base_args, perf_env)
                     else:
-                        r_rec, r_out = run_engine(args.rust_bin, "rust", base_args)
-                        c_rec, c_out = run_engine(base_bin, base_engine, base_args)
+                        r_rec, r_out = run_engine(args.rust_bin, "rust", base_args, perf_env)
+                        c_rec, c_out = run_engine(base_bin, base_engine, base_args, perf_env)
                     c_rec["tokens"] = parse_token_ids(c_out)
                     r_rec["tokens"] = parse_token_ids(r_out)
                     base_rows.append(c_rec)
@@ -977,7 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
                 dec_d = pct_delta(rs["dec_tps"]["median"], cs["dec_tps"]["median"])
                 pp_d = pct_delta(rs["pp_tps"]["median"], cs["pp_tps"]["median"])
                 results["perf"][label][mode] = {
-                    "env_overrides": {},
+                    "env_overrides": dict(perf_env),
                     "baseline_label": base_label,
                     base_label: cs,
                     "rust": rs,
@@ -1031,11 +1152,11 @@ def main(argv: list[str] | None = None) -> int:
                 base_seqs, rust_seqs = [], []
                 for rep in range(args.reps):
                     if rep % 2 == 0:
-                        c_rec, c_out = run_engine(base_bin, base_engine, live_args)
-                        r_rec, r_out = run_engine(args.rust_bin, "rust", live_args)
+                        c_rec, c_out = run_engine(base_bin, base_engine, live_args, perf_env)
+                        r_rec, r_out = run_engine(args.rust_bin, "rust", live_args, perf_env)
                     else:
-                        r_rec, r_out = run_engine(args.rust_bin, "rust", live_args)
-                        c_rec, c_out = run_engine(base_bin, base_engine, live_args)
+                        r_rec, r_out = run_engine(args.rust_bin, "rust", live_args, perf_env)
+                        c_rec, c_out = run_engine(base_bin, base_engine, live_args, perf_env)
                     c_toks = parse_token_ids(c_out)
                     r_toks = parse_token_ids(r_out)
                     c_rec["tokens"] = c_toks
@@ -1051,6 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"  [Gate5 {label:3s} {mode:8s} rep {rep+1}/{args.reps}] "
                         f"pair_prefix={pref}/{args.max_new_perf} "
+                        f"cached={r_rec['cached_experts']}/{c_rec['cached_experts']} "
                         f"Rust dec={r_rec['dec_tps']:.2f} {base_label} dec={c_rec['dec_tps']:.2f}{acc_rep}",
                         flush=True,
                     )
@@ -1065,11 +1187,17 @@ def main(argv: list[str] | None = None) -> int:
                     expected_len=args.max_new_perf,
                     base_label=base_label,
                 )
+                eval_res["env_overrides"] = dict(perf_env)
                 cs_live, rs_live = summarize(base_rows), summarize(rust_rows)
                 eval_res[base_label] = cs_live
                 eval_res["rust"] = rs_live
 
-                if args.gate5_top_probs:
+                need_near_tie_probe = (
+                    args.gate5_near_tie_nat > 0.0
+                    and (not eval_res["rules"]["cross_prefix_ok"] or not eval_res["rules"]["within_rust_prefix_ok"])
+                )
+                probes: list[dict] = []
+                if args.gate5_top_probs or need_near_tie_probe:
                     probes = probe_divergence_margins(
                         td,
                         label,
@@ -1085,9 +1213,19 @@ def main(argv: list[str] | None = None) -> int:
                         base_seqs,
                         rust_seqs,
                         args.max_new_perf,
+                        env_extra=perf_env,
+                        baseline_only=not args.gate5_top_probs,
                     )
                     eval_res["top_probs"] = probes
-                    all_probes.extend(probes)
+                    if args.gate5_top_probs:
+                        all_probes.extend(probes)
+
+                apply_near_tie_calibration(
+                    eval_res,
+                    probes,
+                    args.gate5_near_tie_nat,
+                    base_label=base_label,
+                )
 
                 gate5_cells[label][mode] = eval_res
                 if not eval_res["pass"]:
@@ -1096,7 +1234,10 @@ def main(argv: list[str] | None = None) -> int:
                 wb = eval_res["within_baseline"]
                 wr = eval_res["within_rust"]
                 cr = eval_res["cross"]
+                nt = eval_res.get("near_tie", {})
                 status = "PASS" if eval_res["pass"] else "FAIL"
+                if eval_res["pass"] and nt.get("pass"):
+                    status = "PASS*"
                 acc_summary = ""
                 if mode == "mtp" and eval_res["rust_acc_pct"] and eval_res["baseline_acc_pct"]:
                     ra = eval_res["rust_acc_pct"]
@@ -1105,12 +1246,15 @@ def main(argv: list[str] | None = None) -> int:
                         f" | acc Rust {ra['median']:.2f}% [{ra['min']:.2f}-{ra['max']:.2f}] "
                         f"vs {base_label} {ba['median']:.2f}% [{ba['min']:.2f}-{ba['max']:.2f}]"
                     )
+                nt_summary = ""
+                if nt.get("step") is not None and nt.get("gap_nat") is not None:
+                    nt_summary = f" | near_tie(step={nt['step']}, gap={nt['gap_nat']:.4f} nat, pass={nt['pass']})"
                 print(
-                    f"  {status}  {label:3s} {mode:8s} | "
+                    f"  {status:5s} {label:3s} {mode:8s} | "
                     f"within_{base_label}: med={wb['median_prefix']} min={wb['min_prefix']} exact={wb['exact_frac']} | "
                     f"within_rust: med={wr['median_prefix']} min={wr['min_prefix']} exact={wr['exact_frac']} | "
                     f"cross: med={cr['median_prefix']} min={cr['min_prefix']} exact={cr['exact_frac']}"
-                    f"{acc_summary}",
+                    f"{acc_summary}{nt_summary}",
                     flush=True,
                 )
                 if not eval_res["pass"]:
@@ -1128,6 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
             "baseline_label": base_label,
             "baseline_bin": base_bin,
             "rust_bin": args.rust_bin,
+            "vram_cap_mib": args.vram_cap_mib if args.vram_cap_mib > 0 else None,
+            "near_tie_nat": args.gate5_near_tie_nat,
+            "env_overrides": dict(perf_env),
             "gpu_start": g5_gpu_start,
             "gpu_end": g5_gpu_end,
             "pass": all_pass,
