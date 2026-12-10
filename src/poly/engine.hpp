@@ -799,6 +799,7 @@ protected:
     bool stage_lent_ = false;                     ///< the expert cache has lent the staging buffer VRAM (widen_stage())
     Mapped prompt_map_;                           ///< VMM backing for prompt-only buffers lent to expert cache during decode
     size_t prompt_bytes_ = 0;
+    size_t mq_bytes_ = 0, mq2_bytes_ = 0, mqx_bytes_ = 0;
     bool prompt_lends_ = false, prompt_lent_ = false;
     bool two_scratch_ = false, prompt_scratch_ = false;
     float *scratch_few_ = nullptr, *scratch_batch_ = nullptr;

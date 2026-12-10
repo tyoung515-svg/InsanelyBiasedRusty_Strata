@@ -1786,6 +1786,9 @@ void Engine::take_prompt() {
         budget_ -= std::min(budget_, want);
     }
     vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
+    if (mq_ && mq_bytes_) zero_vram(mq_, mq_bytes_);
+    if (mq2_ && mq2_bytes_) zero_vram(mq2_, mq2_bytes_);
+    if (mqx_ && mqx_bytes_) zero_vram(mqx_, mqx_bytes_);
     prompt_lent_ = false;
     if (two_scratch_) use_scratch(true);
 }
@@ -2366,6 +2369,12 @@ void Engine::alloc() {
         mq_ = pbase + at[3];
         mq2_ = pbase + at[4];
         mqx_ = pbase + at[5];
+        mq_bytes_ = sizes[3];
+        mq2_bytes_ = sizes[4];
+        mqx_bytes_ = sizes[5];
+        if (mq_ && mq_bytes_) zero_vram(mq_, mq_bytes_);
+        if (mq2_ && mq2_bytes_) zero_vram(mq2_, mq2_bytes_);
+        if (mqx_ && mqx_bytes_) zero_vram(mqx_, mqx_bytes_);
         if (two_scratch_) {
             scratch_batch_ = (float*) (pbase + at[6]);
             use_scratch(false);

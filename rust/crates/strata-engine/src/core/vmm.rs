@@ -296,6 +296,15 @@ fn take_prompt_inner(core: &mut EngineCore, model: Option<&mut dyn ArchModel>) -
         usize::MAX,
         "a prompt's buffers",
     )?;
+    if core.mq != 0 && core.mq_bytes > 0 {
+        core.zero_vram(core.mq, core.mq_bytes)?;
+    }
+    if core.mq2 != 0 && core.mq2_bytes > 0 {
+        core.zero_vram(core.mq2, core.mq2_bytes)?;
+    }
+    if core.mqx != 0 && core.mqx_bytes > 0 {
+        core.zero_vram(core.mqx, core.mqx_bytes)?;
+    }
     core.prompt_lent = false;
     if core.two_scratch {
         if let Some(m) = model {

@@ -973,6 +973,9 @@ pub struct EngineCore {
     pub stage_lent: bool,
     pub prompt_map: MappedVmm,
     pub prompt_bytes: usize,
+    pub mq_bytes: usize,
+    pub mq2_bytes: usize,
+    pub mqx_bytes: usize,
     pub prompt_lends: bool,
     pub prompt_lent: bool,
     pub two_scratch: bool,
@@ -1277,6 +1280,9 @@ impl EngineCore {
             stage_lent: false,
             prompt_map: MappedVmm::new(device, 0),
             prompt_bytes: 0,
+            mq_bytes: 0,
+            mq2_bytes: 0,
+            mqx_bytes: 0,
             prompt_lends: false,
             prompt_lent: false,
             two_scratch: false,
@@ -2092,6 +2098,18 @@ impl EngineCore {
             self.mq = pbase + at[3] as u64;
             self.mq2 = pbase + at[4] as u64;
             self.mqx = pbase + at[5] as u64;
+            self.mq_bytes = sizes[3];
+            self.mq2_bytes = sizes[4];
+            self.mqx_bytes = sizes[5];
+            if self.mq != 0 && self.mq_bytes > 0 {
+                self.zero_vram(self.mq, self.mq_bytes)?;
+            }
+            if self.mq2 != 0 && self.mq2_bytes > 0 {
+                self.zero_vram(self.mq2, self.mq2_bytes)?;
+            }
+            if self.mqx != 0 && self.mqx_bytes > 0 {
+                self.zero_vram(self.mqx, self.mqx_bytes)?;
+            }
             if self.two_scratch {
                 self.scratch_batch = pbase + at[6] as u64;
                 vmm::use_scratch(self, model, false);
