@@ -4740,6 +4740,7 @@ impl ArchModel for Qwen4Exp {
     fn shift_rows(&mut self, core: &mut EngineCore, by: isize) {
         core.shift_rows(by);
         self.inj_ffn = shift_f32(self.inj_ffn, by * (self.hc as isize));
+        self.sg = shift_f32(self.sg, by);
         self.d_ple_emb = shift_f32(self.d_ple_emb, by * (core.n_embd as isize));
         if self.has_loop() {
             let core_stride = ((self.core_end - self.core_start) * core.n_embd) as isize;

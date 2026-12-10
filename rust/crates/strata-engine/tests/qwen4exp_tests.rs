@@ -1188,3 +1188,76 @@ fn qwen4_slot_table_freshness_and_replay_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qwen4_step_multi_row_matches_single_eval() {
+    use strata_engine::core::PolyEngineImpl;
+    use strata_host::PolyEngine;
+
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        strata_cuda::runtime::device_count().unwrap_or(0) > 0,
+        "GPU required for qwen4_step_multi_row_matches_single_eval"
+    );
+
+    let dir = temp_dir("step_multi_row_sg");
+    let model_path = dir.join("qwen4_1l.gguf");
+    write_runnable_1layer_qwen4_gguf(&model_path);
+
+    let make_opts = |graphs: bool, batch: i32| {
+        let mut o = EngineOptions::new(model_path.to_string_lossy());
+        o.graphs = graphs;
+        o.batch = batch;
+        o.max_context = 128;
+        o.gpu_experts = true;
+        o.freeze_experts = true;
+        o.draft = false;
+        o
+    };
+
+    // Independent single-sequence ground truth for seq0 ([1, 3]) and seq1 ([2, 4])
+    let mut ref0 = PolyEngineImpl::open(make_opts(false, 0)).unwrap();
+    let mut ref1 = PolyEngineImpl::open(make_opts(false, 0)).unwrap();
+    ref0.eval(&[1], true).unwrap();
+    let ref0_t1 = ref0.logits().to_vec();
+    ref0.eval(&[3], true).unwrap();
+    let ref0_t2 = ref0.logits().to_vec();
+
+    ref1.eval(&[2], true).unwrap();
+    let ref1_t1 = ref1.logits().to_vec();
+    ref1.eval(&[4], true).unwrap();
+    let ref1_t2 = ref1.logits().to_vec();
+
+    for graphs in [false, true] {
+        let mut eng = PolyEngineImpl::open(make_opts(graphs, 2)).unwrap();
+        eng.step(&[0, 1], &[1, 2]).unwrap();
+        assert_logits_close(
+            eng.logits_of(0),
+            &ref0_t1,
+            &format!("step(n=2, graphs={graphs}) #1 row0 vs single eval"),
+            1e-4,
+        );
+        assert_logits_close(
+            eng.logits_of(1),
+            &ref1_t1,
+            &format!("step(n=2, graphs={graphs}) #1 row1 vs single eval"),
+            1e-4,
+        );
+
+        eng.step(&[0, 1], &[3, 4]).unwrap();
+        assert_logits_close(
+            eng.logits_of(0),
+            &ref0_t2,
+            &format!("step(n=2, graphs={graphs}) #2 row0 vs single eval"),
+            1e-4,
+        );
+        assert_logits_close(
+            eng.logits_of(1),
+            &ref1_t2,
+            &format!("step(n=2, graphs={graphs}) #2 row1 vs single eval"),
+            1e-4,
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

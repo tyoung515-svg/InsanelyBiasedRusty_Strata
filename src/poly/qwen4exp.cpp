@@ -1490,6 +1490,7 @@ void Qwen4Exp::layer_tail(Layer& L, int, int n) {
 void Qwen4Exp::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     inj_ffn_ += by * hc_;
+    if (sg_) sg_ += by;
     if (d_ple_emb_) d_ple_emb_ += by * n_embd_;
     if (has_loop()) {
         const ptrdiff_t core_stride = static_cast<ptrdiff_t>(core_end_ - core_start_) * n_embd_;
