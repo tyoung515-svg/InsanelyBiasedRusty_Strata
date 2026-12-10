@@ -749,236 +749,6 @@ impl EngineCore {
     fn in_resize_picks(&mut self) {}
 }
 
-fn msvc_insertion_sort<T: Copy, F: Fn(&T, &T) -> bool>(s: &mut [T], lt: &F) {
-    if s.len() <= 1 {
-        return;
-    }
-    for mid in 1..s.len() {
-        let val = s[mid];
-        if lt(&val, &s[0]) {
-            s.copy_within(0..mid, 1);
-            s[0] = val;
-        } else {
-            let mut hole = mid;
-            while lt(&val, &s[hole - 1]) {
-                s[hole] = s[hole - 1];
-                hole -= 1;
-            }
-            s[hole] = val;
-        }
-    }
-}
-
-#[inline]
-fn msvc_med3<T, F: Fn(&T, &T) -> bool>(s: &mut [T], a: usize, b: usize, c: usize, lt: &F) {
-    if lt(&s[b], &s[a]) {
-        s.swap(b, a);
-    }
-    if lt(&s[c], &s[b]) {
-        s.swap(c, b);
-        if lt(&s[b], &s[a]) {
-            s.swap(b, a);
-        }
-    }
-}
-
-fn msvc_guess_median<T, F: Fn(&T, &T) -> bool>(
-    s: &mut [T],
-    first: usize,
-    mid: usize,
-    last_incl: usize,
-    lt: &F,
-) {
-    let count = last_incl - first;
-    if count > 40 {
-        let step = (count + 1) >> 3;
-        let two_step = step << 1;
-        msvc_med3(s, first, first + step, first + two_step, lt);
-        msvc_med3(s, mid - step, mid, mid + step, lt);
-        msvc_med3(s, last_incl - two_step, last_incl - step, last_incl, lt);
-        msvc_med3(s, first + step, mid, last_incl - step, lt);
-    } else {
-        msvc_med3(s, first, mid, last_incl, lt);
-    }
-}
-
-fn msvc_partition<T, F: Fn(&T, &T) -> bool>(
-    s: &mut [T],
-    first: usize,
-    last: usize,
-    lt: &F,
-) -> (usize, usize) {
-    let mid = first + ((last - first) >> 1);
-    msvc_guess_median(s, first, mid, last - 1, lt);
-    let mut pfirst = mid;
-    let mut plast = pfirst + 1;
-
-    while first < pfirst && !lt(&s[pfirst - 1], &s[pfirst]) && !lt(&s[pfirst], &s[pfirst - 1]) {
-        pfirst -= 1;
-    }
-    while plast < last && !lt(&s[plast], &s[pfirst]) && !lt(&s[pfirst], &s[plast]) {
-        plast += 1;
-    }
-
-    let mut gfirst = plast;
-    let mut glast = pfirst;
-
-    loop {
-        while gfirst < last {
-            if lt(&s[pfirst], &s[gfirst]) {
-                gfirst += 1;
-                continue;
-            } else if lt(&s[gfirst], &s[pfirst]) {
-                break;
-            } else if plast != gfirst {
-                s.swap(plast, gfirst);
-                plast += 1;
-                gfirst += 1;
-            } else {
-                plast += 1;
-                gfirst += 1;
-            }
-        }
-
-        while first < glast {
-            let glast_prev = glast - 1;
-            if lt(&s[glast_prev], &s[pfirst]) {
-                glast -= 1;
-                continue;
-            } else if lt(&s[pfirst], &s[glast_prev]) {
-                break;
-            } else {
-                pfirst -= 1;
-                if pfirst != glast_prev {
-                    s.swap(pfirst, glast_prev);
-                }
-                glast -= 1;
-            }
-        }
-
-        if glast == first && gfirst == last {
-            return (pfirst, plast);
-        }
-
-        if glast == first {
-            if plast != gfirst {
-                s.swap(pfirst, plast);
-            }
-            plast += 1;
-            s.swap(pfirst, gfirst);
-            pfirst += 1;
-            gfirst += 1;
-        } else if gfirst == last {
-            glast -= 1;
-            pfirst -= 1;
-            if glast != pfirst {
-                s.swap(glast, pfirst);
-            }
-            plast -= 1;
-            s.swap(pfirst, plast);
-        } else {
-            glast -= 1;
-            s.swap(gfirst, glast);
-            gfirst += 1;
-        }
-    }
-}
-
-fn msvc_push_heap_by_index<T: Copy, F: Fn(&T, &T) -> bool>(
-    s: &mut [T],
-    mut hole: usize,
-    top: usize,
-    val: T,
-    lt: &F,
-) {
-    while top < hole {
-        let idx = (hole - 1) >> 1;
-        if !lt(&s[idx], &val) {
-            break;
-        }
-        s[hole] = s[idx];
-        hole = idx;
-    }
-    s[hole] = val;
-}
-
-fn msvc_pop_heap_hole_by_index<T: Copy, F: Fn(&T, &T) -> bool>(
-    s: &mut [T],
-    mut hole: usize,
-    bottom: usize,
-    val: T,
-    lt: &F,
-) {
-    let top = hole;
-    let mut idx = hole;
-    let max_non_leaf = (bottom - 1) >> 1;
-    while idx < max_non_leaf {
-        idx = 2 * idx + 2;
-        if lt(&s[idx], &s[idx - 1]) {
-            idx -= 1;
-        }
-        s[hole] = s[idx];
-        hole = idx;
-    }
-    if idx == max_non_leaf && bottom.is_multiple_of(2) {
-        s[hole] = s[bottom - 1];
-        hole = bottom - 1;
-    }
-    msvc_push_heap_by_index(s, hole, top, val, lt);
-}
-
-fn msvc_heap_sort<T: Copy, F: Fn(&T, &T) -> bool>(s: &mut [T], lt: &F) {
-    let bottom = s.len();
-    for hole in (0..(bottom >> 1)).rev() {
-        let val = s[hole];
-        msvc_pop_heap_hole_by_index(s, hole, bottom, val, lt);
-    }
-    for end in (2..=bottom).rev() {
-        let val = s[end - 1];
-        s[end - 1] = s[0];
-        msvc_pop_heap_hole_by_index(s, 0, end - 1, val, lt);
-    }
-}
-
-fn msvc_sort_range<T: Copy, F: Fn(&T, &T) -> bool>(
-    s: &mut [T],
-    mut first: usize,
-    mut last: usize,
-    mut ideal: usize,
-    lt: &F,
-) {
-    const ISORT_MAX: usize = 32;
-    loop {
-        if last - first <= ISORT_MAX {
-            msvc_insertion_sort(&mut s[first..last], lt);
-            return;
-        }
-        if ideal == 0 {
-            msvc_heap_sort(&mut s[first..last], lt);
-            return;
-        }
-        let (mid_first, mid_second) = msvc_partition(s, first, last, lt);
-        ideal = (ideal >> 1) + (ideal >> 2);
-        if mid_first - first < last - mid_second {
-            msvc_sort_range(s, first, mid_first, ideal, lt);
-            first = mid_second;
-        } else {
-            msvc_sort_range(s, mid_second, last, ideal, lt);
-            last = mid_first;
-        }
-    }
-}
-
-/// Exact replica of MSVC STL `std::sort` (`_Sort_unchecked`) used by `Engine::shrink_cache`
-/// (`src/poly/engine.cpp:998-999`), where `Held` ties on `(keep_full, recent, prior)` rely on
-/// C++ `std::sort` partition order rather than `std::stable_sort`.
-fn cpp_std_sort_by<T: Copy, F: Fn(&T, &T) -> bool>(s: &mut [T], lt: F) {
-    if s.len() > 1 {
-        let len = s.len();
-        msvc_sort_range(s, 0, len, len, &lt);
-    }
-}
-
 pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     if core.freeze_experts {
         return Ok(());
@@ -1021,6 +791,8 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             e,
         }
     };
+    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold slot in the tail never
+    // trades places with an equally cold one below the cut (that would be a copy for nothing).
     let more_lt = |a: &Held, b: &Held| -> bool {
         if a.keep_full != b.keep_full {
             return a.keep_full;
@@ -1029,6 +801,20 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             a.recent > b.recent
         } else {
             a.prior > b.prior
+        }
+    };
+    // The order the two sorts below use: `more_lt`, then (il, e), lower first.  After a long prompt hundreds of
+    // cold slots tie on (keep_full, recent, prior); which of them is evicted has no meaning, but it must not
+    // depend on how a sort arranges equal elements.  The order is total, so any correct sort gives the same
+    // result, and C++ `Engine::shrink_cache` uses the identical comparator with `std::sort`.
+    let before = |a: &Held, b: &Held| -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if more_lt(a, b) {
+            Ordering::Less
+        } else if more_lt(b, a) {
+            Ordering::Greater
+        } else {
+            a.il.cmp(&b.il).then_with(|| a.e.cmp(&b.e))
         }
     };
 
@@ -1056,9 +842,9 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
         }
     }
 
-    cpp_std_sort_by(&mut past, more_lt);
+    past.sort_by(&before);
     for l in &mut low {
-        cpp_std_sort_by(l, |a, b| more_lt(b, a));
+        l.sort_by(|a, b| before(b, a));
     }
     if super::cache_trace::enabled() {
         super::cache_trace::log_line(&format!(
@@ -1568,45 +1354,5 @@ mod tests {
         read_profile(path.to_str().unwrap(), 2, 4, &mut prior);
         let _ = std::fs::remove_file(&path);
         assert_eq!(prior, vec![0, 0, 0, 15, 0, 0, 42, 0]);
-    }
-
-    #[test]
-    fn cpp_std_sort_by_orders_and_handles_ties_and_heap_fallback() {
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        struct Item {
-            pri: i64,
-            id: usize,
-        }
-
-        // Small (<= 32 insertion sort), medium (33..=40 med3), and large (> 40 Tukey ninther) with heavy ties
-        for n in [0usize, 1, 17, 32, 37, 200] {
-            let mut items: Vec<Item> = (0..n)
-                .map(|i| Item {
-                    pri: if i % 3 == 0 { 0 } else { ((i * 7) % 11) as i64 },
-                    id: i,
-                })
-                .collect();
-            cpp_std_sort_by(&mut items, |a, b| a.pri < b.pri);
-            assert_eq!(items.len(), n);
-            for w in items.windows(2) {
-                assert!(w[0].pri <= w[1].pri);
-            }
-        }
-
-        // Verify explicit heap-fallback helper (`ideal == 0`) orders strictly and preserves elements
-        let mut heap_items: Vec<Item> = (0..95)
-            .map(|i| Item {
-                pri: ((i * 31 + 17) % 19) as i64,
-                id: i,
-            })
-            .collect();
-        let n_heap = heap_items.len();
-        msvc_sort_range(&mut heap_items, 0, n_heap, 0, &|a, b| a.pri < b.pri);
-        for w in heap_items.windows(2) {
-            assert!(w[0].pri <= w[1].pri);
-        }
-        let mut ids: Vec<usize> = heap_items.iter().map(|x| x.id).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, (0..95).collect::<Vec<_>>());
     }
 }

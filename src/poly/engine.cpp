@@ -1092,9 +1092,21 @@ void Engine::shrink_cache(size_t bytes) {
         if (draft_ && il == n_layer_ && p < 1) p = 1;
         return Held{kf, recent_.empty() ? 0.f : recent_[i], p, il, e};
     };
+    // Priority only: "a is worth more than b".  Equal priority is not "more", so a cold slot in the tail never
+    // trades places with an equally cold one below the cut (that would be a copy for nothing).
     const auto more = [](const Held& a, const Held& b) {
         if (a.keep_full != b.keep_full) return a.keep_full;
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
+    };
+    // The order the two sorts below use: `more`, then (il, e), lower first.  After a long prompt hundreds of cold
+    // slots tie on (keep_full, recent, prior); which of them is evicted has no meaning, but it must not depend on
+    // how a sort happens to arrange equal elements (std::sort's tie order is unspecified and differs between
+    // MSVC STL, libstdc++ and libc++).  Making the order total makes the result the same in every STL and in
+    // the Rust port, which sorts with the same comparator.
+    const auto before = [&](const Held& a, const Held& b) {
+        if (more(a, b)) return true;
+        if (more(b, a)) return false;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
     };
     std::vector<Held> past;
     std::vector<std::vector<Held>> low((size_t) n_trade_);   // the cached ones before the cut, by slot size
@@ -1110,8 +1122,8 @@ void Engine::shrink_cache(size_t bytes) {
             else low[(size_t) L.trade].push_back(held(il, e, kf));
         }
     }
-    std::sort(past.begin(), past.end(), more);
-    for (std::vector<Held>& l : low) std::sort(l.begin(), l.end(), [&](const Held& a, const Held& b) { return more(b, a); });
+    std::sort(past.begin(), past.end(), before);
+    for (std::vector<Held>& l : low) std::sort(l.begin(), l.end(), [&](const Held& a, const Held& b) { return before(b, a); });
     if (cache_trace_enabled()) {
         cache_trace_logf("SHRINK_BEGIN pos=%lld ask=%zu cut=%zu mapped=%zu end=%zu cached=%d past=%zu",
                          (long long) pos_, bytes, cut, arena_.mapped, end, cached_, past.size());
