@@ -280,6 +280,11 @@ def validate_parity_case(
     return entry, err
 
 
+# Extra command-line arguments appended to every engine invocation (set from --engine-arg).  Information
+# probes only (for example `--cpu-share 0`); never part of the gate's own definition.
+ENGINE_EXTRA_ARGS: list[str] = []
+
+
 def run_engine_with_stderr(
     bin_path: str,
     expected_engine: str,
@@ -288,7 +293,7 @@ def run_engine_with_stderr(
 ) -> tuple[dict, str, str]:
     env, overrides = build_child_env(env_extra)
     t0 = time.perf_counter()
-    proc = subprocess.run([bin_path] + args, capture_output=True, text=True, env=env)
+    proc = subprocess.run([bin_path] + args + ENGINE_EXTRA_ARGS, capture_output=True, text=True, env=env)
     wall = time.perf_counter() - t0
     if proc.returncode != 0:
         raise RuntimeError(
@@ -788,10 +793,17 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Explicit KEY=VAL child env override (repeatable; applied after stripping inherited STRATA_*)",
     )
+    ap.add_argument(
+        "--engine-arg",
+        action="append",
+        default=[],
+        help="Extra token appended to every engine command line (repeatable, e.g. --engine-arg=--cpu-share --engine-arg=0). Information probes only; recorded in the JSON as engine_args.",
+    )
     ap.add_argument("--out-json", default=str(REPO / "runs" / "phase4.4" / "ab-cpp-vs-rust-phase4.4.json"))
     args = ap.parse_args(argv)
 
     extra_env = parse_env_kv_args(args.env)
+    ENGINE_EXTRA_ARGS[:] = list(args.engine_arg)
     perf_env = dict(extra_env)
     if args.vram_cap_mib > 0:
         perf_env["STRATA_VRAM_CAP_MIB"] = str(args.vram_cap_mib)
@@ -818,6 +830,7 @@ def main(argv: list[str] | None = None) -> int:
         "vram_cap_mib": args.vram_cap_mib if args.vram_cap_mib > 0 else None,
         "gate5_near_tie_nat": args.gate5_near_tie_nat,
         "env_overrides": dict(extra_env),
+        "engine_args": list(args.engine_arg),
         "gate_mode": "Gate 2 and Gate 5",
         "identity": {},
         "parity": [],
