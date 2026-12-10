@@ -838,6 +838,14 @@ where
                     token,
                 );
             }
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_host_moe(
+                    core,
+                    core.pos + (at + t) as i64,
+                    il,
+                    &ids[..core.n_used],
+                );
+            }
         }
 
         if core.opt.tail_skip > 0 {
@@ -1105,6 +1113,8 @@ fn bell_job(core: &mut EngineCore, _seq: u32) -> Result<()> {
         row: 0,
     }; K_BELL_JOBS];
     let mut n_host = 0usize;
+    let mut bell_trace_entries: Vec<(usize, i32, f32)> = Vec::new();
+    let trace_on = super::cache_trace::enabled();
     {
         let l = &core.layers[il_u];
         for j in 0..n {
@@ -1115,6 +1125,9 @@ fn bell_job(core: &mut EngineCore, _seq: u32) -> Result<()> {
             }
             let e = id as usize;
             let w = unsafe { std::ptr::read_volatile(&(*core.h_bell).w[j]) };
+            if trace_on {
+                bell_trace_entries.push((e, row, w));
+            }
             host[n_host] = StrataCpuExpert {
                 gate: unsafe { l.exp_gate.add(e * l.gu_stride) },
                 up: unsafe { l.exp_up.add(e * l.gu_stride) },
@@ -1124,6 +1137,9 @@ fn bell_job(core: &mut EngineCore, _seq: u32) -> Result<()> {
             };
             n_host += 1;
         }
+    }
+    if trace_on {
+        super::cache_trace::log_bell_job(core.pos, il_u, &bell_trace_entries);
     }
     if n_host > 0 {
         let t0 = Instant::now();
@@ -1477,6 +1493,20 @@ pub fn moe_card_with_rung(
         }
         table = (core.d_zslots + (il * core.n_expert * size_of::<u64>()) as u64)
             as *const *const c_void;
+    } else if super::cache_trace::enabled() && core.d_use != 0 && il < core.n_layer {
+        let use_ptr = (core.d_use + (il * core.n_expert * size_of::<i32>()) as u64) as *mut i32;
+        check_rc(
+            unsafe {
+                strata_count_picks(
+                    core.d_ids as *const i32,
+                    rr,
+                    core.n_expert as i32,
+                    use_ptr,
+                    core.st,
+                )
+            },
+            "strata_count_picks(trace)",
+        )?;
     }
     let mut fused_done = false;
     if !core.gelu
@@ -2247,6 +2277,15 @@ pub fn moe_rows(
     } else {
         core.stats.batch_cached += rc as i64;
         core.stats.batch_staged += (rg - rc) as i64;
+    }
+    if super::cache_trace::enabled() {
+        let ne = core.n_expert;
+        let ulh = super::cache_trace::hash_i64(&core.use_counts[il * ne..(il + 1) * ne]);
+        super::cache_trace::log_line(&format!(
+            "PREFILL_MOE pos={} il={il} n={n} cached_rows={rc} staged_rows={} n_cpu={n_cpu} use_layer_hash={ulh:016x}",
+            core.pos,
+            rg - rc
+        ));
     }
 
     let limit = core.clamp_exp[il];

@@ -115,7 +115,28 @@ pub fn cover(core: &mut EngineCore, end: i64) -> Result<()> {
             cut = cut.max(more + quarter - free_b);
         }
         if cut > 0 {
+            super::cache_trace::log_cover(
+                core.pos,
+                end,
+                rows,
+                held,
+                more,
+                core.budget,
+                free_b,
+                cut,
+            );
             cache::shrink_cache(core, cut)?;
+        } else if super::cache_trace::enabled() {
+            super::cache_trace::log_cover(
+                core.pos,
+                end,
+                rows,
+                held,
+                more,
+                core.budget,
+                free_b,
+                0,
+            );
         }
     }
     for k in &mut core.kv {
@@ -185,9 +206,15 @@ pub fn widen_stage(core: &mut EngineCore) -> Result<()> {
         .saturating_sub(core.stage_map.mapped);
     let (free_b, _) = mem_get_info()?;
     let quarter = ((core.reserve_mib.max(0) as usize) << 20) / 4;
-    if core.exp != 0 && free_b < want + quarter {
+    let widen_cut = if core.exp != 0 && free_b < want + quarter {
+        want + quarter - free_b
+    } else {
+        0
+    };
+    super::cache_trace::log_widen_stage(core.pos, want, quarter, free_b, widen_cut);
+    if widen_cut > 0 {
         let had = core.arena.mapped;
-        cache::shrink_cache(core, want + quarter - free_b)?;
+        cache::shrink_cache(core, widen_cut)?;
         cache::held_is_budget(core);
         core.stage_cut += had.saturating_sub(core.arena.mapped);
     }

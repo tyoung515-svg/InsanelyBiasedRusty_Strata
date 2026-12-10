@@ -5,6 +5,8 @@ pub(crate) static CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub mod cache;
 #[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+pub mod cache_trace;
+#[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod draft;
 #[deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 pub mod graph;

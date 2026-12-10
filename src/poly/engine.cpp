@@ -31,11 +31,13 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -69,6 +71,115 @@ inline void bell_cpu_pause() {
 #else
     std::this_thread::yield();
 #endif
+}
+
+constexpr uint64_t kCacheTraceFnvOffset = 0xcbf29ce484222325ULL;
+constexpr uint64_t kCacheTraceFnvPrime = 0x00000100000001b3ULL;
+
+inline uint64_t cache_trace_fnv_bytes(uint64_t h, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(b[i]);
+        h *= kCacheTraceFnvPrime;
+    }
+    return h;
+}
+
+inline uint32_t cache_trace_f32_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(uint32_t));
+    return u;
+}
+
+inline uint64_t cache_trace_hash_i64(const int64_t* p, size_t n) {
+    uint64_t h = kCacheTraceFnvOffset;
+    for (size_t i = 0; i < n; ++i) h = cache_trace_fnv_bytes(h, &p[i], sizeof(int64_t));
+    return h;
+}
+
+inline uint64_t cache_trace_hash_i32(const int32_t* p, size_t n) {
+    uint64_t h = kCacheTraceFnvOffset;
+    for (size_t i = 0; i < n; ++i) h = cache_trace_fnv_bytes(h, &p[i], sizeof(int32_t));
+    return h;
+}
+
+inline uint64_t cache_trace_hash_f32(const float* p, size_t n) {
+    uint64_t h = kCacheTraceFnvOffset;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = cache_trace_f32_bits(p[i]);
+        h = cache_trace_fnv_bytes(h, &u, sizeof(uint32_t));
+    }
+    return h;
+}
+
+struct CacheTracerCpp {
+    std::mutex mu;
+    std::FILE* f = nullptr;
+    uint64_t step = 0;
+    std::vector<float> logits_buf;
+    std::vector<int32_t> use_buf;
+    CacheTracerCpp();
+    ~CacheTracerCpp() {
+        if (f) std::fclose(f);
+    }
+};
+
+const char* cache_trace_path() {
+    static const std::string path = []() -> std::string {
+#ifdef _MSC_VER
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "STRATA_POLY_CACHE_TRACE") != 0 || !buf) return {};
+        std::string s(buf);
+        std::free(buf);
+        if (s.empty() || s == "0") return {};
+        return s;
+#else
+        const char* v = std::getenv("STRATA_POLY_CACHE_TRACE");
+        if (!v || !*v || (v[0] == '0' && v[1] == '\0')) return {};
+        return std::string(v);
+#endif
+    }();
+    return path.empty() ? nullptr : path.c_str();
+}
+
+inline bool cache_trace_enabled() {
+    return cache_trace_path() != nullptr;
+}
+
+CacheTracerCpp::CacheTracerCpp() {
+    if (const char* p = cache_trace_path()) {
+#ifdef _MSC_VER
+        if (fopen_s(&f, p, "wb") != 0) f = nullptr;
+#else
+        f = std::fopen(p, "wb");
+#endif
+        if (!f) std::fprintf(stderr, "strata-poly: failed to create STRATA_POLY_CACHE_TRACE=%s\n", p);
+    }
+}
+
+CacheTracerCpp& cache_tracer_cpp() {
+    static CacheTracerCpp tr;
+    return tr;
+}
+
+void cache_trace_logf(const char* fmt, ...) {
+    if (!cache_trace_enabled()) return;
+    CacheTracerCpp& tr = cache_tracer_cpp();
+    std::lock_guard<std::mutex> lk(tr.mu);
+    if (!tr.f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(tr.f, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', tr.f);
+}
+
+void cache_trace_flush() {
+    if (!cache_trace_enabled()) return;
+    CacheTracerCpp& tr = cache_tracer_cpp();
+    std::lock_guard<std::mutex> lk(tr.mu);
+    if (tr.f) std::fflush(tr.f);
 }
 
 const std::vector<int>& staged_tile_bounds() {
@@ -899,6 +1010,10 @@ void Engine::cover(int64_t end) {
         const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
         size_t cut = held + more > budget_ ? held + more - budget_ : 0;
         if (free_b < more + quarter) cut = std::max(cut, more + quarter - free_b);
+        if (cache_trace_enabled()) {
+            cache_trace_logf("COVER pos=%lld end=%lld rows=%lld held=%zu more=%zu budget=%zu free_b=%zu cut=%zu",
+                             (long long) pos_, (long long) end, (long long) rows, held, more, budget_, free_b, cut);
+        }
         if (cut) shrink_cache(cut);
     }
     // in pieces of kKvGrow rows, so that trim_card_kv() can give back what a long read mapped in one go
@@ -997,20 +1112,34 @@ void Engine::shrink_cache(size_t bytes) {
     }
     std::sort(past.begin(), past.end(), more);
     for (std::vector<Held>& l : low) std::sort(l.begin(), l.end(), [&](const Held& a, const Held& b) { return more(b, a); });
+    if (cache_trace_enabled()) {
+        cache_trace_logf("SHRINK_BEGIN pos=%lld ask=%zu cut=%zu mapped=%zu end=%zu cached=%d past=%zu",
+                         (long long) pos_, bytes, cut, arena_.mapped, end, cached_, past.size());
+    }
     std::vector<size_t> next((size_t) n_trade_, 0);
     for (const Held& x : past) {
         const Layer& L = layers_[(size_t) x.il];
         uint8_t*& from = layers_[(size_t) x.il].slot[(size_t) x.e];
+        const uint8_t* from_before = from;
         const std::vector<Held>& l = low[(size_t) L.trade];
         size_t& k = next[(size_t) L.trade];
         if (k < l.size() && more(x, l[k])) {
             uint8_t*& to = layers_[(size_t) l[k].il].slot[(size_t) l[k].e];
+            const size_t to_off = (size_t) (to - exp_);
             ck(cudaMemcpyAsync(to, from, L.slot_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "the expert cache");
             from = to;
             to = nullptr;
+            if (cache_trace_enabled()) {
+                cache_trace_logf("SHRINK_MOVE pos=%lld keep=%d:%d evict=%d:%d off=%zu",
+                                 (long long) pos_, x.il, x.e, l[k].il, l[k].e, to_off);
+            }
             ++k;
         } else {
             from = nullptr;
+            if (cache_trace_enabled()) {
+                cache_trace_logf("SHRINK_DROP pos=%lld drop=%d:%d off=%zu",
+                                 (long long) pos_, x.il, x.e, (size_t) (from_before - exp_));
+            }
         }
         --cached_;
     }
@@ -1019,6 +1148,18 @@ void Engine::shrink_cache(size_t bytes) {
     if (cut > kTail) zero_vram(exp_ + end, kTail);
     exp_at_ = std::min(exp_at_, end);
     staged_il_ = -1;
+    if (cache_trace_enabled()) {
+        uint64_t sh = kCacheTraceFnvOffset;
+        for (const Layer& L : layers_) {
+            if (!L.moe || L.slot.empty()) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const int64_t off = L.slot[(size_t) e] ? (int64_t) (L.slot[(size_t) e] - exp_) : -1;
+                sh = cache_trace_fnv_bytes(sh, &off, sizeof(int64_t));
+            }
+        }
+        cache_trace_logf("SHRINK_END pos=%lld mapped=%zu exp_at=%zu cached=%d slots_hash=%016llx",
+                         (long long) pos_, arena_.mapped, exp_at_, cached_, (unsigned long long) sh);
+    }
 }
 
 float* Engine::fbuf(size_t n) {
@@ -1466,6 +1607,19 @@ void Engine::fill_expert_cache() {
         full_bytes_ = arena;
         full_cached_ = cached_;
     }
+    if (cache_trace_enabled()) {
+        uint64_t sh = kCacheTraceFnvOffset;
+        for (const Layer& L : layers_) {
+            if (!L.moe || L.slot.empty()) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const int64_t off = L.slot[(size_t) e] ? (int64_t) (L.slot[(size_t) e] - exp_) : -1;
+                sh = cache_trace_fnv_bytes(sh, &off, sizeof(int64_t));
+            }
+        }
+        cache_trace_logf("FILL cached=%d mapped=%zu exp_at=%zu free_b=%zu reserve=%zu budget=%zu slots_hash=%016llx",
+                         cached_, arena_.mapped, exp_at_, free_b, reserve, budget_, (unsigned long long) sh);
+        cache_trace_flush();
+    }
 }
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
@@ -1717,6 +1871,28 @@ int Engine::grow_cache(size_t bytes) {
     }
     staged_il_ = -1;
     held_is_budget();
+    if (cache_trace_enabled()) {
+        uint64_t sh = kCacheTraceFnvOffset;
+        for (const Layer& L : layers_) {
+            if (!L.moe || L.slot.empty()) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const int64_t off = L.slot[(size_t) e] ? (int64_t) (L.slot[(size_t) e] - exp_) : -1;
+                sh = cache_trace_fnv_bytes(sh, &off, sizeof(int64_t));
+            }
+        }
+        std::string added;
+        for (size_t idx = 0; idx < taken.size(); ++idx) {
+            if (idx > 0) added.push_back(',');
+            const Cand& c = taken[idx];
+            const size_t off = (size_t) (layers_[(size_t) c.il].slot[(size_t) c.e] - exp_);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%d:%d@%zu", c.il, c.e, off);
+            added += buf;
+        }
+        cache_trace_logf("GROW_END pos=%lld ask=%zu mapped=%zu exp_at=%zu cached=%d took=%zu slots_hash=%016llx added=%s",
+                         (long long) pos_, bytes, arena_.mapped, exp_at_, cached_, taken.size(),
+                         (unsigned long long) sh, added.c_str());
+    }
     return (int) taken.size();
 }
 
@@ -1728,9 +1904,14 @@ void Engine::widen_stage() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
+    const size_t widen_cut = (exp_ && free_b < want + quarter) ? (want + quarter - free_b) : 0;
+    if (cache_trace_enabled()) {
+        cache_trace_logf("WIDEN_STAGE pos=%lld want=%zu quarter=%zu free_b=%zu cut=%zu",
+                         (long long) pos_, want, quarter, free_b, widen_cut);
+    }
+    if (widen_cut > 0) {
         const size_t had = arena_.mapped;
-        shrink_cache(want + quarter - free_b);
+        shrink_cache(widen_cut);
         held_is_budget();
         stage_cut_ += had - arena_.mapped;
     }
@@ -1886,10 +2067,17 @@ void Engine::follow(int written) {
            "expert uses");
         sync_st("expert uses");
         ck(cudaMemsetAsync(d_use_, 0, count * sizeof(int32_t), cs(st_)), "expert uses");
+        size_t nz = 0;
         for (size_t i = 0; i < count; ++i) {
             if (!h_use_[i]) continue;
+            ++nz;
             use_[i] += h_use_[i];
             if (n_swap_ > 0 && i < recent_.size()) recent_[i] += static_cast<float>(h_use_[i]);
+        }
+        if (cache_trace_enabled()) {
+            const uint64_t hh = cache_trace_hash_i32(h_use_.data(), count);
+            cache_trace_logf("BELL_DRAIN pos=%lld written=%d nz=%zu h_use_hash=%016llx",
+                             (long long) pos_, written, nz, (unsigned long long) hh);
         }
     }
     int n_free = 0;
@@ -1904,12 +2092,31 @@ void Engine::follow(int written) {
             s.at.store(Swap::kFree);
             ++stats_.swapped_experts;
             staged_il_ = -1;   // the staging buffer holds what was not cached
+            if (cache_trace_enabled()) {
+                cache_trace_logf("SWAP_ARRIVE pos=%lld written=%d slot_j=%d in=%d:%d off=%zu",
+                                 (long long) pos_, written, j, s.il, s.e, (size_t) (s.slot - exp_));
+            }
         }
         n_free += s.at.load() == Swap::kFree;
     }
     if (written <= 0) return;
     const float keep = std::exp2(-(float) written / (float) kSwapHalf);
     for (float& r : recent_) r *= keep;
+    if (cache_trace_enabled()) {
+        const uint64_t uh = cache_trace_hash_i64(use_.data(), use_.size());
+        const uint64_t rh = cache_trace_hash_f32(recent_.data(), recent_.size());
+        uint64_t sh = kCacheTraceFnvOffset;
+        for (const Layer& L : layers_) {
+            if (!L.moe || L.slot.empty()) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const int64_t off = L.slot[(size_t) e] ? (int64_t) (L.slot[(size_t) e] - exp_) : -1;
+                sh = cache_trace_fnv_bytes(sh, &off, sizeof(int64_t));
+            }
+        }
+        cache_trace_logf("FOLLOW_STATE pos=%lld written=%d n_free=%d cached=%d swapped=%lld use_hash=%016llx recent_hash=%016llx slots_hash=%016llx",
+                         (long long) pos_, written, n_free, cached_, (long long) stats_.swapped_experts,
+                         (unsigned long long) uh, (unsigned long long) rh, (unsigned long long) sh);
+    }
     if (n_free == 0) return;
 
     // One pass over the experts lists, for each slot size, the ones that may come in, the most used first, and
@@ -1974,9 +2181,14 @@ void Engine::follow(int written) {
         const size_t k = (size_t) best * most + trade_at_[(size_t) best]++;
         const Pick in = in_[k], out = out_[k];
         Swap* s = nullptr;
+        int sj = -1;
         for (int j = 0; j < n_swap_ && !s; ++j)
-            if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
+            if (swap_[(size_t) j].at.load() == Swap::kFree) {
+                s = &swap_[(size_t) j];
+                sj = j;
+            }
         uint8_t*& given = layers_[(size_t) out.il].slot[(size_t) out.e];
+        const size_t given_off = (size_t) (given - exp_);
         s->il = in.il;
         s->e = in.e;
         s->slot = given;
@@ -1984,6 +2196,13 @@ void Engine::follow(int written) {
         staged_il_ = -1;
         coming_[(size_t) in.il * ne + (size_t) in.e] = 1;
         s->at.store(Swap::kAsked);
+        if (cache_trace_enabled()) {
+            cache_trace_logf("SWAP_ASK pos=%lld written=%d slot_j=%d in=%d:%d:%08x:%lld out=%d:%d:%08x:%lld off=%zu",
+                             (long long) pos_, written, sj,
+                             in.il, in.e, (unsigned) cache_trace_f32_bits(in.recent), (long long) in.prior,
+                             out.il, out.e, (unsigned) cache_trace_f32_bits(out.recent), (long long) out.prior,
+                             given_off);
+        }
         asked = true;
     }
     if (asked) {
@@ -2882,6 +3101,24 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride,
                                   L.exp_down + e * L.d_bytes, w[k], t};
             }
+            if (cache_trace_enabled()) {
+                std::vector<int> sorted(ids, ids + n_used_);
+                std::sort(sorted.begin(), sorted.end());
+                std::string picks;
+                for (size_t idx = 0; idx < sorted.size(); ++idx) {
+                    if (idx > 0) picks.push_back(' ');
+                    const int e = sorted[idx];
+                    char buf[64];
+                    if (e >= 0 && e < n_expert_ && L.slot[(size_t) e]) {
+                        std::snprintf(buf, sizeof(buf), "%d:GPU@%zu", e, (size_t) (L.slot[(size_t) e] - exp_));
+                    } else {
+                        std::snprintf(buf, sizeof(buf), "%d:CPU", e);
+                    }
+                    picks += buf;
+                }
+                cache_trace_logf("DECODE_MOE pos=%lld il=%d path=HOST picks=%s",
+                                 (long long) (pos_ + at + t), il, picks.c_str());
+            }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
         // adds little to any of them, so it is not computed.  The others keep the weights the router gave them.
@@ -3060,6 +3297,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool pre_rung) {
             if (!recording_) bell_pending_ = true;
         }
         table = d_zslots_ + (size_t) il * n_expert_;
+    } else if (cache_trace_enabled() && d_use_ && il < n_layer_) {
+        count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -3155,13 +3394,26 @@ bool Engine::bell_job(uint32_t seq) {
     const Layer& L = layers_[(size_t) il];
     CpuExpert host[kBellJobs];
     int n_host = 0;
+    const bool trace_bell = cache_trace_enabled();
+    std::string bell_exps;
     for (int j = 0; j < n; ++j) {
         const int id = h_bell_->e[j];
         const int row = h_bell_->row[j];
         if (id < 0 || id >= n_expert_ || row < 0 || row >= rows) continue;
         const size_t e = (size_t) id;
+        const float wj = h_bell_->w[j];
+        if (trace_bell) {
+            if (n_host > 0) bell_exps.push_back(',');
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%zu:%d:%08x", e, row, (unsigned) cache_trace_f32_bits(wj));
+            bell_exps += buf;
+        }
         host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.gu_stride, L.exp_down + e * L.d_bytes,
-                          h_bell_->w[j], row};
+                          wj, row};
+    }
+    if (trace_bell) {
+        cache_trace_logf("BELL_JOB pos=%lld il=%d n_host=%d exps=%s",
+                         (long long) pos_, il, n_host, bell_exps.c_str());
     }
     if (n_host > 0) {
         const Clock::time_point t0 = Clock::now();
@@ -3500,6 +3752,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     } else {
         stats_.batch_cached += rc;
         stats_.batch_staged += rg - rc;
+    }
+    if (cache_trace_enabled()) {
+        const uint64_t ulh = cache_trace_hash_i64(use_.data() + (size_t) il * n_expert_, (size_t) n_expert_);
+        cache_trace_logf("PREFILL_MOE pos=%lld il=%d n=%d cached_rows=%d staged_rows=%d n_cpu=%d use_layer_hash=%016llx",
+                         (long long) pos_, il, n, rc, rg - rc, n_cpu, (unsigned long long) ulh);
     }
 
     const float limit = clamp_exp_[(size_t) il];
@@ -4288,6 +4545,73 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         if (want_logits) {
             ck(cudaStreamSynchronize(cs(st_)), "eval");
             logits_stale_ = picks;
+            if (cache_trace_enabled()) {
+                CacheTracerCpp& tr = cache_tracer_cpp();
+                bool clear_non_bell = false;
+                if (n == 1 && d_use_ && n_expert_ > 0) {
+                    const size_t total = layers_.size() * (size_t) n_expert_;
+                    std::lock_guard<std::mutex> lk(tr.mu);
+                    tr.use_buf.resize(total);
+                    if (cudaMemcpy(tr.use_buf.data(), d_use_, total * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess && tr.f) {
+                        const int lim = std::min(n_layer_, (int) layers_.size());
+                        for (int il = 0; il < lim; ++il) {
+                            const Layer& L = layers_[(size_t) il];
+                            if (!L.moe) continue;
+                            const int32_t* row = tr.use_buf.data() + (size_t) il * n_expert_;
+                            bool any_nz = false;
+                            for (int e = 0; e < n_expert_; ++e) if (row[e] > 0) { any_nz = true; break; }
+                            if (!any_nz) continue;
+                            const char* path = bell_counts_ ? "BELL" : "CARD";
+                            if (!bell_counts_) clear_non_bell = true;
+                            std::string picks_s;
+                            for (int e = 0; e < n_expert_; ++e) {
+                                if (row[e] <= 0) continue;
+                                if (!picks_s.empty()) picks_s.push_back(' ');
+                                char buf[64];
+                                if (e < (int) L.slot.size() && L.slot[(size_t) e]) {
+                                    std::snprintf(buf, sizeof(buf), "%d:GPU@%zu", e, (size_t) (L.slot[(size_t) e] - exp_));
+                                } else {
+                                    std::snprintf(buf, sizeof(buf), "%d:CPU_BELL", e);
+                                }
+                                picks_s += buf;
+                            }
+                            std::fprintf(tr.f, "DECODE_MOE pos=%lld il=%d path=%s picks=%s\n",
+                                         (long long) pos_, il, path, picks_s.c_str());
+                        }
+                    }
+                }
+                if (clear_non_bell && st_) {
+                    const size_t total = layers_.size() * (size_t) n_expert_;
+                    cudaMemsetAsync(d_use_, 0, total * sizeof(int32_t), cs(st_));
+                }
+                if (logits_ && n_vocab_ > 0) {
+                    std::lock_guard<std::mutex> lk(tr.mu);
+                    tr.logits_buf.resize((size_t) n_vocab_);
+                    if (cudaMemcpy(tr.logits_buf.data(), logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess && tr.f) {
+                        const uint64_t logits_h = cache_trace_hash_f32(tr.logits_buf.data(), (size_t) n_vocab_);
+                        int top1_id = 0, top2_id = 0;
+                        float top1_val = -INFINITY, top2_val = -INFINITY;
+                        for (int i = 0; i < n_vocab_; ++i) {
+                            const float v = tr.logits_buf[(size_t) i];
+                            if (v > top1_val) {
+                                top2_val = top1_val;
+                                top2_id = top1_id;
+                                top1_val = v;
+                                top1_id = i;
+                            } else if (v > top2_val) {
+                                top2_val = v;
+                                top2_id = i;
+                            }
+                        }
+                        const uint64_t step = tr.step++;
+                        std::fprintf(tr.f, "STEP_LOGITS step=%llu pos=%lld n=%d hash=%016llx top1=%d:%08x top2=%d:%08x\n",
+                                     (unsigned long long) step, (long long) pos_, n, (unsigned long long) logits_h,
+                                     top1_id, (unsigned) cache_trace_f32_bits(top1_val),
+                                     top2_id, (unsigned) cache_trace_f32_bits(top2_val));
+                        std::fflush(tr.f);
+                    }
+                }
+            }
         }
     }
     // behind the logits: the caller has them while the card does this

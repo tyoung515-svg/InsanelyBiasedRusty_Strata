@@ -855,6 +855,9 @@ pub fn eval(
             super::moe::sync_st(core)?;
             core.logits_stale = picks;
             core.last_window_t = 1;
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_eval_step_and_card_moe(core, n, true);
+            }
         } else {
             core.last_window_t = 0;
         }

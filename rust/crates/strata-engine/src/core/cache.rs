@@ -272,6 +272,7 @@ pub fn fill_expert_cache(core: &mut EngineCore) -> Result<()> {
         core.full_bytes = arena;
         core.full_cached = core.cached;
     }
+    super::cache_trace::log_fill(core, free_b, reserve);
     Ok(())
 }
 
@@ -500,17 +501,26 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
                 core.st,
             )?;
         }
+        let mut nz = 0usize;
         for i in 0..count {
             let u = core.h_use[i];
             if u == 0 {
                 continue;
             }
+            nz += 1;
             if i < core.use_counts.len() {
                 core.use_counts[i] += u as i64;
             }
             if core.n_swap > 0 && i < core.recent.len() {
                 core.recent[i] += u as f32;
             }
+        }
+        if super::cache_trace::enabled() {
+            let hh = super::cache_trace::hash_i32(&core.h_use[..count]);
+            super::cache_trace::log_line(&format!(
+                "BELL_DRAIN pos={} written={written} nz={nz} h_use_hash={hh:016x}",
+                core.pos
+            ));
         }
     }
     let mut n_free = 0usize;
@@ -530,6 +540,13 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
             s.at.store(SWAP_FREE, Ordering::Release);
             core.stats.swapped_experts += 1;
             core.staged_il = -1;
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SWAP_ARRIVE pos={} written={written} slot_j={j} in={il}:{e} off={}",
+                    core.pos,
+                    slot - core.exp
+                ));
+            }
         }
         if s.at.load(Ordering::Acquire) == SWAP_FREE {
             n_free += 1;
@@ -541,6 +558,15 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
     let keep = (-(written as f32) / K_SWAP_HALF).exp2();
     for r in &mut core.recent {
         *r *= keep;
+    }
+    if super::cache_trace::enabled() {
+        let uh = super::cache_trace::hash_i64(&core.use_counts);
+        let rh = super::cache_trace::hash_f32(&core.recent);
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        super::cache_trace::log_line(&format!(
+            "FOLLOW_STATE pos={} written={written} n_free={n_free} cached={} swapped={} use_hash={uh:016x} recent_hash={rh:016x} slots_hash={sh:016x}",
+            core.pos, core.cached, core.stats.swapped_experts
+        ));
     }
     if n_free == 0 {
         return Ok(());
@@ -688,6 +714,21 @@ pub fn follow_ex(core: &mut EngineCore, written: i32, st_idle: bool) -> Result<(
         s.e.store(pin.e, Ordering::Relaxed);
         s.slot.store(given, Ordering::Relaxed);
         s.at.store(SWAP_ASKED, Ordering::Release);
+        if super::cache_trace::enabled() {
+            super::cache_trace::log_line(&format!(
+                "SWAP_ASK pos={} written={written} slot_j={sj} in={}:{}:{:08x}:{} out={}:{}:{:08x}:{} off={}",
+                core.pos,
+                pin.il,
+                pin.e,
+                pin.recent.to_bits(),
+                pin.prior,
+                pout.il,
+                pout.e,
+                pout.recent.to_bits(),
+                pout.prior,
+                given - core.exp
+            ));
+        }
         asked = true;
         n_free -= 1;
     }
@@ -789,6 +830,15 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     for l in &mut low {
         l.sort_by(|a, b| more(b, a));
     }
+    if super::cache_trace::enabled() {
+        super::cache_trace::log_line(&format!(
+            "SHRINK_BEGIN pos={} ask={bytes} cut={cut} mapped={} end={end} cached={} past={}",
+            core.pos,
+            core.arena.mapped,
+            core.cached,
+            past.len()
+        ));
+    }
     let mut next = vec![0usize; core.n_trade];
     for x in past {
         let trade = core.layers[x.il].trade as usize;
@@ -806,10 +856,30 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
             core.layers[dst_cand.il].slot[dst_cand.e] = 0;
             core.slots.invalidate_layer(x.il);
             core.slots.invalidate_layer(dst_cand.il);
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SHRINK_MOVE pos={} keep={}:{} evict={}:{} off={}",
+                    core.pos,
+                    x.il,
+                    x.e,
+                    dst_cand.il,
+                    dst_cand.e,
+                    to - core.exp
+                ));
+            }
             *k += 1;
         } else {
             core.layers[x.il].slot[x.e] = 0;
             core.slots.invalidate_layer(x.il);
+            if super::cache_trace::enabled() {
+                super::cache_trace::log_line(&format!(
+                    "SHRINK_DROP pos={} drop={}:{} off={}",
+                    core.pos,
+                    x.il,
+                    x.e,
+                    from - core.exp
+                ));
+            }
         }
         core.cached -= 1;
     }
@@ -833,6 +903,13 @@ pub fn shrink_cache(core: &mut EngineCore, bytes: usize) -> Result<()> {
     }
     core.exp_at = core.exp_at.min(end);
     core.staged_il = -1;
+    if super::cache_trace::enabled() {
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        super::cache_trace::log_line(&format!(
+            "SHRINK_END pos={} mapped={} exp_at={} cached={} slots_hash={sh:016x}",
+            core.pos, core.arena.mapped, core.exp_at, core.cached
+        ));
+    }
     Ok(())
 }
 
@@ -1061,6 +1138,25 @@ pub fn grow_cache(core: &mut EngineCore, bytes: usize) -> Result<usize> {
     }
     core.staged_il = -1;
     held_is_budget(core);
+    if super::cache_trace::enabled() {
+        let sh = super::cache_trace::hash_slots(&core.layers, core.n_expert, core.exp);
+        let mut added = String::new();
+        for (idx, c) in taken.iter().enumerate() {
+            if idx > 0 {
+                added.push(',');
+            }
+            let off = core.layers[c.il].slot[c.e] - core.exp;
+            added.push_str(&format!("{}:{}@{off}", c.il, c.e));
+        }
+        super::cache_trace::log_line(&format!(
+            "GROW_END pos={} ask={bytes} mapped={} exp_at={} cached={} took={} slots_hash={sh:016x} added={added}",
+            core.pos,
+            core.arena.mapped,
+            core.exp_at,
+            core.cached,
+            taken.len()
+        ));
+    }
     Ok(taken.len())
 }
 
