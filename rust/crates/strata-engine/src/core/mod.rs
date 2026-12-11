@@ -2172,15 +2172,21 @@ impl EngineCore {
             }
             self.tab_dev = self.dmalloc(tab, "scratch")?;
             self.h_tab = self.hmalloc(tab, "pinned memory")?.cast();
-            // Pad by 128 ints: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally.
-            self.iota = self.dmalloc((rr + 128) * std::mem::size_of::<i32>(), "scratch")?;
-            let mut ramp: Vec<i32> = (0..rr as i32).collect();
-            ramp.resize(rr + 128, 0);
+            // Padded: mmq.cuh loads full J-element tiles (J <= 128) from ids_dst unconditionally, and the
+            // stream-k fixup does so for every tile an expert has up to the widest expert's (ntx = ceil(most / J)),
+            // so an expert with few rows late in a call reads up to roundup(most, 128) + 127 ids past its own rows.
+            // No expert has more than n rows (a token picks an expert at most once), so n rounded up to 128 plus
+            // one more tile covers it.  A padding of 128 alone was read past in a 4k prompt once the staging
+            // buffer was narrow enough for a layer to take several rounds.  The extra ids are never written to.
+            let iota_n = card_rr + n.div_ceil(128) * 128 + 128;
+            self.iota = self.dmalloc(iota_n * std::mem::size_of::<i32>(), "scratch")?;
+            let mut ramp: Vec<i32> = (0..card_rr as i32).collect();
+            ramp.resize(iota_n, 0);
             unsafe {
                 memcpy_h2d_sync_raw(
                     self.iota,
                     ramp.as_ptr().cast(),
-                    (rr + 128) * std::mem::size_of::<i32>(),
+                    iota_n * std::mem::size_of::<i32>(),
                 )?;
             }
 
