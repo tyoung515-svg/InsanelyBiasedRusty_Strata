@@ -145,6 +145,18 @@ One test-only hunk since (2026-10-19, correctness checks of DeepSeek V4 Flash an
 list is over Linux's 128 KiB single-argument limit. `tools/qwen35/q36_llama_dump.cpp` (upstream's llama.cpp-side parity
 program, not part of the build) takes the same `@FILE` for `--tokens` and `--force`. Nothing on the serve path changes.
 
+`iota_` padding fix (2026-12-11, `92e517e`, both engines): `src/poly/engine.cpp` and
+`rust/crates/strata-engine/src/core/mod.rs`. The MMQ stream-k fixup (`mul_mat_q_stream_k_fixup`) reads `ids_dst`
+up to `roundup(rows, 128) + 127` past an expert's rows, which overran the old 128-int pad.
+- `iota_` now holds `card_rr + roundup(n, 128) + 128` ints, which adds 4 KiB at `n = 1024`.
+- The Rust ramp now starts from `card_rr`, as the C++ one does (it used `rr` before).
+- The extra ids are never written to, so results do not change.
+
+Checks:
+- **Memory errors:** compute-sanitizer (`--stage-mib 128`, 4k unfrozen MTP) went from 2,739 (C++) and 2,857 (Rust) invalid reads to 0 in both.
+- **Identity:** Gates 2+3 pass 9/9. C++ frozen output matches the previous main in tokens and top-probs, and the 4k C++ and Rust traces are byte-identical.
+- **Report:** `runs/iota-20261211/REPORT.md`.
+
 ## Opt-in Ports from PolyStrata (`4918713..3649b66`, default OFF)
 
 - **`STRATA_POLY_GR_FUSED=1`** (from PolyStrata `a964020`, `becd21d`, source commit `3649b66`, MIT): `src/poly/qwen4_gr_fused.{cu,hpp}`, C ABI in `strata_kernels_c_api.{h,cpp}`, wired into `Qwen4Exp::hc_mix` (`src/poly/qwen4exp.cpp` and `rust/crates/strata-engine/src/arch/qwen4exp.rs`) for `n <= 2`.
